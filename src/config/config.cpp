@@ -501,6 +501,8 @@ namespace sm
                 minimizeToTray = j["minimize_to_tray"];
             if (j.contains("auto_start_on_login"))
                 autoStartOnLogin = j["auto_start_on_login"];
+            if (j.contains("incognito_mode"))
+                incognitoMode = j["incognito_mode"];
             if (j.contains("debug"))
                 debug = j["debug"];
             if (j.contains("log_level"))
@@ -679,6 +681,7 @@ namespace sm
         j["verify_ssl"] = verifySsl;
         j["minimize_to_tray"] = minimizeToTray;
         j["auto_start_on_login"] = autoStartOnLogin;
+        j["incognito_mode"] = incognitoMode;
         j["debug"] = debug;
         j["log_level"] = logLevel;
         j["auto_remove_non_existent"] = autoRemoveNonExistent;

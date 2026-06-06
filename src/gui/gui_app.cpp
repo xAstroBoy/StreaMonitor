@@ -809,6 +809,9 @@ namespace sm
 
         // System tray / behavior settings
         editMinimizeToTray_ = config.minimizeToTray;
+        editIncognitoMode_ = config.incognitoMode;
+        if (config.incognitoMode)
+            filterStatus_ = 5;
         editEnablePreviewCapture_ = config.enablePreviewCapture;
         editThumbnailEnabled_ = config.thumbnailEnabled;
         editThumbnailWidth_ = config.thumbnailWidth;
@@ -1168,6 +1171,8 @@ namespace sm
 #ifdef _WIN32
         // ── Initialize system tray icon ─────────────────────────────
         tray_.init(window_);
+        if (config_.incognitoMode)
+            glfwIconifyWindow(window_);
 
         // Build tray context menu (rebuilt each frame for live status)
         auto buildTrayMenu = [this]()
@@ -2295,13 +2300,77 @@ namespace sm
             ImGui::PushStyleColor(ImGuiCol_Button, ImVec4{0.55f, 0.10f, 0.10f, 1.0f});
             if (ImGui::Button("Remove Selected"))
             {
+                pendingRemoveTargets_.clear();
+                pendingRemoveGroups_.clear();
+                pendingRemoveRecordingCount_ = 0;
+
                 for (auto &grp : rows)
+                {
                     if (selectedRows_.count(grp.key))
+                    {
+                        if (!grp.groupName.empty())
+                            pendingRemoveGroups_.push_back(grp.groupName);
                         for (int idx : grp.indices)
-                            manager_.removeBot(cachedStates_[idx].username, cachedStates_[idx].siteName);
-                selectedRows_.clear();
+                        {
+                            const auto &bot = cachedStates_[idx];
+                            pendingRemoveTargets_.emplace_back(bot.username, bot.siteName);
+                            if (bot.recording)
+                                pendingRemoveRecordingCount_++;
+                        }
+                    }
+                }
+                ImGui::OpenPopup("Confirm Remove Selected");
             }
             ImGui::PopStyleColor();
+
+            if (ImGui::BeginPopupModal("Confirm Remove Selected", nullptr,
+                                       ImGuiWindowFlags_AlwaysAutoResize))
+            {
+                ImGui::Text("Remove %d selected model(s)?",
+                            static_cast<int>(pendingRemoveTargets_.size()));
+                if (pendingRemoveRecordingCount_ > 0)
+                {
+                    ImGui::Spacing();
+                    ImGui::TextColored(
+                        COL_YELLOW,
+                        "%d model(s) are recording. Their files will be finalized first.",
+                        pendingRemoveRecordingCount_);
+                }
+                ImGui::Spacing();
+                ImGui::TextColored(COL_TEXT_DIM,
+                                   "This removes the models from the configuration.");
+                ImGui::Spacing();
+
+                if (ImGui::Button("Stop, Finalize & Remove", {190 * s, 0}))
+                {
+                    auto targets = std::move(pendingRemoveTargets_);
+                    auto groupNames = std::move(pendingRemoveGroups_);
+                    selectedRows_.clear();
+                    ImGui::CloseCurrentPopup();
+
+                    safeDetach(
+                        [this, targets = std::move(targets),
+                         groupNames = std::move(groupNames)]()
+                        {
+                            for (const auto &groupName : groupNames)
+                                manager_.stopGroup(groupName);
+
+                            const size_t removed = manager_.removeBots(targets);
+                            addLog("info", "system",
+                                   "Removed " + std::to_string(removed) + " model(s)");
+                        },
+                        "remove-selected");
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Cancel", {90 * s, 0}))
+                {
+                    pendingRemoveTargets_.clear();
+                    pendingRemoveGroups_.clear();
+                    pendingRemoveRecordingCount_ = 0;
+                    ImGui::CloseCurrentPopup();
+                }
+                ImGui::EndPopup();
+            }
 
             ImGui::SameLine(0, 4 * s);
             ImGui::PushStyleColor(ImGuiCol_Button, ImVec4{0.45f, 0.30f, 0.10f, 1.0f});
@@ -2370,10 +2439,19 @@ namespace sm
                             members.emplace_back(b.siteName, b.username);
                         }
                     }
-                    manager_.createCrossRegisterGroup(bulkGroupName_, members);
-                    std::memset(bulkGroupName_, 0, sizeof(bulkGroupName_));
-                    selectedRows_.clear();
-                    ImGui::CloseCurrentPopup();
+                    if (manager_.createCrossRegisterGroup(bulkGroupName_, members))
+                    {
+                        addLog("info", "system",
+                               "Created group " + std::string(bulkGroupName_));
+                        std::memset(bulkGroupName_, 0, sizeof(bulkGroupName_));
+                        selectedRows_.clear();
+                        ImGui::CloseCurrentPopup();
+                    }
+                    else
+                    {
+                        addLog("error", "system",
+                               "Could not create group. Check the name and existing memberships.");
+                    }
                 }
                 ImGui::EndPopup();
             }
@@ -3800,6 +3878,7 @@ namespace sm
             // System tray & auto-start
             config_.minimizeToTray = editMinimizeToTray_;
             config_.autoStartOnLogin = editAutoStart_;
+            config_.incognitoMode = editIncognitoMode_;
             config_.enablePreviewCapture = editEnablePreviewCapture_;
             config_.thumbnailEnabled = editThumbnailEnabled_;
             config_.thumbnailWidth = editThumbnailWidth_;
@@ -4501,6 +4580,12 @@ namespace sm
             ImGui::TextColored(ImVec4(0.3f, 0.9f, 0.3f, 1.0f), "Currently registered in Windows startup");
         else
             ImGui::TextColored(COL_TEXT_DIM, "Add to Windows startup (HKCU\\Run registry key)");
+
+        ImGui::Spacing();
+        if (ImGui::Checkbox("Incognito Mode", &editIncognitoMode_))
+            editDirtyFlag_ = true;
+        ImGui::TextColored(COL_TEXT_DIM,
+                           "Start minimized and show only models with Error status");
 #endif
     }
 
@@ -5039,18 +5124,60 @@ namespace sm
         ImGui::Spacing();
 
         // Create new group
+        auto availableSites = manager_.availableSites();
         ImGui::Text("New Group:");
-        {
-            float createBtnW = ImGui::CalcTextSize(" Create ").x + ImGui::GetStyle().FramePadding.x * 2;
-            ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - createBtnW - ImGui::GetStyle().ItemSpacing.x);
-        }
-        ImGui::InputText("##GroupName", crossGroupName_, sizeof(crossGroupName_));
+        float newGroupWidth = ImGui::GetContentRegionAvail().x;
+        float newGroupSpacing = ImGui::GetStyle().ItemSpacing.x;
+        ImGui::SetNextItemWidth(newGroupWidth * 0.5f - newGroupSpacing);
+        ImGui::InputTextWithHint("##GroupName", "Group name", crossGroupName_,
+                                 sizeof(crossGroupName_));
         ImGui::SameLine();
-        if (ImGui::Button("Create") && std::strlen(crossGroupName_) > 0)
+        ImGui::SetNextItemWidth(newGroupWidth * 0.5f - newGroupSpacing);
+        ImGui::InputTextWithHint("##NewGroupUsername", "First model username",
+                                 crossNewUsername_, sizeof(crossNewUsername_));
+
+        ImGui::SetNextItemWidth(newGroupWidth * 0.5f - newGroupSpacing);
+        if (ImGui::BeginCombo(
+                "##NewGroupSite",
+                crossNewSiteIdx_ < static_cast<int>(availableSites.size())
+                    ? availableSites[crossNewSiteIdx_].c_str()
+                    : "Select site"))
         {
-            manager_.createCrossRegisterGroup(crossGroupName_, {});
-            std::memset(crossGroupName_, 0, sizeof(crossGroupName_));
+            for (int i = 0; i < static_cast<int>(availableSites.size()); ++i)
+            {
+                if (ImGui::Selectable(availableSites[i].c_str(), crossNewSiteIdx_ == i))
+                    crossNewSiteIdx_ = i;
+            }
+            ImGui::EndCombo();
         }
+        ImGui::SameLine();
+        const bool canCreateGroup =
+            std::strlen(crossGroupName_) > 0 &&
+            std::strlen(crossNewUsername_) > 0 &&
+            crossNewSiteIdx_ < static_cast<int>(availableSites.size());
+        if (!canCreateGroup)
+            ImGui::BeginDisabled();
+        if (ImGui::Button("Create"))
+        {
+            std::vector<std::pair<std::string, std::string>> members = {
+                {availableSites[crossNewSiteIdx_], crossNewUsername_}};
+            if (manager_.createCrossRegisterGroup(crossGroupName_, members))
+            {
+                addLog("info", "system",
+                       "Created group " + std::string(crossGroupName_));
+                std::memset(crossGroupName_, 0, sizeof(crossGroupName_));
+                std::memset(crossNewUsername_, 0, sizeof(crossNewUsername_));
+            }
+            else
+            {
+                addLog("error", "system",
+                       "Could not create group. Check the name, model and existing groups.");
+            }
+        }
+        if (!canCreateGroup)
+            ImGui::EndDisabled();
+        ImGui::TextColored(COL_TEXT_DIM,
+                           "A group can contain one model. The model must already exist.");
 
         ImGui::Spacing();
         ImGui::Separator();
@@ -5179,7 +5306,7 @@ namespace sm
                 }
 
                 // Add member — expanded inputs (two rows to avoid overlap)
-                auto sites = manager_.availableSites();
+                const auto &sites = availableSites;
                 float addAvail = ImGui::GetContentRegionAvail().x;
                 float spacing = ImGui::GetStyle().ItemSpacing.x;
 
@@ -5230,9 +5357,19 @@ namespace sm
                         ImGui::BeginDisabled();
                     if (ImGui::SmallButton("Add Member"))
                     {
-                        manager_.addToCrossRegisterGroup(
-                            group.groupName, sites[crossSiteIdx_], crossUsername_);
-                        std::memset(crossUsername_, 0, sizeof(crossUsername_));
+                        if (manager_.addToCrossRegisterGroup(
+                                group.groupName, sites[crossSiteIdx_], crossUsername_))
+                        {
+                            addLog("info", "system",
+                                   "Added " + std::string(crossUsername_) +
+                                       " to group " + group.groupName);
+                            std::memset(crossUsername_, 0, sizeof(crossUsername_));
+                        }
+                        else
+                        {
+                            addLog("error", "system",
+                                   "Could not add member. The model may already belong to a group.");
+                        }
                     }
                     if (!canAdd)
                         ImGui::EndDisabled();
@@ -5315,23 +5452,45 @@ namespace sm
             ImGui::PushStyleColor(ImGuiCol_Button, {0.15f, 0.55f, 0.25f, 1.0f});
             if (ImGui::Button("Add", {btnW, 0}))
             {
+                bool groupUpdated = false;
                 if (addToGroupSelectedIdx_ >= 0 && addToGroupSelectedIdx_ < (int)groups.size())
                 {
                     // Add to existing group
-                    manager_.addToCrossRegisterGroup(
-                        groups[addToGroupSelectedIdx_].groupName,
-                        addToGroupBotSite_, addToGroupBotUser_);
-                    addLog("info", "system", "Added " + addToGroupBotUser_ + " to group " + groups[addToGroupSelectedIdx_].groupName);
+                    if (manager_.addToCrossRegisterGroup(
+                            groups[addToGroupSelectedIdx_].groupName,
+                            addToGroupBotSite_, addToGroupBotUser_))
+                    {
+                        addLog("info", "system", "Added " + addToGroupBotUser_ +
+                                                     " to group " +
+                                                     groups[addToGroupSelectedIdx_].groupName);
+                        groupUpdated = true;
+                    }
+                    else
+                    {
+                        addLog("error", "system",
+                               "Could not add model. It may already belong to a group.");
+                    }
                 }
                 else if (std::strlen(addToGroupNewName_) > 0)
                 {
                     // Create new group with this bot as first member
                     std::vector<std::pair<std::string, std::string>> members = {
                         {addToGroupBotSite_, addToGroupBotUser_}};
-                    manager_.createCrossRegisterGroup(addToGroupNewName_, members);
-                    addLog("info", "system", "Created group " + std::string(addToGroupNewName_) + " with " + addToGroupBotUser_);
+                    if (manager_.createCrossRegisterGroup(addToGroupNewName_, members))
+                    {
+                        addLog("info", "system",
+                               "Created group " + std::string(addToGroupNewName_) +
+                                   " with " + addToGroupBotUser_);
+                        groupUpdated = true;
+                    }
+                    else
+                    {
+                        addLog("error", "system",
+                               "Could not create group. Check the name and existing memberships.");
+                    }
                 }
-                showAddToGroupPopup_ = false;
+                if (groupUpdated)
+                    showAddToGroupPopup_ = false;
             }
             ImGui::PopStyleColor();
 

@@ -78,6 +78,7 @@ namespace sm
         // Behavior
         bool minimizeToTray = true;    // Minimize to system tray instead of taskbar
         bool autoStartOnLogin = false; // Register in Windows startup
+        bool incognitoMode = false;    // Start minimized with the Error status filter
 
         // Debug
         bool debug = false;
