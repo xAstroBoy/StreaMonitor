@@ -97,7 +97,10 @@ namespace sm
         int started = 0;
         for (auto &entry : bots_)
         {
-            if (entry.autoStart && !entry.plugin->isRunning())
+            if (entry.autoStart &&
+                !findGroupForBotUnlocked(entry.plugin->username(),
+                                         entry.plugin->siteName()) &&
+                !entry.plugin->isRunning())
             {
                 entry.plugin->setStateCallback([this](const BotState &state)
                                                { emitEvent(ManagerEvent::BotStatusChanged, state.username + "_" + state.siteSlug); });
@@ -114,7 +117,9 @@ namespace sm
         int started = 0;
         for (auto &entry : bots_)
         {
-            if (!entry.plugin->isRunning())
+            if (!findGroupForBotUnlocked(entry.plugin->username(),
+                                         entry.plugin->siteName()) &&
+                !entry.plugin->isRunning())
             {
                 entry.plugin->setStateCallback([this](const BotState &state)
                                                { emitEvent(ManagerEvent::BotStatusChanged, state.username + "_" + state.siteSlug); });
@@ -126,7 +131,9 @@ namespace sm
         for (const auto &entry : bots_)
         {
             auto state = entry.plugin->getState();
-            configStore_.updateRunning(state.username, state.siteSlug, true);
+            const bool grouped =
+                findGroupForBotUnlocked(state.username, state.siteName) != nullptr;
+            configStore_.updateRunning(state.username, state.siteSlug, !grouped);
         }
         configStore_.save();
         spdlog::info("Started all {} bots", started);
@@ -292,6 +299,137 @@ namespace sm
 
         emitEvent(ManagerEvent::BotRemoved, username + "_" + slug, username);
         return true;
+    }
+
+    size_t BotManager::removeBots(
+        const std::vector<std::pair<std::string, std::string>> &bots)
+    {
+        if (bots.empty())
+            return 0;
+
+        std::vector<std::shared_ptr<SitePlugin>> pluginsToDestroy;
+        std::vector<std::pair<std::string, std::string>> removed;
+        std::set<std::string> affectedGroups;
+
+        {
+            std::lock_guard lock(mutex_);
+
+            for (const auto &[username, site] : bots)
+            {
+                auto it = std::find_if(bots_.begin(), bots_.end(),
+                                       [&](const BotEntry &entry)
+                                       {
+                                           return entry.plugin->username() == username &&
+                                                  (site.empty() ||
+                                                   entry.plugin->siteName() == site ||
+                                                   entry.plugin->siteSlug() == site);
+                                       });
+                if (it == bots_.end())
+                    continue;
+
+                const std::string siteName = it->plugin->siteName();
+                const std::string slug = it->plugin->siteSlug();
+                it->plugin->setStateCallback(nullptr);
+                it->plugin->requestQuit();
+
+                for (auto &group : crossRegisterGroups_)
+                {
+                    auto member = std::find_if(
+                        group.members.begin(), group.members.end(),
+                        [&](const auto &pair)
+                        {
+                            return pair.second == username &&
+                                   (pair.first == siteName || pair.first == slug ||
+                                    pair.first == site);
+                        });
+                    if (member != group.members.end())
+                    {
+                        affectedGroups.insert(group.groupName);
+                        group.members.erase(member);
+                    }
+                }
+
+                configStore_.remove(username, site);
+                removed.emplace_back(username, slug);
+                pluginsToDestroy.push_back(std::move(it->plugin));
+                bots_.erase(it);
+            }
+
+            for (auto groupIt = crossRegisterGroups_.begin();
+                 groupIt != crossRegisterGroups_.end();)
+            {
+                if (groupIt->members.empty())
+                {
+                    affectedGroups.insert(groupIt->groupName);
+                    groupIt = crossRegisterGroups_.erase(groupIt);
+                }
+                else
+                {
+                    ++groupIt;
+                }
+            }
+
+            configStore_.save();
+        }
+
+        // Stop and rebuild affected cycling groups after releasing the manager lock.
+        for (const auto &groupName : affectedGroups)
+        {
+            std::unique_ptr<ModelGroup> oldGroup;
+            CrossRegisterGroup groupSnapshot;
+            bool keepGroup = false;
+            bool restartGroup = false;
+            {
+                std::lock_guard lock(mutex_);
+                auto group = std::find_if(
+                    crossRegisterGroups_.begin(), crossRegisterGroups_.end(),
+                    [&](const CrossRegisterGroup &item)
+                    { return item.groupName == groupName; });
+                if (group != crossRegisterGroups_.end())
+                {
+                    groupSnapshot = *group;
+                    keepGroup = true;
+                }
+
+                auto runtime = std::find_if(
+                    groups_.begin(), groups_.end(),
+                    [&](const auto &item)
+                    { return item->groupName() == groupName; });
+                if (runtime != groups_.end())
+                {
+                    restartGroup = (*runtime)->isRunning();
+                    oldGroup = std::move(*runtime);
+                    groups_.erase(runtime);
+                }
+            }
+
+            if (oldGroup)
+                oldGroup->stop();
+
+            if (keepGroup)
+            {
+                auto replacement = std::make_unique<ModelGroup>(groupSnapshot.groupName);
+                for (const auto &[memberSite, memberUser] : groupSnapshot.members)
+                    replacement->addPairing(memberSite, memberUser);
+                if (restartGroup)
+                {
+                    replacement->setStateCallback(
+                        [this, groupName](const ModelGroupState &)
+                        { emitEvent(ManagerEvent::BotStatusChanged, "group:" + groupName); });
+                    replacement->start(config_);
+                }
+                std::lock_guard lock(mutex_);
+                groups_.push_back(std::move(replacement));
+            }
+        }
+
+        // Destruction joins recorder threads and writes trailers.
+        pluginsToDestroy.clear();
+
+        for (const auto &[username, slug] : removed)
+            emitEvent(ManagerEvent::BotRemoved, username + "_" + slug, username);
+
+        return removed.size();
     }
 
     void BotManager::deferRemoveBot(const std::string &username, const std::string &site)
@@ -1251,6 +1389,9 @@ namespace sm
     {
         std::lock_guard lock(mutex_);
 
+        if (groupName.empty() || members.empty())
+            return false;
+
         // Check if group already exists
         for (const auto &g : crossRegisterGroups_)
         {
@@ -1258,13 +1399,44 @@ namespace sm
                 return false;
         }
 
+        std::set<std::pair<std::string, std::string>> seenMembers;
+        std::vector<std::pair<std::string, std::string>> validatedMembers;
+        for (const auto &[site, user] : members)
+        {
+            if (site.empty() || user.empty() ||
+                !seenMembers.emplace(site, user).second ||
+                !findBot(user, site) ||
+                findGroupForBotUnlocked(user, site))
+            {
+                return false;
+            }
+            validatedMembers.emplace_back(site, user);
+        }
+
         CrossRegisterGroup group;
         group.groupName = groupName;
-        group.members = members;
+        group.members = std::move(validatedMembers);
 
         // Update ModelConfig for each member — set crossRegisterGroup field
         for (const auto &[site, user] : members)
+        {
             configStore_.setCrossRegisterGroup(user, site, groupName);
+            configStore_.updateRunning(user, site, false);
+
+            auto bot = std::find_if(
+                bots_.begin(), bots_.end(),
+                [&](const BotEntry &entry)
+                {
+                    return entry.plugin->username() == user &&
+                           (entry.plugin->siteName() == site ||
+                            entry.plugin->siteSlug() == site);
+                });
+            if (bot != bots_.end())
+            {
+                bot->autoStart = false;
+                bot->plugin->requestQuit();
+            }
+        }
 
         crossRegisterGroups_.push_back(std::move(group));
 
@@ -1281,30 +1453,32 @@ namespace sm
 
     bool BotManager::removeCrossRegisterGroup(const std::string &groupName)
     {
-        std::lock_guard lock(mutex_);
-        auto it = std::find_if(crossRegisterGroups_.begin(), crossRegisterGroups_.end(),
-                               [&](const CrossRegisterGroup &g)
-                               { return g.groupName == groupName; });
-        if (it == crossRegisterGroups_.end())
-            return false;
-
-        // Clear group reference from member configs
-        for (const auto &[site, user] : it->members)
-            configStore_.setCrossRegisterGroup(user, site, "");
-
-        crossRegisterGroups_.erase(it);
-
-        // Remove the ModelGroup object
-        auto git = std::find_if(groups_.begin(), groups_.end(),
-                                [&](const auto &g)
-                                { return g->groupName() == groupName; });
-        if (git != groups_.end())
+        std::unique_ptr<ModelGroup> groupToDestroy;
         {
-            (*git)->requestQuit();
-            groups_.erase(git);
+            std::lock_guard lock(mutex_);
+            auto it = std::find_if(crossRegisterGroups_.begin(), crossRegisterGroups_.end(),
+                                   [&](const CrossRegisterGroup &g)
+                                   { return g.groupName == groupName; });
+            if (it == crossRegisterGroups_.end())
+                return false;
+
+            for (const auto &[site, user] : it->members)
+                configStore_.setCrossRegisterGroup(user, site, "");
+            crossRegisterGroups_.erase(it);
+
+            auto runtime = std::find_if(groups_.begin(), groups_.end(),
+                                        [&](const auto &g)
+                                        { return g->groupName() == groupName; });
+            if (runtime != groups_.end())
+            {
+                groupToDestroy = std::move(*runtime);
+                groups_.erase(runtime);
+            }
+            configStore_.save();
         }
 
-        configStore_.save();
+        if (groupToDestroy)
+            groupToDestroy->stop();
         return true;
     }
 
@@ -1317,48 +1491,68 @@ namespace sm
         {
             if (g.groupName == groupName)
             {
+                if (site.empty() || username.empty())
+                    return false;
+
                 // Check if already a member
                 for (const auto &[s, u] : g.members)
                 {
                     if (s == site && u == username)
                         return false;
                 }
-                g.members.emplace_back(site, username);
+
+                if (findGroupForBotUnlocked(username, site))
+                    return false;
 
                 // Ensure the model exists as a bot entry + config
                 if (!findBot(username, site))
                 {
                     auto plugin = SiteRegistry::instance().create(site, username);
-                    if (plugin)
-                    {
-                        plugin->setStateCallback([this](const BotState &state)
-                                                 { emitEvent(ManagerEvent::BotStatusChanged, state.username + "_" + state.siteSlug); });
-
-                        // Add to config store if not already there
-                        if (!configStore_.find(username, site).has_value())
-                        {
-                            ModelConfig mc;
-                            mc.site = site;
-                            mc.username = username;
-                            mc.running = false;
-                            mc.crossRegisterGroup = groupName;
-                            configStore_.add(mc);
-                        }
-
-                        BotEntry entry;
-                        entry.plugin = std::move(plugin);
-                        entry.autoStart = false;
-                        bots_.push_back(std::move(entry));
-                        spdlog::info("Created bot entry for cross-register member {} [{}]", username, site);
-                    }
-                    else
+                    if (!plugin)
                     {
                         spdlog::warn("Unknown site '{}' for cross-register member '{}'", site, username);
+                        return false;
                     }
+
+                    plugin->setStateCallback([this](const BotState &state)
+                                             { emitEvent(ManagerEvent::BotStatusChanged, state.username + "_" + state.siteSlug); });
+
+                    if (!configStore_.find(username, site).has_value())
+                    {
+                        ModelConfig mc;
+                        mc.site = site;
+                        mc.username = username;
+                        mc.running = false;
+                        mc.crossRegisterGroup = groupName;
+                        configStore_.add(mc);
+                    }
+
+                    BotEntry entry;
+                    entry.plugin = std::move(plugin);
+                    entry.autoStart = false;
+                    bots_.push_back(std::move(entry));
+                    spdlog::info("Created bot entry for cross-register member {} [{}]", username, site);
                 }
+
+                g.members.emplace_back(site, username);
 
                 // Set group reference on model config and save
                 configStore_.setCrossRegisterGroup(username, site, groupName);
+                configStore_.updateRunning(username, site, false);
+
+                auto bot = std::find_if(
+                    bots_.begin(), bots_.end(),
+                    [&](const BotEntry &entry)
+                    {
+                        return entry.plugin->username() == username &&
+                               (entry.plugin->siteName() == site ||
+                                entry.plugin->siteSlug() == site);
+                    });
+                if (bot != bots_.end())
+                {
+                    bot->autoStart = false;
+                    bot->plugin->requestQuit();
+                }
 
                 // Sync with ModelGroup
                 for (auto &mg : groups_)
@@ -1380,35 +1574,51 @@ namespace sm
         const std::string &groupName,
         const std::string &site, const std::string &username)
     {
-        std::lock_guard lock(mutex_);
-        for (auto &g : crossRegisterGroups_)
+        std::unique_ptr<ModelGroup> emptyGroup;
         {
-            if (g.groupName == groupName)
-            {
-                auto it = std::find_if(g.members.begin(), g.members.end(),
-                                       [&](const auto &p)
-                                       { return p.first == site && p.second == username; });
-                if (it != g.members.end())
-                {
-                    // Clear group reference on model config
-                    configStore_.setCrossRegisterGroup(it->second, it->first, "");
-                    g.members.erase(it);
+            std::lock_guard lock(mutex_);
+            auto groupIt = std::find_if(
+                crossRegisterGroups_.begin(), crossRegisterGroups_.end(),
+                [&](const CrossRegisterGroup &group)
+                { return group.groupName == groupName; });
+            if (groupIt == crossRegisterGroups_.end())
+                return false;
 
-                    // Sync with ModelGroup
-                    for (auto &mg : groups_)
-                    {
-                        if (mg->groupName() == groupName)
-                        {
-                            mg->removePairing(site, username);
-                            break;
-                        }
-                    }
-                    configStore_.save();
-                    return true;
+            auto memberIt = std::find_if(
+                groupIt->members.begin(), groupIt->members.end(),
+                [&](const auto &member)
+                { return member.first == site && member.second == username; });
+            if (memberIt == groupIt->members.end())
+                return false;
+
+            configStore_.setCrossRegisterGroup(memberIt->second, memberIt->first, "");
+            groupIt->members.erase(memberIt);
+
+            auto runtime = std::find_if(
+                groups_.begin(), groups_.end(),
+                [&](const auto &group)
+                { return group->groupName() == groupName; });
+
+            if (groupIt->members.empty())
+            {
+                crossRegisterGroups_.erase(groupIt);
+                if (runtime != groups_.end())
+                {
+                    emptyGroup = std::move(*runtime);
+                    groups_.erase(runtime);
                 }
             }
+            else if (runtime != groups_.end())
+            {
+                (*runtime)->removePairing(site, username);
+            }
+
+            configStore_.save();
         }
-        return false;
+
+        if (emptyGroup)
+            emptyGroup->stop();
+        return true;
     }
 
     std::vector<CrossRegisterGroup> BotManager::getCrossRegisterGroups() const
@@ -1632,6 +1842,24 @@ namespace sm
                 (site.empty() || entry.plugin->siteName() == site ||
                  entry.plugin->siteSlug() == site))
                 return entry.plugin.get();
+        }
+        return nullptr;
+    }
+
+    CrossRegisterGroup *BotManager::findGroupForBotUnlocked(
+        const std::string &username, const std::string &site)
+    {
+        for (auto &group : crossRegisterGroups_)
+        {
+            for (const auto &[memberSite, memberUser] : group.members)
+            {
+                if (memberUser == username &&
+                    (site.empty() || memberSite == site ||
+                     SiteRegistry::instance().nameToSlug(memberSite) == site))
+                {
+                    return &group;
+                }
+            }
         }
         return nullptr;
     }
