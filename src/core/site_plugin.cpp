@@ -1666,21 +1666,40 @@ namespace sm
 
         bool ok = result.success;
 
-        // Post-download cleanup (Python: _post_download_cleanup)
-        ok = postDownloadCleanup(outputPath, ok);
+        // Process every file created during the session. Resolution changes
+        // can move the active recording between the desktop and Mobile folders.
+        if (result.outputFiles.empty())
+            result.outputFiles.push_back(outputPath);
+
+        bool anyValidOutput = false;
+        for (const auto &recordedFile : result.outputFiles)
+        {
+            std::error_code ec;
+            if (!fs::exists(recordedFile, ec) || fs::file_size(recordedFile, ec) == 0)
+                continue;
+
+            if (postDownloadCleanup(recordedFile, ok))
+                anyValidOutput = true;
+        }
+        ok = ok && anyValidOutput;
 
         // Update total bytes
         if (ok)
         {
-            std::error_code ec;
-            if (fs::exists(outputPath, ec))
+            uint64_t sessionBytes = 0;
+            for (const auto &recordedFile : result.outputFiles)
             {
-                auto fileSize = fs::file_size(outputPath, ec);
+                std::error_code ec;
+                if (!fs::exists(recordedFile, ec))
+                    continue;
+
+                auto fileSize = fs::file_size(recordedFile, ec);
+                sessionBytes += fileSize;
                 logger_->info("Recording ended successfully: {} ({} bytes)",
-                              outputPath, fileSize);
-                std::lock_guard lock(stateMutex_);
-                state_.totalBytes += fileSize;
+                              recordedFile, fileSize);
             }
+            std::lock_guard lock(stateMutex_);
+            state_.totalBytes += sessionBytes;
         }
         else
         {
