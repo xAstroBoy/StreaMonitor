@@ -164,11 +164,11 @@ namespace sm
 
         void add(const ModelConfig &model);
         bool remove(const std::string &username, const std::string &siteslug = "");
-        void updateStatus(const std::string &username, const std::string &siteslug,
+        bool updateStatus(const std::string &username, const std::string &siteslug,
                           Status status, bool recording);
-        void updateRunning(const std::string &username, const std::string &siteslug,
+        bool updateRunning(const std::string &username, const std::string &siteslug,
                            bool running);
-        void setCrossRegisterGroup(const std::string &username, const std::string &site,
+        bool setCrossRegisterGroup(const std::string &username, const std::string &site,
                                    const std::string &groupName);
 
         std::vector<ModelConfig> getAll() const;
