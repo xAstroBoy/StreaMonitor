@@ -68,13 +68,37 @@ namespace sm
         // Rebuild cross-register groups from per-model config entries
         {
             std::unordered_map<std::string, std::vector<std::pair<std::string, std::string>>> groupMembers;
+            std::set<std::pair<std::string, std::string>> groupedBots;
             for (const auto &model : models)
             {
-                if (!model.crossRegisterGroup.empty())
-                    groupMembers[model.crossRegisterGroup].emplace_back(model.site, model.username);
+                if (model.crossRegisterGroup.empty())
+                    continue;
+
+                auto *bot = findBot(model.username, model.site);
+                if (!bot)
+                {
+                    spdlog::warn("Skipping missing group member {} [{}] from group '{}'",
+                                 model.username, model.site, model.crossRegisterGroup);
+                    continue;
+                }
+
+                const std::string canonicalSite = bot->siteName();
+                const std::string canonicalSlug = bot->siteSlug();
+                if (!groupedBots.emplace(model.username, canonicalSlug).second)
+                {
+                    spdlog::warn("Skipping duplicate group member {} [{}]",
+                                 model.username, canonicalSite);
+                    continue;
+                }
+
+                groupMembers[model.crossRegisterGroup].emplace_back(
+                    canonicalSite, model.username);
             }
             for (auto &[name, members] : groupMembers)
             {
+                if (members.empty())
+                    continue;
+
                 CrossRegisterGroup grp;
                 grp.groupName = name;
                 grp.members = std::move(members);
@@ -85,6 +109,8 @@ namespace sm
                 for (const auto &[site, user] : crossRegisterGroups_.back().members)
                     mg->addPairing(site, user);
                 groups_.push_back(std::move(mg));
+                spdlog::info("Rebuilt group '{}' with {} member(s)",
+                             name, crossRegisterGroups_.back().members.size());
             }
             if (!crossRegisterGroups_.empty())
                 spdlog::info("Rebuilt {} cross-register groups from config", crossRegisterGroups_.size());
@@ -1403,25 +1429,41 @@ namespace sm
         std::vector<std::pair<std::string, std::string>> validatedMembers;
         for (const auto &[site, user] : members)
         {
-            if (site.empty() || user.empty() ||
-                !seenMembers.emplace(site, user).second ||
-                !findBot(user, site) ||
-                findGroupForBotUnlocked(user, site))
+            if (site.empty() || user.empty())
+                return false;
+
+            auto *bot = findBot(user, site);
+            if (!bot)
+                return false;
+
+            const std::string canonicalSite = bot->siteName();
+            const std::string canonicalSlug = bot->siteSlug();
+            if (!seenMembers.emplace(canonicalSlug, user).second ||
+                findGroupForBotUnlocked(user, canonicalSite) ||
+                !configStore_.find(user, canonicalSite).has_value())
             {
                 return false;
             }
-            validatedMembers.emplace_back(site, user);
+            validatedMembers.emplace_back(canonicalSite, user);
         }
 
         CrossRegisterGroup group;
         group.groupName = groupName;
-        group.members = std::move(validatedMembers);
+        group.members = validatedMembers;
 
-        // Update ModelConfig for each member — set crossRegisterGroup field
-        for (const auto &[site, user] : members)
+        std::vector<std::pair<std::string, std::string>> savedMembers;
+        for (const auto &[site, user] : validatedMembers)
         {
-            configStore_.setCrossRegisterGroup(user, site, groupName);
-            configStore_.updateRunning(user, site, false);
+            if (!configStore_.setCrossRegisterGroup(user, site, groupName) ||
+                !configStore_.updateRunning(user, site, false))
+            {
+                configStore_.setCrossRegisterGroup(user, site, "");
+                for (const auto &[savedSite, savedUser] : savedMembers)
+                    configStore_.setCrossRegisterGroup(savedUser, savedSite, "");
+                spdlog::error("Failed to persist all members of group '{}'", groupName);
+                return false;
+            }
+            savedMembers.emplace_back(site, user);
 
             auto bot = std::find_if(
                 bots_.begin(), bots_.end(),
@@ -1442,12 +1484,14 @@ namespace sm
 
         // Create the actual ModelGroup with its cycling thread
         auto mg = std::make_unique<ModelGroup>(groupName);
-        for (const auto &[site, user] : members)
+        for (const auto &[site, user] : validatedMembers)
             mg->addPairing(site, user);
         groups_.push_back(std::move(mg));
 
         emitEvent(ManagerEvent::ConfigSaved, groupName, "Cross-register group created");
         configStore_.save();
+        spdlog::info("Saved group '{}' with {} member(s)",
+                     groupName, validatedMembers.size());
         return true;
     }
 
@@ -1494,16 +1538,6 @@ namespace sm
                 if (site.empty() || username.empty())
                     return false;
 
-                // Check if already a member
-                for (const auto &[s, u] : g.members)
-                {
-                    if (s == site && u == username)
-                        return false;
-                }
-
-                if (findGroupForBotUnlocked(username, site))
-                    return false;
-
                 // Ensure the model exists as a bot entry + config
                 if (!findBot(username, site))
                 {
@@ -1517,10 +1551,11 @@ namespace sm
                     plugin->setStateCallback([this](const BotState &state)
                                              { emitEvent(ManagerEvent::BotStatusChanged, state.username + "_" + state.siteSlug); });
 
-                    if (!configStore_.find(username, site).has_value())
+                    const std::string canonicalSite = plugin->siteName();
+                    if (!configStore_.find(username, canonicalSite).has_value())
                     {
                         ModelConfig mc;
-                        mc.site = site;
+                        mc.site = canonicalSite;
                         mc.username = username;
                         mc.running = false;
                         mc.crossRegisterGroup = groupName;
@@ -1534,19 +1569,44 @@ namespace sm
                     spdlog::info("Created bot entry for cross-register member {} [{}]", username, site);
                 }
 
-                g.members.emplace_back(site, username);
+                auto *botPlugin = findBot(username, site);
+                if (!botPlugin)
+                    return false;
 
-                // Set group reference on model config and save
-                configStore_.setCrossRegisterGroup(username, site, groupName);
-                configStore_.updateRunning(username, site, false);
+                const std::string canonicalSite = botPlugin->siteName();
+                const std::string canonicalSlug = botPlugin->siteSlug();
+
+                for (const auto &[memberSite, memberUser] : g.members)
+                {
+                    if (memberUser == username &&
+                        (memberSite == canonicalSite ||
+                         SiteRegistry::instance().nameToSlug(memberSite) == canonicalSlug))
+                    {
+                        return false;
+                    }
+                }
+
+                if (findGroupForBotUnlocked(username, canonicalSite))
+                    return false;
+
+                if (!configStore_.setCrossRegisterGroup(username, canonicalSite, groupName) ||
+                    !configStore_.updateRunning(username, canonicalSite, false))
+                {
+                    configStore_.setCrossRegisterGroup(username, canonicalSite, "");
+                    spdlog::error("Failed to persist {} [{}] in group '{}'",
+                                  username, canonicalSite, groupName);
+                    return false;
+                }
+
+                g.members.emplace_back(canonicalSite, username);
 
                 auto bot = std::find_if(
                     bots_.begin(), bots_.end(),
                     [&](const BotEntry &entry)
                     {
                         return entry.plugin->username() == username &&
-                               (entry.plugin->siteName() == site ||
-                                entry.plugin->siteSlug() == site);
+                               (entry.plugin->siteName() == canonicalSite ||
+                                entry.plugin->siteSlug() == canonicalSlug);
                     });
                 if (bot != bots_.end())
                 {
@@ -1559,11 +1619,13 @@ namespace sm
                 {
                     if (mg->groupName() == groupName)
                     {
-                        mg->addPairing(site, username);
+                        mg->addPairing(canonicalSite, username);
                         break;
                     }
                 }
                 configStore_.save();
+                spdlog::info("Saved group '{}' with {} member(s)",
+                             groupName, g.members.size());
                 return true;
             }
         }
