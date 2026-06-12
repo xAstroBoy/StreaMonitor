@@ -176,10 +176,15 @@ namespace sm
 
         // Cross-register dialog
         char crossGroupName_[128] = {};
+        char crossNewUsername_[256] = {};
+        int crossNewSiteIdx_ = 0;
         char crossUsername_[256] = {};
         int crossSiteIdx_ = 0;
         std::string focusCrossRegisterGroup_; // scroll to this group when opening window
         char bulkGroupName_[128] = {};        // "Create Group" popup from bulk selection
+        std::vector<std::pair<std::string, std::string>> pendingRemoveTargets_;
+        std::vector<std::string> pendingRemoveGroups_;
+        int pendingRemoveRecordingCount_ = 0;
 
         // Add-to-Group popup state (from right-click context menu)
         bool showAddToGroupPopup_ = false;
@@ -314,6 +319,7 @@ namespace sm
 #endif
         bool editMinimizeToTray_ = true;
         bool editAutoStart_ = false;
+        bool editIncognitoMode_ = false;
         bool editEnablePreviewCapture_ = true;
         bool editThumbnailEnabled_ = true;
         int editThumbnailWidth_ = 1280;

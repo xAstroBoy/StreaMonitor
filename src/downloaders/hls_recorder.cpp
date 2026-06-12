@@ -3341,6 +3341,16 @@ namespace sm
         // Local mutable copy of output path — resolution changes may
         // require switching to a different file mid-recording.
         std::string currentOutputPath = outputPath;
+        auto rememberOutputFile = [&result](const std::string &path)
+        {
+            if (path.empty())
+                return;
+            if (std::find(result.outputFiles.begin(), result.outputFiles.end(), path) ==
+                result.outputFiles.end())
+            {
+                result.outputFiles.push_back(path);
+            }
+        };
 
         // Ensure output directory exists
         auto outputDir = std::filesystem::path(currentOutputPath).parent_path();
@@ -3713,6 +3723,7 @@ namespace sm
                                     avformat_free_context(state.outputCtx);
                                     state.outputCtx = nullptr;
                                 }
+                                rememberOutputFile(currentOutputPath);
                                 if (state.videoEncCtx)
                                 {
                                     avcodec_free_context(&state.videoEncCtx);
@@ -4295,6 +4306,10 @@ namespace sm
                 std::filesystem::file_size(currentOutputPath, fsEc) == 0)
             {
                 std::filesystem::remove(currentOutputPath, fsEc);
+            }
+            else if (std::filesystem::exists(currentOutputPath, fsEc))
+            {
+                rememberOutputFile(currentOutputPath);
             }
         }
         catch (...)

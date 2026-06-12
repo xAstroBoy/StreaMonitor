@@ -776,22 +776,31 @@ namespace sm
         auto result = recorder.record(videoUrl, outputPath, token,
                                       config.userAgent, "", {}, {}, mUrl);
 
-        // Post-recording validation
-        std::error_code ec;
-        if (std::filesystem::exists(outputPath, ec))
+        // Post-recording validation. The recorder may have switched between
+        // desktop and Mobile output files after an orientation change.
+        if (result.outputFiles.empty())
+            result.outputFiles.push_back(outputPath);
+
+        bool hasValidOutput = false;
+        for (const auto &recordedFile : result.outputFiles)
         {
-            auto fileSize = std::filesystem::file_size(outputPath, ec);
+            std::error_code ec;
+            if (!std::filesystem::exists(recordedFile, ec))
+                continue;
+
+            auto fileSize = std::filesystem::file_size(recordedFile, ec);
             if (fileSize == 0)
             {
-                std::filesystem::remove(outputPath, ec);
+                std::filesystem::remove(recordedFile, ec);
                 spdlog::warn("[Group:{}] Removed zero-byte output", groupName_);
-                return false;
+                continue;
             }
+            hasValidOutput = true;
             spdlog::info("[Group:{}] Recording complete: {} ({} bytes)",
-                         groupName_, outputPath, fileSize);
+                         groupName_, recordedFile, fileSize);
         }
 
-        return result.success;
+        return result.success && hasValidOutput;
     }
 
     // ─────────────────────────────────────────────────────────────────

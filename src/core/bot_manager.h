@@ -59,6 +59,7 @@ namespace sm
         bool addBot(const std::string &username, const std::string &site,
                     bool autoStart = true);
         bool removeBot(const std::string &username, const std::string &site = "");
+        size_t removeBots(const std::vector<std::pair<std::string, std::string>> &bots);
         // Deferred removal: posts removeBot on a tracked background thread.
         // Safe to call from a bot's own thread (avoids self-join deadlock).
         void deferRemoveBot(const std::string &username, const std::string &site = "");
@@ -164,6 +165,8 @@ namespace sm
         SitePlugin *findBot(const std::string &username, const std::string &site = "");
         const SitePlugin *findBot(const std::string &username, const std::string &site = "") const;
         std::shared_ptr<SitePlugin> findBotShared(const std::string &username, const std::string &site = "");
+        CrossRegisterGroup *findGroupForBotUnlocked(const std::string &username,
+                                                    const std::string &site);
         void emitEvent(ManagerEvent::Type type, const std::string &botId,
                        const std::string &msg = "");
 
