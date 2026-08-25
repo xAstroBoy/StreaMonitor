@@ -8,6 +8,43 @@
 namespace sm
 {
 
+    namespace
+    {
+        constexpr const char *kChromeUserAgent =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36";
+
+        const std::map<std::string, std::string> &stripChatBrowserHeaders()
+        {
+            static const std::map<std::string, std::string> headers = {
+                {"Accept", "application/json, text/plain, */*"},
+                {"Accept-Language", "en-US,en;q=0.9"},
+                {"Referer", "https://stripchat.com/"},
+                {"Sec-Fetch-Dest", "empty"},
+                {"Sec-Fetch-Mode", "cors"},
+                {"Sec-Fetch-Site", "same-origin"},
+            };
+            return headers;
+        }
+
+        HttpResponse getStripChatApi(HttpClient &client, const std::string &url,
+                                     int timeoutSec)
+        {
+            HttpRequest req;
+            req.url = url;
+            req.timeoutSec = timeoutSec;
+            req.userAgent = kChromeUserAgent;
+            req.headers = stripChatBrowserHeaders();
+            return client.get(req);
+        }
+
+        void configureStripChatBrowserSession(HttpClient &client)
+        {
+            client.setDefaultUserAgent(kChromeUserAgent);
+            client.setDefaultHeaders(stripChatBrowserHeaders());
+        }
+    } // namespace
+
     REGISTER_SITE(StripChat);
 
     // Static members for one-time mouflon init
@@ -54,8 +91,10 @@ namespace sm
         if (!mouflonInitialized_)
         {
             HttpClient tmpHttp;
-            tmpHttp.setDefaultUserAgent(
-                "Mozilla/5.0 (X11; Ubuntu; Linux x86_64; rv:135.0) Gecko/20100101 Firefox/135.0");
+            // curl_cffi's Python implementation uses a Chrome-impersonating
+            // session for this request.  Keep the native session consistently
+            // Chrome-shaped for both the static config and the MMP assets.
+            configureStripChatBrowserSession(tmpHttp);
             MouflonKeys::instance().initialize(tmpHttp);
             mouflonInitialized_ = true;
         }
@@ -93,11 +132,18 @@ namespace sm
         // Lazy mouflon init — runs once, on first status check (not in constructor)
         ensureMouflonInit();
 
+        // StripChat removed the reliable room-ID path from the /cam payload.
+        // Resolve it independently, as the current Python site patch does.
+        // A lookup failure is non-fatal because /cam is still authoritative
+        // for status and stream metadata.
+        if (modelId_ == 0)
+            resolveModelId();
+
         // Python: /api/front/v2/models/username/{username}/cam?uniq={16random}
         std::string url = "https://stripchat.com/api/front/v2/models/username/" +
-                          username() + "/cam?uniq=" + generateUniq();
+                          HttpClient::urlEncode(username()) + "/cam?uniq=" + generateUniq();
 
-        auto resp = http().get(url, 30);
+        auto resp = getStripChatApi(http(), url, 30);
 
         // Connection error (DNS, timeout, etc.) — NOT a rate limit!
         if (resp.isConnectionError())
@@ -173,8 +219,13 @@ namespace sm
             std::string statusLower = status;
             std::transform(statusLower.begin(), statusLower.end(), statusLower.begin(), ::tolower);
 
-            // Model ID from user.user.id
-            modelId_ = userInner.value("id", (int64_t)0);
+            // Keep the dedicated lookup result if /cam omits the ID.
+            auto camModelId = userInner.value("id", (int64_t)0);
+            if (camModelId != 0)
+            {
+                modelId_ = camModelId;
+                setRoomId(std::to_string(modelId_));
+            }
 
             // Canonical username from API — CDN paths may be case-sensitive
             std::string apiUsername = userInner.value("username", "");
@@ -273,6 +324,52 @@ namespace sm
             setLastError(std::string("JSON parse error: ") + e.what(), 0);
             logger_->error("Parse error: {}", e.what());
             return Status::RateLimit;
+        }
+    }
+
+    bool StripChat::resolveModelId()
+    {
+        const auto currentUsername = username();
+        const auto url = "https://stripchat.com/api/front/users/user-ids/" +
+                         HttpClient::urlEncode(currentUsername);
+        const auto resp = getStripChatApi(http(), url, 30);
+
+        if (resp.isConnectionError())
+        {
+            logger_->warn("Failed to get room ID for {}: {}", currentUsername, resp.error);
+            return false;
+        }
+        if (!resp.ok())
+        {
+            logger_->warn("Failed to get room ID for {}: HTTP {}",
+                          currentUsername, resp.statusCode);
+            return false;
+        }
+
+        try
+        {
+            const auto data = nlohmann::json::parse(resp.body);
+            if (!data.contains("id"))
+                return false;
+
+            int64_t id = 0;
+            if (data["id"].is_number_integer())
+                id = data["id"].get<int64_t>();
+            else if (data["id"].is_string())
+                id = std::stoll(data["id"].get<std::string>());
+
+            if (id == 0)
+                return false;
+
+            modelId_ = id;
+            setRoomId(std::to_string(modelId_));
+            return true;
+        }
+        catch (const std::exception &e)
+        {
+            logger_->warn("Failed to parse room ID response for {}: {}",
+                          currentUsername, e.what());
+            return false;
         }
     }
 

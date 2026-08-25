@@ -43,6 +43,11 @@ namespace sm
         // Spy private: attempt to get spy stream URL (Issue #8)
         std::string getSpyStreamUrl();
 
+        // Resolve the numeric model/room ID through StripChat's dedicated
+        // username lookup endpoint.  This no longer depends on the /cam
+        // response containing user.user.id.
+        bool resolveModelId();
+
         nlohmann::json lastInfo_;
         int64_t modelId_ = 0;
         std::string hlsStreamName_;
