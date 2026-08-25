@@ -1,10 +1,48 @@
 #include "config/config.h"
+#include "core/site_plugin.h"
 #include <spdlog/spdlog.h>
+#include <algorithm>
+#include <cctype>
 #include <fstream>
 #include <cstdlib>
 
 namespace sm
 {
+    namespace
+    {
+        std::string canonicalSiteId(const std::string &site)
+        {
+            std::string lowered = site;
+            std::transform(lowered.begin(), lowered.end(), lowered.begin(),
+                           [](unsigned char c)
+                           { return static_cast<char>(std::tolower(c)); });
+
+            const auto &registry = SiteRegistry::instance();
+            for (const auto &siteName : registry.siteNames())
+            {
+                std::string loweredName = siteName;
+                std::transform(loweredName.begin(), loweredName.end(), loweredName.begin(),
+                               [](unsigned char c)
+                               { return static_cast<char>(std::tolower(c)); });
+
+                std::string slug = registry.nameToSlug(siteName);
+                std::string loweredSlug = slug;
+                std::transform(loweredSlug.begin(), loweredSlug.end(), loweredSlug.begin(),
+                               [](unsigned char c)
+                               { return static_cast<char>(std::tolower(c)); });
+
+                if (lowered == loweredName || lowered == loweredSlug)
+                    return loweredSlug;
+            }
+            return lowered;
+        }
+
+        bool siteMatches(const std::string &storedSite, const std::string &requestedSite)
+        {
+            return requestedSite.empty() ||
+                   canonicalSiteId(storedSite) == canonicalSiteId(requestedSite);
+        }
+    }
 
     // ─────────────────────────────────────────────────────────────────
     // JSON serialization for ModelConfig
@@ -293,7 +331,8 @@ namespace sm
                                  {
                                      if (siteslug.empty())
                                          return m.username == username;
-                                     return m.username == username && m.site == siteslug;
+                                     return m.username == username &&
+                                            siteMatches(m.site, siteslug);
                                  });
         if (it != models_.end())
         {
@@ -303,29 +342,37 @@ namespace sm
         return false;
     }
 
-    void ModelConfigStore::updateStatus(const std::string &username, const std::string &siteslug,
+    bool ModelConfigStore::updateStatus(const std::string &username, const std::string &siteslug,
                                         Status status, bool recording)
     {
         std::lock_guard lock(mutex_);
+        bool updated = false;
         for (auto &m : models_)
         {
-            if (m.username == username && (siteslug.empty() || m.site == siteslug))
+            if (m.username == username && siteMatches(m.site, siteslug))
             {
                 m.lastStatus = status;
                 m.recording = recording;
+                updated = true;
             }
         }
+        return updated;
     }
 
-    void ModelConfigStore::updateRunning(const std::string &username, const std::string &siteslug,
+    bool ModelConfigStore::updateRunning(const std::string &username, const std::string &siteslug,
                                          bool running)
     {
         std::lock_guard lock(mutex_);
+        bool updated = false;
         for (auto &m : models_)
         {
-            if (m.username == username && (siteslug.empty() || m.site == siteslug))
+            if (m.username == username && siteMatches(m.site, siteslug))
+            {
                 m.running = running;
+                updated = true;
+            }
         }
+        return updated;
     }
 
     std::vector<ModelConfig> ModelConfigStore::getAll() const
@@ -334,15 +381,20 @@ namespace sm
         return models_;
     }
 
-    void ModelConfigStore::setCrossRegisterGroup(const std::string &username, const std::string &site,
+    bool ModelConfigStore::setCrossRegisterGroup(const std::string &username, const std::string &site,
                                                  const std::string &groupName)
     {
         std::lock_guard lock(mutex_);
+        bool updated = false;
         for (auto &m : models_)
         {
-            if (m.username == username && (site.empty() || m.site == site))
+            if (m.username == username && siteMatches(m.site, site))
+            {
                 m.crossRegisterGroup = groupName;
+                updated = true;
+            }
         }
+        return updated;
     }
 
     std::optional<ModelConfig> ModelConfigStore::find(const std::string &username,
@@ -351,7 +403,7 @@ namespace sm
         std::lock_guard lock(mutex_);
         for (const auto &m : models_)
         {
-            if (m.username == username && (siteslug.empty() || m.site == siteslug))
+            if (m.username == username && siteMatches(m.site, siteslug))
                 return m;
         }
         return std::nullopt;
@@ -501,6 +553,8 @@ namespace sm
                 minimizeToTray = j["minimize_to_tray"];
             if (j.contains("auto_start_on_login"))
                 autoStartOnLogin = j["auto_start_on_login"];
+            if (j.contains("incognito_mode"))
+                incognitoMode = j["incognito_mode"];
             if (j.contains("debug"))
                 debug = j["debug"];
             if (j.contains("log_level"))
@@ -679,6 +733,7 @@ namespace sm
         j["verify_ssl"] = verifySsl;
         j["minimize_to_tray"] = minimizeToTray;
         j["auto_start_on_login"] = autoStartOnLogin;
+        j["incognito_mode"] = incognitoMode;
         j["debug"] = debug;
         j["log_level"] = logLevel;
         j["auto_remove_non_existent"] = autoRemoveNonExistent;

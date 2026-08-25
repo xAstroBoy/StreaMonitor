@@ -21,6 +21,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <climits>
+#include <vector>
 
 // Forward declare FFmpeg types to avoid header pollution
 struct AVFormatContext;
@@ -50,6 +51,7 @@ namespace sm
         uint32_t packetsDropped = 0;
         uint32_t stallsDetected = 0;
         uint32_t restartsPerformed = 0;
+        std::vector<std::string> outputFiles;
     };
 
     // ── Progress callback ───────────────────────────────────────────
