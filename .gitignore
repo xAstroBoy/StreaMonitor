@@ -1,5 +1,6 @@
 # ── Build ──
 build/
+build_*/
 cmake-build-*/
 out/
 dist/
@@ -38,6 +39,9 @@ compile_commands.json
 # ── Logs ──
 *.log
 build_log.txt
+
+# ── Secrets ──
+.env
 
 # ── User / runtime config ──
 app_config.json

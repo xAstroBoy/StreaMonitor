@@ -47,7 +47,7 @@ jobs:
       - name: Setup vcpkg
         uses: lukka/run-vcpkg@v11
         with:
-          vcpkgGitCommitId: 'e0edebd1dc2d03cf7d02349df91de74ef4d0c00e'  # 2026.02.27
+          vcpkgGitCommitId: 'c0991b94587f8493967303e45572cb187817cc9b'
 
       # Explicit cache for vcpkg installed packages (FFmpeg MSYS2 builds bypass x-gha)
       - name: Cache vcpkg installed packages
@@ -64,6 +64,17 @@ jobs:
       - uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
+
+      - name: Download N_m3u8DL-RE
+        shell: pwsh
+        run: |
+          $archive = 'N_m3u8DL-RE-win-x64.zip'
+          Invoke-WebRequest -Uri 'https://github.com/nilaoda/N_m3u8DL-RE/releases/download/v0.5.1-beta/N_m3u8DL-RE_v0.5.1-beta_win-x64_20251029.zip' -OutFile $archive
+          $expected = '7E2E5E64C2893AEF118FEBC2213CD43706FCE8BD0FFD5E8DD94024D79EA365E9'
+          $actual = (Get-FileHash $archive -Algorithm SHA256).Hash
+          if ($actual -ne $expected) { throw "N_m3u8DL-RE checksum mismatch: $actual" }
+          Expand-Archive -Path $archive -DestinationPath . -Force
+          if (-not (Test-Path 'N_m3u8DL-RE.exe')) { throw 'N_m3u8DL-RE.exe missing from archive' }
 
       - name: Build & Package
         run: python build.py --no-bump --no-deploy
@@ -109,6 +120,14 @@ jobs:
             libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev \
             libxkbcommon-dev libwayland-dev \
             libnghttp2-dev
+
+      - name: Download N_m3u8DL-RE
+        run: |
+          archive='N_m3u8DL-RE-linux-x64.tar.gz'
+          curl -fL 'https://github.com/nilaoda/N_m3u8DL-RE/releases/download/v0.5.1-beta/N_m3u8DL-RE_v0.5.1-beta_linux-x64_20251029.tar.gz' -o "$archive"
+          echo '2ACCE91B64AF3EE676A32D1002E1382840D81F430E1B7F8D5B151CE1EB6FB590  N_m3u8DL-RE-linux-x64.tar.gz' | sha256sum -c -
+          tar -xzf "$archive"
+          test -x N_m3u8DL-RE || chmod +x N_m3u8DL-RE
 
       - name: Build & Package
         run: python3 build.py --no-bump --system-libs --no-deploy

@@ -61,6 +61,8 @@ namespace sm
             j["country"] = m.country;
         if (!m.crossRegisterGroup.empty())
             j["crossRegisterGroup"] = m.crossRegisterGroup;
+        if (m.useProxy)
+            j["useProxy"] = true;
         // VR config (only persist if it's a VR model)
         if (m.vrConfig.isVR())
         {
@@ -100,6 +102,8 @@ namespace sm
             return Status::Cloudflare;
         if (s == "LONG_OFFLINE")
             return Status::LongOffline;
+        if (s == "PAUSED" || s == "Paused" || s == "NOT_RUNNING" || s == "Not Running")
+            return Status::NotRunning;
         return Status::Unknown;
     }
 
@@ -116,6 +120,7 @@ namespace sm
             j.at("country").get_to(m.country);
         if (j.contains("crossRegisterGroup"))
             j.at("crossRegisterGroup").get_to(m.crossRegisterGroup);
+        m.useProxy = j.value("useProxy", false);
         // VR config
         if (j.contains("vr") && j["vr"].is_object())
         {
@@ -144,6 +149,16 @@ namespace sm
         {
             spdlog::info("Config file not found, starting fresh: {}", path.string());
             return;
+        }
+
+        // Skip empty files (e.g. first boot with Docker volume)
+        {
+            std::error_code ec;
+            if (std::filesystem::file_size(path, ec) == 0 && !ec)
+            {
+                spdlog::info("Config file is empty, starting fresh: {}", path.string());
+                return;
+            }
         }
 
         // Try loading from the primary config file
@@ -316,7 +331,7 @@ namespace sm
         // Check for duplicate
         for (const auto &m : models_)
         {
-            if (m.username == model.username && m.site == model.site)
+            if (m.username == model.username && siteMatches(m.site, model.site))
                 return;
         }
         models_.push_back(model);
@@ -397,6 +412,16 @@ namespace sm
         return updated;
     }
 
+    void ModelConfigStore::setUseProxy(const std::string &username, const std::string &site, bool useProxy)
+    {
+        std::lock_guard lock(mutex_);
+        for (auto &m : models_)
+        {
+            if (m.username == username && siteMatches(m.site, site))
+                m.useProxy = useProxy;
+        }
+    }
+
     std::optional<ModelConfig> ModelConfigStore::find(const std::string &username,
                                                       const std::string &siteslug) const
     {
@@ -465,11 +490,13 @@ namespace sm
 
     void AppConfig::loadFromEnv()
     {
+        configDir = getEnv("STRMNTR_CONFIG_DIR", configDir.string());
         downloadsDir = getEnv("STRMNTR_DOWNLOAD_DIR", downloadsDir.string());
         container = parseContainerFormat(getEnv("STRMNTR_CONTAINER", "mkv"));
         wantedResolution = getEnvInt("STRMNTR_RESOLUTION", wantedResolution);
         ffmpegReadRate = getEnvBool("STRMNTR_FFMPEG_READRATE", ffmpegReadRate);
         ffmpegPath = getEnv("STRMNTR_FFMPEG_PATH", ffmpegPath.string());
+        n_m3u8dlPath = getEnv("STRMNTR_N_M3U8DL_PATH", n_m3u8dlPath.string());
         userAgent = getEnv("STRMNTR_USER_AGENT", userAgent);
         verifySsl = getEnvBool("STRMNTR_VERIFY_SSL", verifySsl);
         webHost = getEnv("STRMNTR_HOST", webHost);
@@ -533,6 +560,9 @@ namespace sm
     {
         if (!std::filesystem::exists(path))
             return;
+        // Skip empty files (e.g. first boot with Docker volume)
+        if (std::filesystem::file_size(path) == 0)
+            return;
         try
         {
             std::ifstream f(path);
@@ -545,6 +575,8 @@ namespace sm
                 wantedResolution = j["resolution"];
             if (j.contains("ffmpeg_path"))
                 ffmpegPath = j["ffmpeg_path"].get<std::string>();
+            if (j.contains("n_m3u8dl_path"))
+                n_m3u8dlPath = j["n_m3u8dl_path"].get<std::string>();
             if (j.contains("user_agent"))
                 userAgent = j["user_agent"];
             if (j.contains("verify_ssl"))
@@ -621,6 +653,8 @@ namespace sm
                 proxyDisableSec = j["proxy_disable_sec"];
             if (j.contains("proxy_auto_disable"))
                 proxyAutoDisable = j["proxy_auto_disable"];
+            if (j.contains("vpn_enabled"))
+                vpnEnabled = j["vpn_enabled"];
 
             proxies.clear();
             if (j.contains("proxies") && j["proxies"].is_array())
@@ -729,6 +763,7 @@ namespace sm
                                                                                                           : "mkv";
         j["resolution"] = wantedResolution;
         j["ffmpeg_path"] = ffmpegPath.string();
+        j["n_m3u8dl_path"] = n_m3u8dlPath.string();
         j["user_agent"] = userAgent;
         j["verify_ssl"] = verifySsl;
         j["minimize_to_tray"] = minimizeToTray;
@@ -773,6 +808,7 @@ namespace sm
         j["proxy_max_failures"] = proxyMaxFailures;
         j["proxy_disable_sec"] = proxyDisableSec;
         j["proxy_auto_disable"] = proxyAutoDisable;
+        j["vpn_enabled"] = vpnEnabled;
 
         nlohmann::json proxyArr = nlohmann::json::array();
         for (const auto &proxy : proxies)

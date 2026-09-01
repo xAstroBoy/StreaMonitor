@@ -12,7 +12,13 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 # FFmpeg is found via parent's vcpkg
 # ──────────────────────────────────────────────
 
-# FFmpeg
+# FFmpeg. When built from the repository root, reuse the parent's complete
+# static link set (including codec libraries) rather than rediscovering only
+# the five top-level av* archives.
+if(DEFINED FFMPEG_LIBS)
+    set(TT_FFMPEG_LIBS ${FFMPEG_LIBS})
+    set(TT_FFMPEG_INCLUDES ${FFMPEG_INCLUDE_DIRS})
+else()
 find_package(FFMPEG CONFIG QUIET)
 if(FFMPEG_FOUND)
     set(TT_FFMPEG_LIBS ${FFMPEG_LIBRARIES})
@@ -34,10 +40,15 @@ else()
         ${SWSCALE_LIBRARY} ${SWRESAMPLE_LIBRARY})
     set(TT_FFMPEG_INCLUDES ${AVFORMAT_INCLUDE_DIR})
 endif()
+endif()
 
 # x264/x265 for static builds
 if(VCPKG_TARGET_TRIPLET AND MSVC)
-    set(_VCPKG_LIB "${CMAKE_BINARY_DIR}/vcpkg_installed/${VCPKG_TARGET_TRIPLET}")
+    if(DEFINED VCPKG_INSTALLED_DIR)
+        set(_VCPKG_LIB "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}")
+    else()
+        set(_VCPKG_LIB "${CMAKE_BINARY_DIR}/vcpkg_installed/${VCPKG_TARGET_TRIPLET}")
+    endif()
     if(EXISTS "${_VCPKG_LIB}/lib/libx264.lib")
         list(APPEND TT_FFMPEG_LIBS
             "$<IF:$<CONFIG:Debug>,${_VCPKG_LIB}/debug/lib/libx264.lib,${_VCPKG_LIB}/lib/libx264.lib>")
@@ -80,6 +91,11 @@ target_link_libraries(ThumbnailTool PRIVATE
     nlohmann_json::nlohmann_json  # Config persistence
     ${TT_FFMPEG_LIBS}
 )
+
+find_package(OpenSSL QUIET)
+if(OpenSSL_FOUND)
+    target_link_libraries(ThumbnailTool PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+endif()
 
 if(WIN32)
     # FFmpeg static dependencies (network, crypto, Media Foundation)

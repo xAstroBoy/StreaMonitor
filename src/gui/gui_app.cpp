@@ -1346,8 +1346,27 @@ namespace sm
                         now - lastDiskRefresh_)
                         .count() > 60)
                 {
-                    cachedDiskUsage_ = manager_.getDiskUsage();
                     lastDiskRefresh_ = now;
+                    if (!diskRefreshInFlight_.exchange(true))
+                    {
+                        safeDetach([this]()
+                                   {
+                            auto usage = manager_.getDiskUsage();
+                            {
+                                std::lock_guard lock(diskUsageMutex_);
+                                pendingDiskUsage_ = usage;
+                            }
+                            diskRefreshDone_.store(true);
+                            diskRefreshInFlight_.store(false);
+                            guiDirty_.store(true);
+                            glfwPostEmptyEvent(); }, "disk-usage-refresh");
+                    }
+                }
+
+                if (diskRefreshDone_.exchange(false))
+                {
+                    std::lock_guard lock(diskUsageMutex_);
+                    cachedDiskUsage_ = pendingDiskUsage_;
                 }
 
                 // ── Handle DPI / content scale changes (monitor switch, resolution change) ──
@@ -1828,9 +1847,16 @@ namespace sm
         float textWidth = ImGui::CalcTextSize("REC: 00 | Online: 00 | Total: 000").x;
         ImGui::SameLine(ImGui::GetWindowWidth() - textWidth - 20);
 
-        size_t recCount = manager_.recordingCount();
-        size_t onCount = manager_.onlineCount();
-        size_t totalCount = manager_.botCount();
+        const size_t recCount = static_cast<size_t>(std::count_if(
+            cachedStates_.begin(), cachedStates_.end(),
+            [](const BotState &state) { return state.recording; }));
+        const size_t onCount = static_cast<size_t>(std::count_if(
+            cachedStates_.begin(), cachedStates_.end(),
+            [](const BotState &state)
+            {
+                return state.status == Status::Public || state.status == Status::Online;
+            }));
+        const size_t totalCount = cachedStates_.size();
 
         if (recCount > 0)
         {
@@ -1920,7 +1946,7 @@ namespace sm
         ImGui::SameLine();
         ImGui::SetNextItemWidth(150 * dpiScale_);
         const char *statusFilters[] = {"All Status", "Public", "Recording", "Private",
-                                       "Offline", "Error", "Not Running"};
+                                       "Offline", "Error", "Paused"};
         ImGui::Combo("##StatusFilter", &filterStatus_, statusFilters,
                      IM_ARRAYSIZE(statusFilters));
 
@@ -1986,8 +2012,7 @@ namespace sm
         // Map (siteName, username) → group name for fast lookup
         std::unordered_map<std::string, std::string> botToGroup;
         {
-            auto crGroups = manager_.getCrossRegisterGroups();
-            for (const auto &cg : crGroups)
+            for (const auto &cg : cachedCrossRegisterGroups_)
             {
                 for (const auto &[site, user] : cg.members)
                 {
@@ -2076,12 +2101,11 @@ namespace sm
         // individual bots — the ModelGroup cycling engine manages them.
         // So we pull running/status/recording from the group state.
         {
-            auto groupStates = manager_.getAllGroupStates();
             for (auto &[key, grp] : groupMap)
             {
                 if (grp.groupName.empty())
                     continue;
-                for (const auto &gs : groupStates)
+                for (const auto &gs : cachedGroupStates_)
                 {
                     if (gs.groupName != grp.groupName)
                         continue;
@@ -5184,8 +5208,8 @@ namespace sm
         ImGui::Spacing();
 
         // List existing groups with cycling status
-        auto groups = manager_.getCrossRegisterGroups();
-        auto groupStates = manager_.getAllGroupStates();
+        const auto &groups = cachedCrossRegisterGroups_;
+        const auto &groupStates = cachedGroupStates_;
         for (size_t gi = 0; gi < groups.size(); gi++)
         {
             auto &group = groups[gi];
@@ -5413,7 +5437,7 @@ namespace sm
             ImGui::Separator();
             ImGui::Spacing();
 
-            auto groups = manager_.getCrossRegisterGroups();
+            const auto &groups = cachedCrossRegisterGroups_;
 
             // List existing groups as radio buttons
             ImGui::TextColored(COL_ACCENT, "Existing Groups:");
@@ -5891,7 +5915,22 @@ namespace sm
         }
 
         // Cross-register group
-        auto group = manager_.getGroupForBot(bot.username, bot.siteName);
+        const CrossRegisterGroup *group = nullptr;
+        for (const auto &candidate : cachedCrossRegisterGroups_)
+        {
+            const auto member = std::find_if(
+                candidate.members.begin(), candidate.members.end(),
+                [&](const auto &pair)
+                {
+                    return pair.second == bot.username &&
+                           (pair.first == bot.siteName || pair.first == bot.siteSlug);
+                });
+            if (member != candidate.members.end())
+            {
+                group = &candidate;
+                break;
+            }
+        }
         if (group)
         {
             ImGui::Spacing();
@@ -6194,12 +6233,14 @@ namespace sm
     // ─────────────────────────────────────────────────────────────────
     void GuiApp::refreshBotStates()
     {
-        // Non-blocking: skip refresh if manager mutex is held by a
-        // background operation (file move, bulk stop, etc.).
-        // The GUI keeps the previous cachedStates_ and retries next cycle.
-        auto states = manager_.tryGetAllStates();
-        if (states)
-            cachedStates_ = std::move(*states);
+        // Fetch all render-critical manager data under one try-lock. If a
+        // background mutation is busy, retain the previous coherent snapshot.
+        auto snapshot = manager_.tryGetUiSnapshot();
+        if (!snapshot)
+            return;
+        cachedStates_ = std::move(snapshot->bots);
+        cachedCrossRegisterGroups_ = std::move(snapshot->crossRegisterGroups);
+        cachedGroupStates_ = std::move(snapshot->groupStates);
     }
 
     void GuiApp::addLog(const std::string &level, const std::string &source,
@@ -6234,7 +6275,7 @@ namespace sm
         case Status::Deleted:
             return COL_RED;
         case Status::NotRunning:
-            return {0.40f, 0.40f, 0.45f, 1.0f};
+            return {0.45f, 0.50f, 0.65f, 1.0f};
         default:
             return COL_YELLOW;
         }
@@ -6262,7 +6303,7 @@ namespace sm
         case Status::Deleted:
             return "[DEL]";
         case Status::NotRunning:
-            return "[---]";
+            return "[PAU]";
         case Status::Cloudflare:
             return "[CF]";
         default:

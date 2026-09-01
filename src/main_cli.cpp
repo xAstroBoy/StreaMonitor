@@ -49,6 +49,7 @@
 extern "C"
 {
 #include <libavformat/avformat.h>
+#include <libavutil/log.h>
 }
 
 static std::atomic<bool> g_shutdown{false};
@@ -58,15 +59,28 @@ static void signalHandler(int sig)
 {
     std::cout << "\nReceived signal, shutting down...\n";
     g_shutdown.store(true);
+    // Close stdin to unblock std::getline() in the command loop
+    std::fclose(stdin);
 }
 
 static void initLogging()
 {
+    // Put log file in STRMNTR_CONFIG_DIR if set (Docker volume),
+    // otherwise fall back to current directory.
+    std::filesystem::path logPath = "streamonitor.log";
+    const char *cfgDir = std::getenv("STRMNTR_CONFIG_DIR");
+    if (cfgDir && cfgDir[0])
+    {
+        auto dir = std::filesystem::path(cfgDir);
+        std::filesystem::create_directories(dir);
+        logPath = dir / "streamonitor.log";
+    }
+
     auto console = std::make_shared<spdlog::sinks::stdout_color_sink_mt>();
     console->set_pattern("[%H:%M:%S] [%^%l%$] [%n] %v");
 
     auto file = std::make_shared<spdlog::sinks::rotating_file_sink_mt>(
-        "streamonitor.log", 10 * 1024 * 1024, 3);
+        logPath.string(), 10 * 1024 * 1024, 3);
     file->set_pattern("[%Y-%m-%d %H:%M:%S.%e] [%l] [%n] %v");
 
     g_logRingBuffer = std::make_shared<spdlog::sinks::ringbuffer_sink_mt>(500);
@@ -75,6 +89,7 @@ static void initLogging()
     auto logger = std::make_shared<spdlog::logger>("sm",
                                                    spdlog::sinks_init_list{console, file, g_logRingBuffer});
     logger->set_level(spdlog::level::info);
+    logger->flush_on(spdlog::level::info);
     spdlog::set_default_logger(logger);
 }
 
@@ -259,6 +274,7 @@ try
     spdlog::info("StreaMonitor v2.0 starting (CLI mode)");
 
     avformat_network_init();
+    av_log_set_level(AV_LOG_WARNING);
     sm::HttpClient::globalInit();
 
     // Load config
@@ -266,7 +282,7 @@ try
     config.loadFromEnv();
 
     // Load persisted app settings (overrides env where set)
-    std::filesystem::path appConfigPath = "app_config.json";
+    std::filesystem::path appConfigPath = config.configDir / "app_config.json";
     if (std::filesystem::exists(appConfigPath))
     {
         config.loadFromFile(appConfigPath);
@@ -292,7 +308,7 @@ try
     }
 
     sm::ModelConfigStore configStore;
-    std::filesystem::path configPath = "config.json";
+    std::filesystem::path configPath = config.configDir / "config.json";
     // Always call load() so lastPath_ is set for subsequent save() calls,
     // even if the file doesn't exist yet (first launch). (Fixes #46)
     configStore.load(configPath);
@@ -310,18 +326,8 @@ try
     // Create manager
     sm::BotManager manager(config, configStore);
 
-    // Load bots from config
-    for (const auto &mc : configStore.getAll())
-    {
-        try
-        {
-            manager.addBot(mc.username, mc.site);
-        }
-        catch (const std::exception &e)
-        {
-            spdlog::warn("Skip {}: {}", mc.username, e.what());
-        }
-    }
+    // Load bots from config (respects per-model running flag for autoStart)
+    manager.loadFromConfig();
 
     // Auto-start
     bool autostart = true;
@@ -883,6 +889,8 @@ try
                     config.autoRemoveNonExistent = toBool(val);
                 else if (key == "proxyEnabled")
                     config.proxyEnabled = toBool(val);
+                else if (key == "vpnEnabled")
+                    config.vpnEnabled = toBool(val);
                 else if (key == "webEnabled")
                     config.webEnabled = toBool(val);
                 else if (key == "webHost")

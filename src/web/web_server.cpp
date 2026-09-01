@@ -292,6 +292,7 @@ namespace sm
             {"currentFile", st.currentFile},
             {"uptimeSeconds", uptime},
             {"timeSinceStatusChange", sinceChange},
+            {"useProxy", st.useProxy},
             {"recording_stats", {{"bytesWritten", st.recordingStats.bytesWritten}, {"segmentsRecorded", st.recordingStats.segmentsRecorded}, {"stallsDetected", st.recordingStats.stallsDetected}, {"restartsPerformed", st.recordingStats.restartsPerformed}, {"currentSpeed", st.recordingStats.currentSpeed}, {"currentFile", st.recordingStats.currentFile}}}};
     }
 
@@ -593,6 +594,27 @@ namespace sm
                               jsonError(res, "Model not found", 404);
                       });
 
+        // ── PUT /api/models/:username/:site/proxy — Toggle proxy ──
+        server_->Put(R"(/api/models/([^/]+)/([^/]+)/proxy)",
+                     [this](const H2Request &req, H2Response &res)
+                     {
+                         if (!checkAuth(req, res))
+                             return;
+                         try
+                         {
+                             auto body = json::parse(req.body);
+                             bool useProxy = body.value("useProxy", false);
+                             if (manager_.setUseProxy(req.matches[1], req.matches[2], useProxy))
+                                 jsonResponse(res, {{"success", true}, {"useProxy", useProxy}});
+                             else
+                                 jsonError(res, "Model not found", 404);
+                         }
+                         catch (const std::exception &e)
+                         {
+                             jsonError(res, std::string("Invalid JSON: ") + e.what());
+                         }
+                     });
+
         // ── POST /api/start-all ───────────────────────────────────
         server_->Post("^/api/start-all$", [this](const H2Request &req, H2Response &res)
                       {
@@ -827,6 +849,7 @@ namespace sm
                 {"proxyDisableSec", config_.proxyDisableSec},
                 {"proxyAutoDisable", config_.proxyAutoDisable},
                 {"proxyCount", (int)config_.proxies.size()},
+                {"vpnEnabled", config_.vpnEnabled},
                 // Encoding settings
                 {"encoding", {
                     {"encoder", static_cast<int>(config_.encoding.encoder)},
@@ -941,6 +964,8 @@ namespace sm
                     config_.proxyDisableSec = body["proxyDisableSec"].get<int>();
                 if (body.contains("proxyAutoDisable"))
                     config_.proxyAutoDisable = body["proxyAutoDisable"].get<bool>();
+                if (body.contains("vpnEnabled"))
+                    config_.vpnEnabled = body["vpnEnabled"].get<bool>();
                 if (body.contains("proxies") && body["proxies"].is_array())
                 {
                     config_.proxies.clear();
@@ -995,7 +1020,7 @@ namespace sm
                 }
 
                 // Save config after applying changes
-                config_.saveToFile("app_config.json");
+                config_.saveToFile(config_.configDir / "app_config.json");
                 manager_.saveConfig();
 
                 jsonResponse(res, {{"success", true}, {"message", "Config updated"}});

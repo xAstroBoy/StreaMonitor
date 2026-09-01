@@ -10,9 +10,8 @@
 
 #include "core/site_plugin.h"
 #include "core/bot_manager.h"
-#include "gui/imgui_log_sink.h"
+#include "downloaders/n_m3u8dl_recorder.h"
 #include "utils/thumbnail_generator.h"
-#include <spdlog/sinks/stdout_color_sinks.h>
 #include <filesystem>
 #include <algorithm>
 #include <fstream>
@@ -98,17 +97,14 @@ namespace sm
     {
         std::string logName = username + " [" + siteSlug + "]";
 
-        // Build sink list: console + ImGui GUI sink (if available)
-        auto consoleSink = std::make_shared<spdlog::sinks::stdout_color_sink_mt>();
-        std::vector<spdlog::sink_ptr> sinks = {consoleSink};
-        if (auto guiSink = ImGuiLogSink::instance())
-            sinks.push_back(guiSink);
+        const auto &sinks = spdlog::default_logger()->sinks();
 
         // Unique registry name (pointer suffix) — logName used for display
         std::string registryName = logName + "_" +
                                    std::to_string(reinterpret_cast<uintptr_t>(this));
         logger_ = std::make_shared<spdlog::logger>(registryName, sinks.begin(), sinks.end());
         logger_->set_level(spdlog::get_level()); // inherit global log level
+        logger_->flush_on(spdlog::level::info);
         logger_->set_pattern("[%H:%M:%S] [" + logName + "] %v");
         spdlog::register_logger(logger_);
 
@@ -141,8 +137,8 @@ namespace sm
         http_.setDefaultTimeout(config.httpTimeoutSec);
         http_.setVerifySsl(config.verifySsl);
 
-        // Apply proxy from pool (first available)
-        if (config.proxyEnabled && !config.proxies.empty())
+        // Apply proxy from pool only if per-model useProxy is enabled
+        if (state_.useProxy && config.proxyEnabled && !config.proxies.empty())
         {
             proxyPool_.setProxies(config.proxies);
             proxyPool_.setMaxFailuresBeforeDisable(config.proxyMaxFailures);
@@ -188,8 +184,8 @@ namespace sm
         http_.setDefaultTimeout(config.httpTimeoutSec);
         http_.setVerifySsl(config.verifySsl);
 
-        // Apply proxy from pool
-        if (config.proxyEnabled && !config.proxies.empty())
+        // Apply proxy from pool only if per-model useProxy is enabled
+        if (state_.useProxy && config.proxyEnabled && !config.proxies.empty())
         {
             proxyPool_.setProxies(config.proxies);
             proxyPool_.setMaxFailuresBeforeDisable(config.proxyMaxFailures);
@@ -260,7 +256,10 @@ namespace sm
     BotState SitePlugin::getState() const
     {
         std::lock_guard lock(stateMutex_);
-        return state_;
+        auto st = state_;
+        if (!st.running)
+            st.status = Status::NotRunning;
+        return st;
     }
 
     Status SitePlugin::getStatus() const
@@ -331,6 +330,23 @@ namespace sm
         return lastMasterUrl_;
     }
 
+    std::string SitePlugin::getFreshStreamUrl()
+    {
+        auto status = checkStatus();
+        if (!statusIsRecordable(status))
+        {
+            logger_->warn("getFreshStreamUrl: model not recordable ({})", statusToString(status));
+            return "";
+        }
+        // Save masterUrl — getVideoUrl() calls selectResolution() which
+        // overwrites it, but the main recorder thread may be using it.
+        std::string savedMaster = masterUrl();
+        std::string url = getVideoUrl();
+        if (!savedMaster.empty())
+            setMasterUrl(savedMaster);
+        return url;
+    }
+
     void SitePlugin::setMasterUrl(const std::string &url)
     {
         std::lock_guard lock(masterUrlMutex_);
@@ -347,6 +363,12 @@ namespace sm
     {
         std::lock_guard lock(stateMutex_);
         state_.country = c;
+    }
+
+    void SitePlugin::setUseProxy(bool v)
+    {
+        std::lock_guard lock(stateMutex_);
+        state_.useProxy = v;
     }
 
     void SitePlugin::setRoomId(const std::string &rid)
@@ -1061,46 +1083,76 @@ namespace sm
             logger_->warn("Error in post-download cleanup: {}", e.what());
         }
 
-        // Generate thumbnail contact sheet if enabled and download succeeded
-        if (ok && config_)
+        // Repair a rare interrupted/failed Matroska trailer before generating
+        // thumbnails. This produces Duration+Cues required by strict DLNA
+        // clients while keeping the original if the verified stream-copy
+        // remux fails.
+        if (ok && fs::path(finalPath).extension() == ".mkv" &&
+            fs::exists(finalPath) &&
+            (hasTimestampIssues(finalPath, nullptr) ||
+             !isMediaPlaybackReady(finalPath, false, nullptr)))
+        {
+            auto repairLog = [this](const std::string &message)
+            {
+                logger_->info("{}", message);
+            };
+            if (!fixTimestamps(finalPath, repairLog))
+                logger_->warn("Could not repair Matroska index; original recording was preserved");
+        }
+
+        // Do not report a recording as healthy merely because the file exists.
+        // This catches absent Matroska trailers/Cues, empty tracks, missing
+        // keyframes, and the Chaturbate split-audio regression before a bad
+        // file is handed to a DLNA server.
+        if (ok && fs::exists(finalPath))
+        {
+            const bool requireAudio = siteName_ == "Chaturbate" || siteSlug_ == "CB";
+            auto validationLog = [this](const std::string &message)
+            {
+                logger_->warn("Playback {}", message);
+            };
+            if (!isMediaPlaybackReady(finalPath, requireAudio, validationLog))
+            {
+                logger_->error("Recording failed playback validation: {}", finalPath);
+                ok = false;
+            }
+        }
+
+        // Preserve the existing post-recording thumbnail feature for both
+        // native and external recorder outputs.
+        if (ok && config_ && config_->thumbnailEnabled)
         {
             try
             {
-                if (config_->thumbnailEnabled)
+                std::string videoFile = finalPath;
+                auto stem = fs::path(finalPath).parent_path() / fs::path(finalPath).stem();
+                std::string tmpTsFile = stem.string() + ".tmp.ts";
+                if (!fs::exists(videoFile) && fs::exists(tmpTsFile))
+                    videoFile = tmpTsFile;
+
+                if (fs::exists(videoFile) && fs::file_size(videoFile) > 0)
                 {
-                    // Find the actual output file
-                    std::string videoFile = finalPath;
-                    auto stem = fs::path(finalPath).parent_path() / fs::path(finalPath).stem();
-                    std::string tmpTsFile = stem.string() + ".tmp.ts";
-                    if (!fs::exists(videoFile) && fs::exists(tmpTsFile))
-                        videoFile = tmpTsFile;
+                    auto thumbPath = fs::path(videoFile);
+                    thumbPath.replace_extension(".thumb.jpg");
 
-                    if (fs::exists(videoFile) && fs::file_size(videoFile) > 0)
+                    ThumbnailConfig thumbnailConfig;
+                    thumbnailConfig.width = config_->thumbnailWidth;
+                    thumbnailConfig.columns = config_->thumbnailColumns;
+                    thumbnailConfig.rows = config_->thumbnailRows;
+
+                    auto logCallback = [this](const std::string &message)
                     {
-                        auto thumbPath = fs::path(videoFile);
-                        thumbPath.replace_extension(".thumb.jpg");
+                        logger_->info("{}", message);
+                    };
 
-                        sm::ThumbnailConfig tcfg;
-                        tcfg.width = config_->thumbnailWidth;
-                        tcfg.columns = config_->thumbnailColumns;
-                        tcfg.rows = config_->thumbnailRows;
-
-                        auto logCb = [this](const std::string &msg)
-                        {
-                            logger_->info("{}", msg);
-                        };
-
-                        if (sm::generateContactSheet(videoFile, thumbPath.string(), tcfg, logCb))
-                        {
-                            logger_->info("Contact sheet saved: {}", thumbPath.filename().string());
-                            // Embed as cover art only for MKV containers (in-place EBML edit).
-                            // For MP4/TS the embedThumbnailInMKV() path would remux a
-                            // duplicate .mkv next to the original, which is not desired (Issue #8).
-                            if (config_->container == ContainerFormat::MKV)
-                            {
-                                sm::embedThumbnailInMKV(videoFile, thumbPath.string(), logCb, "", false);
-                            }
-                        }
+                    if (generateContactSheet(videoFile, thumbPath.string(),
+                                             thumbnailConfig, logCallback))
+                    {
+                        logger_->info("Contact sheet saved: {}",
+                                      thumbPath.filename().string());
+                        if (config_->container == ContainerFormat::MKV)
+                            embedThumbnailInMKV(videoFile, thumbPath.string(),
+                                                logCallback, "", false);
                     }
                 }
             }
@@ -1477,19 +1529,91 @@ namespace sm
             return false;
         }
 
+        // A new recording must never inherit the final frame from the
+        // previous session.  In particular, an external recorder does not
+        // feed the in-process preview decoder, so retaining pendingPreview_
+        // would make the web MJPEG endpoint look live while showing a frozen
+        // frame from an earlier recording.
+        {
+            std::lock_guard lock(previewMutex_);
+            previewQueue_.clear();
+            pendingPreview_ = {};
+            ++previewVersion_;
+            lastPreviewPumpTime_ = {};
+        }
+        previewCv_.notify_all();
+
         std::string outputPath = generateOutputPath(config);
         logger_->info("Started downloading show → {}", outputPath);
 
+        // ── Choose recorder: N_m3u8DL-RE (external) or FFmpeg (built-in) ──
+        // The external process cannot supply the application's live video/audio
+        // callbacks.  Keep the native recorder whenever preview capture is
+        // enabled (the default) so GUI/web streaming remains genuinely live.
+        // Headless or explicitly preview-disabled deployments can still use
+        // N_m3u8DL-RE for its split A/V recording path.
+        bool useExternal = preferExternalRecorder() &&
+                           !config.enablePreviewCapture &&
+                           config.recordingMode != 1 &&
+                           NM3U8DLRecorder::isAvailable(config.n_m3u8dlPath.string());
+
+        if (useExternal)
+        {
+            // ── N_m3u8DL-RE path (CB) ───────────────────────────────
+            // Binary merge + post-mux with A/V offset correction.
+            // No FFmpeg recorder — single output file, no _ffmpeg dups.
+            std::string extUrl = getFreshStreamUrl();
+            if (extUrl.empty())
+            {
+                logger_->warn("N_m3u8DL-RE: failed to get fresh stream URL, falling back to main URL");
+                extUrl = videoUrl;
+            }
+
+            logger_->info("Recording via N_m3u8DL-RE → {}", outputPath);
+
+            setRecording(true);
+            cancelToken_.reset();
+
+            NM3U8DLRecorder extRecorder(config);
+            extRecorder.setLogger(logger_);
+            extRecorder.setStatusCheckCallback([this]() { return checkStatus(); });
+            auto res = extRecorder.record(extUrl, outputPath,
+                                          cancelToken_, config.userAgent, {},
+                                          currentProxyUrl_);
+
+            setRecording(false);
+
+            std::string finalPath = res.outputPath.empty() ? outputPath : res.outputPath;
+            bool ok = res.success;
+            ok = postDownloadCleanup(finalPath, ok);
+
+            if (ok)
+            {
+                std::error_code fec;
+                if (fs::exists(finalPath, fec))
+                {
+                    auto fileSize = fs::file_size(finalPath, fec);
+                    logger_->info("N_m3u8DL-RE recording ended: {} ({} bytes)",
+                                  finalPath, fileSize);
+                    std::lock_guard lock(stateMutex_);
+                    state_.totalBytes += fileSize;
+                }
+            }
+            else
+            {
+                logger_->warn("N_m3u8DL-RE recording failed");
+            }
+
+            return ok;
+        }
+
+        // ── Built-in FFmpeg HLS recorder ─────────────────────────────
         setRecording(true);
 
         HLSRecorder recorder(config);
         recorder.setLogger(logger_);
 
         // ── Continuous preview from the live stream ─────────────────
-        // Recorder pushes EVERY decoded RGBA frame.  We queue them
-        // and a pump function drains the queue at a steady rate so
-        // the GUI sees smooth video instead of bursty segment dumps.
-        // Only enabled when enablePreviewCapture is true (saves CPU).
         if (config.enablePreviewCapture)
         {
             recorder.setPreviewDataCallback([this](std::vector<uint8_t> rgba, int w, int h)
@@ -1500,24 +1624,19 @@ namespace sm
                 f.width  = w;
                 f.height = h;
                 previewQueue_.push_back(std::move(f));
-                // Cap queue so memory doesn't grow unbounded
                 while (previewQueue_.size() > kMaxPreviewQueue)
                     previewQueue_.pop_front();
                 previewCv_.notify_all(); });
         }
 
         // ── Audio forwarding ────────────────────────────────────────
-        // Recorder pushes f32 stereo 48kHz PCM. Forward to whoever
-        // registered the audio callback (typically the GUI AudioPlayer).
         recorder.setAudioDataCallback([this](const float *samples, size_t frameCount)
                                       {
             std::lock_guard lock(audioMutex_);
             if (audioDataCb_)
                 audioDataCb_(samples, frameCount); });
 
-        // Set pause/resume callback — when the stream ends (model goes
-        // private/offline), keep the output file open and poll for the
-        // model to come back. Avoids creating a new file each time.
+        // Set pause/resume callback
         bool pauseNotified = false;
         recorder.setPauseResumeCallback([this, &config, &pauseNotified]() -> PauseResumeResult
                                         {
@@ -1535,7 +1654,6 @@ namespace sm
                 return {PauseAction::Wait, ""};
             }
 
-            // Update visible state so UI reflects current status
             setState(status);
 
             if (!pauseNotified)
@@ -1547,7 +1665,6 @@ namespace sm
 
             if (status == Status::Public)
             {
-                // Model is back! Get fresh video URL
                 try
                 {
                     std::string url = getVideoUrl();
@@ -1566,27 +1683,36 @@ namespace sm
                 return {PauseAction::Wait, ""};
             }
 
-            // Keep waiting for recoverable statuses
+            // A confirmed non-recordable room state ends this recording.
+            // Keeping the Matroska file open here leaves it without its
+            // trailer, Duration and Cues; local players may scan it, but DLNA
+            // clients such as Skybox can present only a frozen first frame.
+            // The outer bot loop will start a new finalized file if the model
+            // returns later.
             if (status == Status::Private || status == Status::Online ||
                 status == Status::Offline || status == Status::LongOffline ||
-                status == Status::RateLimit || status == Status::Cloudflare ||
-                status == Status::Error || status == Status::ConnectionError ||
                 status == Status::Restricted)
+            {
+                logger_->info("Stream is no longer public ({}); finalizing recording",
+                              statusToString(status));
+                return {PauseAction::Stop, ""};
+            }
+
+            // Ambiguous transport failures are not proof that the broadcast
+            // ended. Keep the existing file alive briefly so a transient
+            // network/rate-limit event does not split or lose a recording.
+            if (status == Status::RateLimit || status == Status::Cloudflare ||
+                status == Status::Error || status == Status::ConnectionError)
             {
                 return {PauseAction::Wait, ""};
             }
 
-            // Stop permanently only for terminal statuses.
             if (status == Status::NotExist || status == Status::Deleted)
                 return {PauseAction::Stop, ""};
 
-            // Unknown/unexpected status: keep waiting to preserve append behavior.
             return {PauseAction::Wait, ""}; });
 
         // ── Status check for SegmentFeeder early abort ────────────
-        // When consecutive segment downloads fail, the feeder calls
-        // this to check if the model went private/offline so it can
-        // abort immediately instead of grinding through 30 errors.
         recorder.setStatusCheckCallback([this]() -> Status
                                         { return checkStatus(); });
 
@@ -1594,22 +1720,17 @@ namespace sm
         chunkReached_.store(false);
 
         // ── Chunk-limit tracking ────────────────────────────────────
-        // For chunked recording modes, we monitor progress and cancel
-        // the token when the size/duration limit is reached.
         auto chunkStartTime = std::chrono::steady_clock::now();
         recorder.setProgressCallback([this, &config, chunkStartTime](const RecordingProgress &prog)
                                      {
-            // Update stats silently (same as before)
             {
                 std::lock_guard lock(stateMutex_);
                 state_.recordingStats.bytesWritten = prog.bytesWritten;
                 state_.recordingStats.currentSpeed = prog.speed;
             }
 
-            // Check chunk limits
             if (config.recordingMode == 1)
             {
-                // Chunked by file size
                 uint64_t limitBytes = static_cast<uint64_t>(config.chunkSizeMB) * 1024ULL * 1024ULL;
                 if (prog.bytesWritten >= limitBytes)
                 {
@@ -1619,7 +1740,6 @@ namespace sm
             }
             else if (config.recordingMode == 2)
             {
-                // Chunked by duration
                 auto elapsed = std::chrono::steady_clock::now() - chunkStartTime;
                 auto elapsedMin = std::chrono::duration_cast<std::chrono::minutes>(elapsed).count();
                 if (elapsedMin >= config.chunkDurationMin)
@@ -1628,15 +1748,10 @@ namespace sm
                     cancelToken_.cancel();
                 }
             } });
-        // changes (e.g. model switches mobile↔desktop), close the current
-        // file and start a new one in the appropriate subfolder.
-        // Mobile detection is ALWAYS from the actual stream resolution
-        // (portrait = isPortraitStream: h > w, ratio < 0.85).
-        // The site API's isMobile flag is NEVER trusted for this.
+
+        // ── Resolution change → mobile detection ────────────────────
         recorder.setResolutionChangeCallback([this, &config](const ResolutionInfo &ri) -> std::string
                                              {
-            // VR sites (slug ends with "VR") are NEVER mobile — ignore
-            // portrait detection for them.
             bool vrSite = siteSlug_.size() >= 2 &&
                           siteSlug_.compare(siteSlug_.size() - 2, 2, "VR") == 0;
             bool mobile = ri.isMobile && !vrSite;
@@ -1646,16 +1761,9 @@ namespace sm
                           ri.source == ResolutionInfo::Source::MasterPlaylist
                               ? "master-playlist" : "codec-params");
 
-            // Update mobile state from the actual video resolution.
-            // This is the ONLY source of truth for mobile detection.
             setMobile(mobile);
-
-            // Generate a new output path (picks up the Mobile subfolder change)
             return generateOutputPath(config); });
 
-        // Pass masterUrl for SegmentFeeder orientation monitoring.
-        // The feeder will periodically re-fetch the master m3u8 and
-        // detect portrait↔landscape changes from RESOLUTION= tags.
         auto result = recorder.record(videoUrl, outputPath, cancelToken_,
                                       config.userAgent, "", {}, {}, masterUrl());
 
@@ -1683,7 +1791,6 @@ namespace sm
         }
         ok = ok && anyValidOutput;
 
-        // Update total bytes
         if (ok)
         {
             uint64_t sessionBytes = 0;
@@ -1703,7 +1810,7 @@ namespace sm
         }
         else
         {
-            logger_->warn("Recording failed");
+            logger_->warn("FFmpeg recording failed");
         }
 
         return ok;

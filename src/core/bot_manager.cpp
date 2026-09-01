@@ -51,6 +51,7 @@ namespace sm
                 plugin->setGender(model.gender);
             if (!model.country.empty())
                 plugin->setCountry(model.country);
+            plugin->setUseProxy(model.useProxy);
 
             // Configure HTTP + populate websiteUrl for table display
             plugin->configure(config_);
@@ -317,7 +318,7 @@ namespace sm
             pluginToDestroy = std::move(it->plugin); // take ownership
             bots_.erase(it);
 
-            configStore_.remove(username, site);
+            configStore_.remove(username, slug);
             configStore_.save();
         }
         // ~SitePlugin (thread join) happens here, OUTSIDE the lock
@@ -656,6 +657,18 @@ namespace sm
         oldPluginToDestroy.reset();
 
         emitEvent(ManagerEvent::BotStatusChanged, newUsername + "_" + SiteRegistry::instance().nameToSlug(newSite.empty() ? oldSite : newSite));
+        return true;
+    }
+
+    bool BotManager::setUseProxy(const std::string &username, const std::string &site, bool useProxy)
+    {
+        std::lock_guard lock(mutex_);
+        auto *bot = findBot(username, site);
+        if (!bot)
+            return false;
+        bot->setUseProxy(useProxy);
+        configStore_.setUseProxy(username, site, useProxy);
+        configStore_.save();
         return true;
     }
 
@@ -1191,6 +1204,25 @@ namespace sm
         for (const auto &entry : bots_)
             states.push_back(entry.plugin->getState());
         return states;
+    }
+
+    std::optional<BotManager::UiSnapshot> BotManager::tryGetUiSnapshot() const
+    {
+        std::unique_lock lock(mutex_, std::try_to_lock);
+        if (!lock.owns_lock())
+            return std::nullopt;
+
+        UiSnapshot snapshot;
+        snapshot.bots.reserve(bots_.size());
+        for (const auto &entry : bots_)
+            snapshot.bots.push_back(entry.plugin->getState());
+
+        snapshot.crossRegisterGroups = crossRegisterGroups_;
+        snapshot.groupStates.reserve(groups_.size());
+        for (const auto &group : groups_)
+            snapshot.groupStates.push_back(group->getState());
+
+        return snapshot;
     }
 
     std::optional<BotState> BotManager::getBotState(const std::string &username,

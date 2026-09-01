@@ -44,8 +44,17 @@ namespace sm
     // Check the first 4 bytes for EBML magic — true only for real Matroska containers.
     bool isRealMatroska(const std::string &path);
 
-    // Quick check for timestamp discontinuities (DTS jumps / backward gaps).
-    // Probes first ~5000 packets. Returns true if issues found.
+    // Validate the properties required by strict file/DLNA players: a readable
+    // container, finite duration, a real video packet/keyframe, and (when
+    // requested) a readable audio track. This is also used before any remuxed
+    // file is allowed to replace its source.
+    bool isMediaPlaybackReady(
+        const std::string &videoPath,
+        bool requireAudio = false,
+        std::function<void(const std::string &)> logCb = nullptr);
+
+    // Quick check for missing finalization/index data and timestamp
+    // discontinuities (DTS jumps / backward gaps).
     bool hasTimestampIssues(const std::string &videoPath,
                             std::function<void(const std::string &)> logCb = nullptr);
 

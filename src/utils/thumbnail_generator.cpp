@@ -26,6 +26,7 @@ extern "C"
 #include <libavcodec/avcodec.h>
 #include <libswscale/swscale.h>
 #include <libavutil/imgutils.h>
+#include <libavutil/mem.h>
 #include <libavutil/opt.h>
 #include <libavutil/hwcontext.h>
 }
@@ -978,13 +979,22 @@ namespace sm
                 return false;
             }
 
-            // Set matroska muxer options for proper cluster sizing
-            // This prevents fragmented output with too many segments
+            // Set Matroska options for broad DLNA compatibility. Keep clusters
+            // reasonably small and reserve front-of-file space for Cues so
+            // strict players can seek without scanning a multi-gigabyte file.
             AVDictionary *opts = nullptr;
             av_dict_set(&opts, "cluster_size_limit", "5242880", 0); // 5MB clusters max
-            av_dict_set(&opts, "cluster_time_limit", "5000000", 0); // 5 second clusters max
+            av_dict_set(&opts, "cluster_time_limit", "5000", 0);    // milliseconds
+            av_dict_set(&opts, "reserve_index_space", "1048576", 0); // ~20h of Cues
+            av_dict_set(&opts, "avoid_negative_ts", "make_zero", 0);
+            outCtx->avoid_negative_ts = AVFMT_AVOID_NEG_TS_MAKE_ZERO;
+            outCtx->max_interleave_delta = 5000000; // 5 seconds, in AV_TIME_BASE units
 
-            // Map every stream (video, audio, subs) — stream copy
+            // A repair must not silently discard titles, dates, tags, track
+            // language/default flags, cover attachments, or chapters.
+            av_dict_copy(&outCtx->metadata, inCtx->metadata, 0);
+
+            // Map every user-visible Matroska stream — stream copy.
             std::vector<int> streamMap(inCtx->nb_streams, -1);
             int outIdx = 0;
             for (unsigned i = 0; i < inCtx->nb_streams; i++)
@@ -993,7 +1003,8 @@ namespace sm
                 auto ctype = inStream->codecpar->codec_type;
                 if (ctype != AVMEDIA_TYPE_VIDEO &&
                     ctype != AVMEDIA_TYPE_AUDIO &&
-                    ctype != AVMEDIA_TYPE_SUBTITLE)
+                    ctype != AVMEDIA_TYPE_SUBTITLE &&
+                    ctype != AVMEDIA_TYPE_ATTACHMENT)
                     continue;
 
                 AVStream *outStream = avformat_new_stream(outCtx, nullptr);
@@ -1005,10 +1016,65 @@ namespace sm
                     avformat_free_context(outCtx);
                     return false;
                 }
-                avcodec_parameters_copy(outStream->codecpar, inStream->codecpar);
+                if (avcodec_parameters_copy(outStream->codecpar, inStream->codecpar) < 0)
+                {
+                    if (log)
+                        log("remux: failed to copy stream parameters");
+                    avformat_close_input(&inCtx);
+                    avformat_free_context(outCtx);
+                    return false;
+                }
                 outStream->codecpar->codec_tag = 0; // let muxer pick
                 outStream->time_base = inStream->time_base;
+                outStream->avg_frame_rate = inStream->avg_frame_rate;
+                outStream->sample_aspect_ratio = inStream->sample_aspect_ratio;
+                outStream->disposition = inStream->disposition;
+                outStream->id = inStream->id;
+                av_dict_copy(&outStream->metadata, inStream->metadata, 0);
                 streamMap[i] = outIdx++;
+            }
+
+            if (outIdx == 0)
+            {
+                if (log)
+                    log("remux: input has no supported media streams");
+                avformat_close_input(&inCtx);
+                avformat_free_context(outCtx);
+                return false;
+            }
+
+            if (inCtx->nb_chapters > 0)
+            {
+                outCtx->chapters = static_cast<AVChapter **>(
+                    av_calloc(inCtx->nb_chapters, sizeof(*outCtx->chapters)));
+                if (!outCtx->chapters)
+                {
+                    if (log)
+                        log("remux: failed to allocate chapter metadata");
+                    avformat_close_input(&inCtx);
+                    avformat_free_context(outCtx);
+                    return false;
+                }
+                outCtx->nb_chapters = inCtx->nb_chapters;
+                for (unsigned i = 0; i < inCtx->nb_chapters; ++i)
+                {
+                    const AVChapter *src = inCtx->chapters[i];
+                    AVChapter *dst = static_cast<AVChapter *>(av_mallocz(sizeof(*dst)));
+                    if (!dst)
+                    {
+                        if (log)
+                            log("remux: failed to copy chapter metadata");
+                        avformat_close_input(&inCtx);
+                        avformat_free_context(outCtx);
+                        return false;
+                    }
+                    dst->id = src->id;
+                    dst->time_base = src->time_base;
+                    dst->start = src->start;
+                    dst->end = src->end;
+                    av_dict_copy(&dst->metadata, src->metadata, 0);
+                    outCtx->chapters[i] = dst;
+                }
             }
 
             // Open output file
@@ -1097,13 +1163,11 @@ namespace sm
                     ts.lastDts = adjDts;
                     pkt->dts = adjDts;
 
-                    // PTS must be >= DTS
+                    // Preserve composition delay for codecs with B-frames.
+                    // Clamping PTS to DTS can turn a valid H.264 stream into a
+                    // frozen/jerky one even though the container still probes.
                     if (pkt->pts != AV_NOPTS_VALUE)
-                    {
                         pkt->pts += ts.offset;
-                        if (pkt->pts < pkt->dts)
-                            pkt->pts = pkt->dts;
-                    }
                 }
                 else if (pkt->pts != AV_NOPTS_VALUE)
                 {
@@ -1172,25 +1236,58 @@ namespace sm
                         log("remux: output is not valid Matroska, keeping original");
                     return false;
                 }
+                if (!isMediaPlaybackReady(tmpPath, false, log))
+                {
+                    std::error_code ec2;
+                    fs::remove(tmpPath, ec2);
+                    if (log)
+                        log("remux: repaired output failed playback validation, keeping original");
+                    return false;
+                }
             }
 
-            // Replace original with remuxed file
+            // Replace using a same-volume rollback file. std::filesystem::rename
+            // cannot overwrite an existing destination on Windows, so deleting
+            // the source first would risk losing a recording if the second move
+            // failed (antivirus locks, disk errors, etc.).
+            const fs::path originalPath(path);
+            fs::path rollbackPath = originalPath;
+            rollbackPath += ".pre-remux";
             std::error_code ec;
-            fs::remove(path, ec);
+            for (unsigned suffix = 1; fs::exists(rollbackPath, ec); ++suffix)
+            {
+                rollbackPath = originalPath;
+                rollbackPath += ".pre-remux." + std::to_string(suffix);
+            }
+
+            fs::rename(originalPath, rollbackPath, ec);
             if (ec)
             {
                 if (log)
-                    log("remux: failed to remove original: " + ec.message());
+                    log("remux: failed to preserve original: " + ec.message());
                 fs::remove(tmpPath, ec);
                 return false;
             }
-            fs::rename(tmpPath, path, ec);
+
+            fs::rename(tmpPath, originalPath, ec);
             if (ec)
             {
+                const std::string replaceError = ec.message();
+                std::error_code restoreEc;
+                fs::rename(rollbackPath, originalPath, restoreEc);
                 if (log)
-                    log("remux: failed to rename temp file: " + ec.message());
+                    log(restoreEc
+                            ? "remux: replacement failed and rollback could not be restored: " +
+                                  replaceError + "; rollback remains at " + rollbackPath.string()
+                            : "remux: replacement failed, original was restored: " + replaceError);
+                fs::remove(tmpPath, restoreEc);
                 return false;
             }
+
+            fs::remove(rollbackPath, ec);
+            if (ec && log)
+                log("remux: repaired file is active; could not remove rollback copy: " +
+                    rollbackPath.string());
 
             if (log)
                 log("remux: converted to real Matroska: " + path);
@@ -1253,16 +1350,126 @@ namespace sm
         return isRealMatroskaImpl(path);
     }
 
+    bool isMediaPlaybackReady(const std::string &videoPath,
+                              bool requireAudio,
+                              std::function<void(const std::string &)> logCb)
+    {
+        AVFormatContext *fmtCtx = nullptr;
+        if (avformat_open_input(&fmtCtx, videoPath.c_str(), nullptr, nullptr) < 0)
+        {
+            if (logCb)
+                logCb("validation: container cannot be opened");
+            return false;
+        }
+
+        if (avformat_find_stream_info(fmtCtx, nullptr) < 0)
+        {
+            if (logCb)
+                logCb("validation: stream information cannot be read");
+            avformat_close_input(&fmtCtx);
+            return false;
+        }
+
+        const bool finiteDuration = fmtCtx->duration != AV_NOPTS_VALUE &&
+                                    fmtCtx->duration > 0;
+        int videoIndex = -1;
+        int audioIndex = -1;
+        for (unsigned i = 0; i < fmtCtx->nb_streams; ++i)
+        {
+            const AVStream *stream = fmtCtx->streams[i];
+            if (stream->codecpar->codec_type == AVMEDIA_TYPE_VIDEO &&
+                !(stream->disposition & AV_DISPOSITION_ATTACHED_PIC) &&
+                videoIndex < 0)
+                videoIndex = static_cast<int>(i);
+            else if (stream->codecpar->codec_type == AVMEDIA_TYPE_AUDIO && audioIndex < 0)
+                audioIndex = static_cast<int>(i);
+        }
+
+        if (!finiteDuration || videoIndex < 0 || (requireAudio && audioIndex < 0))
+        {
+            if (logCb)
+            {
+                if (!finiteDuration)
+                    logCb("validation: container duration/index is missing");
+                if (videoIndex < 0)
+                    logCb("validation: no playable video track was found");
+                if (requireAudio && audioIndex < 0)
+                    logCb("validation: required audio track is missing");
+            }
+            avformat_close_input(&fmtCtx);
+            return false;
+        }
+
+        // A declared track alone is insufficient: partial fMP4/Matroska files
+        // can probe but contain no decodable video keyframe or audio payload.
+        bool videoPacket = false;
+        bool videoKeyframe = false;
+        bool audioPacket = !requireAudio;
+        AVPacket *pkt = av_packet_alloc();
+        constexpr int kValidationPacketLimit = 20000;
+        int packetsRead = 0;
+        while (pkt && packetsRead++ < kValidationPacketLimit &&
+               av_read_frame(fmtCtx, pkt) >= 0)
+        {
+            if (pkt->stream_index == videoIndex && pkt->size > 0)
+            {
+                videoPacket = true;
+                if (pkt->flags & AV_PKT_FLAG_KEY)
+                    videoKeyframe = true;
+            }
+            else if (pkt->stream_index == audioIndex && pkt->size > 0)
+            {
+                audioPacket = true;
+            }
+            av_packet_unref(pkt);
+            if (videoPacket && videoKeyframe && audioPacket)
+                break;
+        }
+        av_packet_free(&pkt);
+        avformat_close_input(&fmtCtx);
+
+        const bool ready = videoPacket && videoKeyframe && audioPacket;
+        if (!ready && logCb)
+        {
+            if (!videoPacket)
+                logCb("validation: video track contains no readable packets");
+            else if (!videoKeyframe)
+                logCb("validation: no video keyframe was found near the start");
+            if (!audioPacket)
+                logCb("validation: audio track contains no readable packets");
+        }
+        return ready;
+    }
+
     bool hasTimestampIssues(const std::string &videoPath,
                             std::function<void(const std::string &)> logCb)
     {
         AVFormatContext *fmtCtx = nullptr;
         if (avformat_open_input(&fmtCtx, videoPath.c_str(), nullptr, nullptr) < 0)
-            return false;
+        {
+            if (logCb)
+                logCb("timestamps: container cannot be opened");
+            return true;
+        }
         if (avformat_find_stream_info(fmtCtx, nullptr) < 0)
         {
+            if (logCb)
+                logCb("timestamps: stream information cannot be read");
             avformat_close_input(&fmtCtx);
-            return false;
+            return true;
+        }
+
+        // A Matroska file can contain perfectly decodable H.264/AAC packets
+        // yet still be unusable through DLNA if recording ended without a
+        // trailer.  FFmpeg/VLC can scan such a file locally, while clients
+        // such as Skybox see no duration/index and may remain on one frame.
+        const bool hasDuration = fmtCtx->duration != AV_NOPTS_VALUE && fmtCtx->duration > 0;
+        if (!hasDuration)
+        {
+            if (logCb)
+                logCb("timestamps: container duration/index is missing (recording was not finalized)");
+            avformat_close_input(&fmtCtx);
+            return true;
         }
 
         struct TS

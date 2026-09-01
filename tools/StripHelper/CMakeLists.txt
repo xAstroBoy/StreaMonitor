@@ -44,7 +44,11 @@ target_include_directories(imgui_sh_lib PUBLIC
     ${imgui_sh_SOURCE_DIR}/backends
 )
 
-# FFmpeg — shared with parent vcpkg
+# FFmpeg — reuse the parent's complete static link set when available.
+if(DEFINED FFMPEG_LIBS)
+    set(SH_FFMPEG_LIBS ${FFMPEG_LIBS})
+    set(SH_FFMPEG_INCLUDES ${FFMPEG_INCLUDE_DIRS})
+else()
 find_package(FFMPEG CONFIG QUIET)
 if(FFMPEG_FOUND)
     set(SH_FFMPEG_LIBS ${FFMPEG_LIBRARIES})
@@ -60,7 +64,11 @@ else()
         ${SWSCALE_LIBRARY} ${SWRESAMPLE_LIBRARY})
     # x264/x265 for static builds
     if(VCPKG_TARGET_TRIPLET AND MSVC)
-        set(_VCPKG_LIB "${CMAKE_BINARY_DIR}/vcpkg_installed/${VCPKG_TARGET_TRIPLET}")
+        if(DEFINED VCPKG_INSTALLED_DIR)
+            set(_VCPKG_LIB "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}")
+        else()
+            set(_VCPKG_LIB "${CMAKE_BINARY_DIR}/vcpkg_installed/${VCPKG_TARGET_TRIPLET}")
+        endif()
         if(EXISTS "${_VCPKG_LIB}/lib/libx264.lib")
             list(APPEND SH_FFMPEG_LIBS
                 "$<IF:$<CONFIG:Debug>,${_VCPKG_LIB}/debug/lib/libx264.lib,${_VCPKG_LIB}/lib/libx264.lib>")
@@ -80,6 +88,7 @@ else()
         endif()
     endif()
     set(SH_FFMPEG_INCLUDES ${AVFORMAT_INCLUDE_DIR})
+endif()
 endif()
 
 # ──────────────────────────────────────────────
@@ -126,6 +135,11 @@ target_link_libraries(StripHelper PRIVATE
     mfplat
     strmiids
 )
+
+find_package(OpenSSL QUIET)
+if(OpenSSL_FOUND)
+    target_link_libraries(StripHelper PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+endif()
 
 target_compile_definitions(StripHelper PRIVATE
     _CRT_SECURE_NO_WARNINGS

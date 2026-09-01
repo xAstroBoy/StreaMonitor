@@ -202,10 +202,16 @@ namespace sm
 
         // Cached bot states
         std::vector<BotState> cachedStates_;
+        std::vector<CrossRegisterGroup> cachedCrossRegisterGroups_;
+        std::vector<ModelGroupState> cachedGroupStates_;
         TimePoint lastRefresh_;
 
         // Cached disk usage
         BotManager::DiskUsageInfo cachedDiskUsage_;
+        BotManager::DiskUsageInfo pendingDiskUsage_;
+        std::mutex diskUsageMutex_;
+        std::atomic<bool> diskRefreshInFlight_{false};
+        std::atomic<bool> diskRefreshDone_{false};
         TimePoint lastDiskRefresh_;
 
         // Animation state

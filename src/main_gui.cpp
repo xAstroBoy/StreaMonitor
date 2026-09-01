@@ -42,6 +42,7 @@
 extern "C"
 {
 #include <libavformat/avformat.h>
+#include <libavutil/log.h>
 }
 
 static std::atomic<bool> g_shutdown{false};
@@ -56,11 +57,20 @@ static std::shared_ptr<spdlog::sinks::ringbuffer_sink_mt> g_logRingBuffer;
 
 static std::shared_ptr<sm::ImGuiLogSink> initLogging()
 {
+    std::filesystem::path logPath = "streamonitor.log";
+    const char *cfgDir = std::getenv("STRMNTR_CONFIG_DIR");
+    if (cfgDir && cfgDir[0])
+    {
+        auto dir = std::filesystem::path(cfgDir);
+        std::filesystem::create_directories(dir);
+        logPath = dir / "streamonitor.log";
+    }
+
     auto console = std::make_shared<spdlog::sinks::stdout_color_sink_mt>();
     console->set_pattern("[%H:%M:%S] [%^%l%$] [%n] %v");
 
     auto file = std::make_shared<spdlog::sinks::rotating_file_sink_mt>(
-        "streamonitor.log", 10 * 1024 * 1024, 3);
+        logPath.string(), 10 * 1024 * 1024, 3);
     file->set_pattern("[%Y-%m-%d %H:%M:%S.%e] [%l] [%n] %v");
 
     // ImGui log panel sink — buffers messages for the GUI to drain
@@ -74,6 +84,7 @@ static std::shared_ptr<sm::ImGuiLogSink> initLogging()
     auto logger = std::make_shared<spdlog::logger>("sm",
                                                    spdlog::sinks_init_list{console, file, guiSink, g_logRingBuffer});
     logger->set_level(spdlog::level::info);
+    logger->flush_on(spdlog::level::info);
     spdlog::set_default_logger(logger);
 
     spdlog::info("StreaMonitor v2.0 starting (GUI mode)");
@@ -91,6 +102,7 @@ try
 
     // Initialize FFmpeg
     avformat_network_init();
+    av_log_set_level(AV_LOG_WARNING);
 
     // Initialize HTTP globally
     sm::HttpClient::globalInit();

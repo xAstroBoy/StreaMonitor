@@ -18,9 +18,11 @@ namespace sm
     struct AppConfig
     {
         // Paths
+        std::filesystem::path configDir = ".";
         std::filesystem::path downloadsDir = "downloads";
         std::filesystem::path configFile = "config.json";
         std::filesystem::path ffmpegPath = "ffmpeg";
+        std::filesystem::path n_m3u8dlPath = "N_m3u8DL-RE"; // N_m3u8DL-RE binary (empty = disabled)
 
         // Recording
         ContainerFormat container = ContainerFormat::MKV;
@@ -63,6 +65,9 @@ namespace sm
         int proxyMaxFailures = 5;        // Failures before temp-disable
         int proxyDisableSec = 60;        // Seconds to disable after max failures
         bool proxyAutoDisable = true;    // Auto-disable failing proxies
+
+        // VPN
+        bool vpnEnabled = false;
 
         // Web server
         bool webEnabled = true;
@@ -170,6 +175,7 @@ namespace sm
                            bool running);
         bool setCrossRegisterGroup(const std::string &username, const std::string &site,
                                    const std::string &groupName);
+        void setUseProxy(const std::string &username, const std::string &site, bool useProxy);
 
         std::vector<ModelConfig> getAll() const;
         std::optional<ModelConfig> find(const std::string &username,

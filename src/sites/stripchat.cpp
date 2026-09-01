@@ -3,6 +3,7 @@
 #include "net/m3u8_parser.h"
 #include <random>
 #include <algorithm>
+#include <cctype>
 #include <regex>
 
 namespace sm
@@ -139,9 +140,11 @@ namespace sm
         if (modelId_ == 0)
             resolveModelId();
 
-        // Python: /api/front/v2/models/username/{username}/cam?uniq={16random}
-        // If it still fails, we can't proceed
-        if (modelId_ == 0) {
+        // The username /cam endpoint is currently blocked (HTTP 418). Resolve
+        // once through /user-ids and use the working numeric /models/{id}/cam
+        // endpoint instead.
+        if (modelId_ == 0)
+        {
             setLastError("Failed to resolve numeric user ID", 0);
             logger_->warn("Could not resolve ID for {}", username());
             return Status::NotExist;
@@ -268,7 +271,16 @@ namespace sm
                 genderStr = userInner["genderCategory"].get<std::string>();
             else if (userInner.contains("gender") && userInner["gender"].is_string())
                 genderStr = userInner["gender"].get<std::string>();
-            // normalize and set...
+            std::transform(genderStr.begin(), genderStr.end(), genderStr.begin(),
+                           [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+            if (genderStr == "female")
+                setGender(Gender::Female);
+            else if (genderStr == "male")
+                setGender(Gender::Male);
+            else if (genderStr == "couple")
+                setGender(Gender::Couple);
+            else if (genderStr == "trans")
+                setGender(Gender::Trans);
 
             // Country
             std::string country = userInner.value("country", "");

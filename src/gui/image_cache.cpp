@@ -179,10 +179,19 @@ namespace sm
             }
         }
 
-        std::lock_guard lock(uploadMutex_);
-        while (!pendingUploads_.empty())
+        // Limit uploads per frame. A large burst of decoded previews used to
+        // execute every glTexImage2D in one render frame and visibly freeze UI.
+        constexpr int kMaxUploadsPerFrame = 2;
+        for (int uploaded = 0; uploaded < kMaxUploadsPerFrame; ++uploaded)
         {
-            auto &p = pendingUploads_.front();
+            PendingUpload p;
+            {
+                std::lock_guard lock(uploadMutex_);
+                if (pendingUploads_.empty())
+                    break;
+                p = std::move(pendingUploads_.front());
+                pendingUploads_.pop_front();
+            }
 
             GLuint tex = 0;
             glGenTextures(1, &tex);
@@ -206,9 +215,14 @@ namespace sm
                     it->second.height = p.height;
                     it->second.loadedAt = std::chrono::steady_clock::now();
                 }
+                else
+                {
+                    // The URL was invalidated while its background download
+                    // was in flight. Do not leak the just-created GL texture.
+                    glDeleteTextures(1, &tex);
+                }
             }
 
-            pendingUploads_.pop_front();
         }
     }
 

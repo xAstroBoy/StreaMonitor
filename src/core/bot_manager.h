@@ -68,6 +68,7 @@ namespace sm
         bool restartBot(const std::string &username, const std::string &site = "");
         bool editBot(const std::string &oldUsername, const std::string &oldSite,
                      const std::string &newUsername, const std::string &newSite);
+        bool setUseProxy(const std::string &username, const std::string &site, bool useProxy);
 
         // ── File / state operations (Python parity) ─────────────────
         struct MoveResult
@@ -86,6 +87,17 @@ namespace sm
         std::vector<BotState> getAllStates() const;
         // Non-blocking version: returns nullopt if mutex is busy (GUI won't freeze)
         std::optional<std::vector<BotState>> tryGetAllStates() const;
+
+        struct UiSnapshot
+        {
+            std::vector<BotState> bots;
+            std::vector<CrossRegisterGroup> crossRegisterGroups;
+            std::vector<ModelGroupState> groupStates;
+        };
+
+        // One coherent, non-blocking snapshot for the GUI render thread.
+        // Returns nullopt while a mutating manager operation owns mutex_.
+        std::optional<UiSnapshot> tryGetUiSnapshot() const;
         std::optional<BotState> getBotState(const std::string &username,
                                             const std::string &site = "") const;
         size_t botCount() const;

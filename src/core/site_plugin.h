@@ -98,6 +98,8 @@ namespace sm
         TimePoint startTime;
         RecordingStats recordingStats;
 
+        bool useProxy = false;
+
         // Error/debug info for inspection
         std::string lastError;       // Last error message
         std::string lastApiResponse; // Last API JSON response (for debugging)
@@ -149,6 +151,7 @@ namespace sm
         // ── Config ──────────────────────────────────────────────────
         void setGender(Gender g);
         void setCountry(const std::string &c);
+        void setUseProxy(bool v);
         void setRoomId(const std::string &rid);
         void setUsername(const std::string &newUsername); // for redirect updates
 
@@ -209,6 +212,19 @@ namespace sm
         // and detect orientation changes from RESOLUTION= tags.
         std::string masterUrl() const;
         void setMasterUrl(const std::string &url);
+
+        // ── External recorder (N_m3u8DL-RE) ─────────────────────────
+        // Sites can override this to opt into using N_m3u8DL-RE instead
+        // of the built-in FFmpeg recorder. Returns true if the site
+        // prefers the external tool (when available). Default: false.
+        virtual bool preferExternalRecorder() const { return false; }
+
+        // Fetch a fresh master/stream URL with a new auth token.
+        // Called from the external recorder thread so that N_m3u8DL-RE
+        // gets its own session token (CB tokens are session-bound).
+        // Default: calls checkStatus() + getVideoUrl(). Sites may
+        // override for a lighter-weight refresh.
+        virtual std::string getFreshStreamUrl();
 
         // ── Bulk update support ─────────────────────────────────────
         virtual bool supportsBulkUpdate() const { return false; }

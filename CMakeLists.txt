@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(StreaMonitor VERSION 2.1.101 LANGUAGES CXX C)
+project(StreaMonitor VERSION 2.1.102 LANGUAGES CXX C)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -22,6 +22,7 @@ if(MSVC)
     add_link_options(/DEBUG /OPT:REF /OPT:ICF)
 elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     add_compile_options(-g -gdwarf-4)
+    add_link_options(-rdynamic)
 endif()
 
 # ──────────────────────────────────────────────
@@ -43,6 +44,7 @@ option(SM_BUILD_TESTS "Build unit tests" OFF)
 option(SM_USE_SYSTEM_FFMPEG "Use system FFmpeg instead of vcpkg" OFF)
 option(SM_USE_SYSTEM_LIBS "Use system libraries (for Linux package builds)" OFF)
 option(SM_STATIC_LINK "Static link all dependencies (Windows only)" OFF)
+option(ENABLE_GUI "Build with native GUI (ImGui/GLFW/OpenGL). OFF for headless/CLI-only." ON)
 
 # ──────────────────────────────────────────────
 # Static linking setup (Windows)
@@ -90,30 +92,36 @@ else()
     find_library(SWRESAMPLE_LIBRARY swresample)
     set(FFMPEG_LIBS ${AVFORMAT_LIBRARY} ${AVCODEC_LIBRARY} ${AVUTIL_LIBRARY}
         ${SWSCALE_LIBRARY} ${SWRESAMPLE_LIBRARY})
-    # x264/x265 codec libs required by avcodec for static builds.
-    # On MSVC with vcpkg, x265 is C++ and embeds CRT markers —
-    # MUST link the correct debug/release version to avoid LNK2038.
-    if(VCPKG_TARGET_TRIPLET AND MSVC)
-        set(_VCPKG_LIB "${CMAKE_BINARY_DIR}/vcpkg_installed/${VCPKG_TARGET_TRIPLET}")
-        if(EXISTS "${_VCPKG_LIB}/lib/libx264.lib")
-            list(APPEND FFMPEG_LIBS
-                "$<IF:$<CONFIG:Debug>,${_VCPKG_LIB}/debug/lib/libx264.lib,${_VCPKG_LIB}/lib/libx264.lib>")
-        endif()
-        if(EXISTS "${_VCPKG_LIB}/lib/x265-static.lib")
-            list(APPEND FFMPEG_LIBS
-                "$<IF:$<CONFIG:Debug>,${_VCPKG_LIB}/debug/lib/x265-static.lib,${_VCPKG_LIB}/lib/x265-static.lib>")
-        endif()
-    else()
-        find_library(X264_LIBRARY libx264)
-        find_library(X265_LIBRARY x265-static)
-        if(X264_LIBRARY)
-            list(APPEND FFMPEG_LIBS ${X264_LIBRARY})
-        endif()
-        if(X265_LIBRARY)
-            list(APPEND FFMPEG_LIBS ${X265_LIBRARY})
-        endif()
-    endif()
     set(FFMPEG_INCLUDE_DIRS ${AVFORMAT_INCLUDE_DIR})
+endif()
+
+# x264/x265 codec libs required by avcodec for static builds.
+# These must be linked regardless of how FFmpeg was found above.
+# On MSVC with vcpkg, x265 is C++ and embeds CRT markers —
+# MUST link the correct debug/release version to avoid LNK2038.
+if(VCPKG_TARGET_TRIPLET AND MSVC)
+    if(DEFINED VCPKG_INSTALLED_DIR)
+        set(_VCPKG_LIB "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}")
+    else()
+        set(_VCPKG_LIB "${CMAKE_BINARY_DIR}/vcpkg_installed/${VCPKG_TARGET_TRIPLET}")
+    endif()
+    if(EXISTS "${_VCPKG_LIB}/lib/libx264.lib")
+        list(APPEND FFMPEG_LIBS
+            "$<IF:$<CONFIG:Debug>,${_VCPKG_LIB}/debug/lib/libx264.lib,${_VCPKG_LIB}/lib/libx264.lib>")
+    endif()
+    if(EXISTS "${_VCPKG_LIB}/lib/x265-static.lib")
+        list(APPEND FFMPEG_LIBS
+            "$<IF:$<CONFIG:Debug>,${_VCPKG_LIB}/debug/lib/x265-static.lib,${_VCPKG_LIB}/lib/x265-static.lib>")
+    endif()
+else()
+    find_library(X264_LIBRARY x264 libx264)
+    find_library(X265_LIBRARY x265-static)
+    if(X264_LIBRARY)
+        list(APPEND FFMPEG_LIBS ${X264_LIBRARY})
+    endif()
+    if(X265_LIBRARY)
+        list(APPEND FFMPEG_LIBS ${X265_LIBRARY})
+    endif()
 endif()
 
 # CURL for HTTP
@@ -153,39 +161,41 @@ if(NOT unofficial-nghttp2_FOUND)
     endif()
 endif()
 
-# ImGui + GLFW + OpenGL backend
-include(FetchContent)
+# ImGui + GLFW + OpenGL backend (skip for headless builds)
+if(ENABLE_GUI)
+    include(FetchContent)
 
-FetchContent_Declare(glfw
-    GIT_REPOSITORY https://github.com/glfw/glfw.git
-    GIT_TAG 3.4)
-set(GLFW_BUILD_DOCS OFF CACHE BOOL "" FORCE)
-set(GLFW_BUILD_TESTS OFF CACHE BOOL "" FORCE)
-set(GLFW_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
-FetchContent_MakeAvailable(glfw)
+    FetchContent_Declare(glfw
+        GIT_REPOSITORY https://github.com/glfw/glfw.git
+        GIT_TAG 3.4)
+    set(GLFW_BUILD_DOCS OFF CACHE BOOL "" FORCE)
+    set(GLFW_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    set(GLFW_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+    FetchContent_MakeAvailable(glfw)
 
-FetchContent_Declare(imgui
-    GIT_REPOSITORY https://github.com/ocornut/imgui.git
-    GIT_TAG v1.91.8-docking)
-FetchContent_MakeAvailable(imgui)
+    FetchContent_Declare(imgui
+        GIT_REPOSITORY https://github.com/ocornut/imgui.git
+        GIT_TAG v1.91.8-docking)
+    FetchContent_MakeAvailable(imgui)
 
-# Build ImGui as a library
-add_library(imgui_lib STATIC
-    ${imgui_SOURCE_DIR}/imgui.cpp
-    ${imgui_SOURCE_DIR}/imgui_demo.cpp
-    ${imgui_SOURCE_DIR}/imgui_draw.cpp
-    ${imgui_SOURCE_DIR}/imgui_tables.cpp
-    ${imgui_SOURCE_DIR}/imgui_widgets.cpp
-    ${imgui_SOURCE_DIR}/backends/imgui_impl_glfw.cpp
-    ${imgui_SOURCE_DIR}/backends/imgui_impl_opengl3.cpp
-)
-target_include_directories(imgui_lib PUBLIC
-    ${imgui_SOURCE_DIR}
-    ${imgui_SOURCE_DIR}/backends
-)
-target_link_libraries(imgui_lib PUBLIC glfw)
-find_package(OpenGL REQUIRED)
-target_link_libraries(imgui_lib PUBLIC OpenGL::GL)
+    # Build ImGui as a library
+    add_library(imgui_lib STATIC
+        ${imgui_SOURCE_DIR}/imgui.cpp
+        ${imgui_SOURCE_DIR}/imgui_demo.cpp
+        ${imgui_SOURCE_DIR}/imgui_draw.cpp
+        ${imgui_SOURCE_DIR}/imgui_tables.cpp
+        ${imgui_SOURCE_DIR}/imgui_widgets.cpp
+        ${imgui_SOURCE_DIR}/backends/imgui_impl_glfw.cpp
+        ${imgui_SOURCE_DIR}/backends/imgui_impl_opengl3.cpp
+    )
+    target_include_directories(imgui_lib PUBLIC
+        ${imgui_SOURCE_DIR}
+        ${imgui_SOURCE_DIR}/backends
+    )
+    target_link_libraries(imgui_lib PUBLIC glfw)
+    find_package(OpenGL REQUIRED)
+    target_link_libraries(imgui_lib PUBLIC OpenGL::GL)
+endif()
 
 # ──────────────────────────────────────────────
 # Core engine library
@@ -281,24 +291,40 @@ endif()
 # ──────────────────────────────────────────────
 # Unified executable (GUI default, --cli for headless)
 # ──────────────────────────────────────────────
-file(GLOB_RECURSE GUI_SOURCES
-    src/gui/*.cpp
-    src/gui/*.h
-)
+if(ENABLE_GUI)
+    file(GLOB_RECURSE GUI_SOURCES
+        src/gui/*.cpp
+        src/gui/*.h
+    )
+    set(GUI_MAIN_SRC src/main_gui.cpp)
+else()
+    set(GUI_SOURCES "")
+    set(GUI_MAIN_SRC "")
+endif()
 
 # Single executable: src/main.cpp dispatches to guiMain / cliMain
 if(WIN32)
-    add_executable(StreaMonitor WIN32
-        src/main.cpp
-        src/main_gui.cpp
-        src/main_cli.cpp
-        ${GUI_SOURCES}
-        src/resources/app.rc
-    )
+    if(ENABLE_GUI)
+        add_executable(StreaMonitor WIN32
+            src/main.cpp
+            ${GUI_MAIN_SRC}
+            src/main_cli.cpp
+            ${GUI_SOURCES}
+            src/resources/app.rc
+        )
+    else()
+        # A headless Windows binary must use the console subsystem so stdin,
+        # Ctrl+C, and CLI output remain attached to the invoking terminal.
+        add_executable(StreaMonitor
+            src/main.cpp
+            src/main_cli.cpp
+            src/resources/app.rc
+        )
+    endif()
 elseif(APPLE)
     add_executable(StreaMonitor MACOSX_BUNDLE
         src/main.cpp
-        src/main_gui.cpp
+        ${GUI_MAIN_SRC}
         src/main_cli.cpp
         ${GUI_SOURCES}
     )
@@ -311,7 +337,7 @@ elseif(APPLE)
 else()
     add_executable(StreaMonitor
         src/main.cpp
-        src/main_gui.cpp
+        ${GUI_MAIN_SRC}
         src/main_cli.cpp
         ${GUI_SOURCES}
     )
@@ -320,23 +346,36 @@ endif()
 # Force whole-archive linking to include static site registrations
 if(MSVC)
     target_link_options(StreaMonitor PRIVATE /WHOLEARCHIVE:sm_engine /ENTRY:mainCRTStartup)
-    target_link_libraries(StreaMonitor PRIVATE sm_engine imgui_lib)
+    target_link_libraries(StreaMonitor PRIVATE sm_engine)
+    if(ENABLE_GUI)
+        target_link_libraries(StreaMonitor PRIVATE imgui_lib)
+    endif()
 elseif(APPLE)
     target_link_libraries(StreaMonitor PRIVATE 
         -Wl,-force_load,$<TARGET_FILE:sm_engine>
-        imgui_lib
     )
+    if(ENABLE_GUI)
+        target_link_libraries(StreaMonitor PRIVATE imgui_lib)
+    endif()
 else()
     target_link_libraries(StreaMonitor PRIVATE 
         -Wl,--whole-archive sm_engine -Wl,--no-whole-archive
-        imgui_lib
     )
+    if(ENABLE_GUI)
+        target_link_libraries(StreaMonitor PRIVATE imgui_lib)
+    endif()
+endif()
+
+if(NOT ENABLE_GUI)
+    target_compile_definitions(StreaMonitor PRIVATE SM_HEADLESS=1)
 endif()
 
 # Include paths for GUI-only dependencies (miniaudio)
-target_include_directories(StreaMonitor PRIVATE
-    ${CMAKE_SOURCE_DIR}/third_party/miniaudio
-)
+if(ENABLE_GUI)
+    target_include_directories(StreaMonitor PRIVATE
+        ${CMAKE_SOURCE_DIR}/third_party/miniaudio
+    )
+endif()
 
 # Platform-specific libraries
 if(WIN32)
@@ -352,7 +391,7 @@ install(TARGETS StreaMonitor
 # ──────────────────────────────────────────────
 # StripHelper tool (Windows only)
 # ──────────────────────────────────────────────
-if(WIN32 AND EXISTS "${CMAKE_SOURCE_DIR}/tools/StripHelper/CMakeLists.txt")
+if(ENABLE_GUI AND WIN32 AND EXISTS "${CMAKE_SOURCE_DIR}/tools/StripHelper/CMakeLists.txt")
     # Export ImGui source dir so StripHelper reuses the same download
     set(SM_IMGUI_SOURCE_DIR ${imgui_SOURCE_DIR} CACHE INTERNAL "")
     add_subdirectory(tools/StripHelper)
@@ -361,13 +400,13 @@ endif()
 # ──────────────────────────────────────────────
 # ThumbnailTool (cross-platform, GLFW+OpenGL)
 # ──────────────────────────────────────────────
-if(EXISTS "${CMAKE_SOURCE_DIR}/tools/ThumbnailTool/CMakeLists.txt")
+if(ENABLE_GUI AND EXISTS "${CMAKE_SOURCE_DIR}/tools/ThumbnailTool/CMakeLists.txt")
     add_subdirectory(tools/ThumbnailTool)
 endif()
 
 # ──────────────────────────────────────────────
 # Sorter tool (cross-platform, GLFW+OpenGL)
 # ──────────────────────────────────────────────
-if(EXISTS "${CMAKE_SOURCE_DIR}/tools/Sorter/CMakeLists.txt")
+if(ENABLE_GUI AND EXISTS "${CMAKE_SOURCE_DIR}/tools/Sorter/CMakeLists.txt")
     add_subdirectory(tools/Sorter)
 endif()

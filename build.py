@@ -363,6 +363,17 @@ def package(args):
                         print(f"  [X] Failed to copy {exe_name}: {e}")
                 break  # found this exe, move to next
 
+    # Optional external HLS recorder used by the Chaturbate split A/V path.
+    # CI places the pinned release binary at the repository root before this
+    # packaging step; local builders may provide it there or in build/.
+    external_recorder = f"N_m3u8DL-RE{exe_ext}"
+    for candidate in (ROOT / external_recorder, BUILD_DIR / external_recorder):
+        if candidate.is_file():
+            shutil.copy2(candidate, dist / external_recorder)
+            copied.append(external_recorder)
+            print(f"  [OK] {external_recorder}")
+            break
+
     if not copied:
         print("[X] No executables found in build output")
         sys.exit(1)
@@ -418,7 +429,9 @@ def package(args):
                 if f.is_file():
                     info = tf.gettarinfo(str(f), f.relative_to(dist).as_posix())
                     # Make executables actually executable
-                    if f.suffix == "" and f.stem in ("StreaMonitor", "StripHelper", "ThumbnailTool", "Sorter"):
+                    if f.suffix == "" and f.stem in (
+                        "StreaMonitor", "StripHelper", "ThumbnailTool", "Sorter", "N_m3u8DL-RE"
+                    ):
                         info.mode = 0o755
                     with open(f, 'rb') as fh:
                         tf.addfile(info, fh)
@@ -506,6 +519,16 @@ def deploy(args):
             web_dst = runtime_dir / "web"
             shutil.copytree(web_src, web_dst, dirs_exist_ok=True)
             print(f"  [OK] web/ dashboard")
+
+        # Keep the optional Chaturbate split A/V recorder beside the main
+        # executable so the default relative config path resolves after deploy.
+        external_name = f"N_m3u8DL-RE{exe_ext}"
+        external_src = dist / external_name
+        if external_src.is_file():
+            shutil.copy2(external_src, runtime_dir / external_name)
+            if not IS_WINDOWS:
+                (runtime_dir / external_name).chmod(0o755)
+            print(f"  [OK] {external_name}")
     else:
         print("[2/4] StreaMonitor not found in dist, skipping...")
 
