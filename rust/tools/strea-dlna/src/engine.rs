@@ -12,8 +12,10 @@ use std::time::{Duration, Instant};
 use md5::{Digest, Md5};
 use parking_lot::RwLock;
 
-use crate::config::{same_path, Config, FolderConfig};
+use crate::catalog::{self, Catalog};
+use crate::config::{same_path, Config, FolderConfig, Layout, Role};
 use crate::library::Library;
+use crate::roles;
 use crate::metrics::Hub;
 use crate::streamonitor::{self, SmStatus};
 use crate::thumbs::Thumbs;
@@ -66,6 +68,11 @@ pub struct Engine {
     /// Separate API session for preview images (never blocks the poller).
     sm_preview: parking_lot::Mutex<Option<streamonitor::Client>>,
     ssdp_status: RwLock<String>,
+    ssdp_announcer: parking_lot::Mutex<Option<ssdp::Announcer>>,
+    /// Sorter's folders, when its config file was found (role detection).
+    sorter: RwLock<Option<roles::SorterDirs>>,
+    /// The browse tree, rebuilt when the library's update id moves on.
+    catalog: parking_lot::Mutex<Option<(u32, Arc<Catalog>)>>,
     pub started: Instant,
     stop: AtomicBool,
 }
@@ -95,13 +102,120 @@ impl Engine {
             sm_recordings: RwLock::new(Vec::new()),
             sm_preview: parking_lot::Mutex::new(None),
             ssdp_status: RwLock::new("not started".into()),
+            ssdp_announcer: parking_lot::Mutex::new(None),
+            sorter: RwLock::new(None),
+            catalog: parking_lot::Mutex::new(None),
             cfg: RwLock::new(cfg),
             config_path,
             started: Instant::now(),
             stop: AtomicBool::new(false),
         });
         engine.library.set_folders(&engine.cfg.read().folders.clone());
+        engine.refresh_hints();
         engine
+    }
+
+    // ── roles and the browse tree ───────────────────────────────────────────
+
+    /// Look again for Sorter's config file next to the shared folders
+    /// (read-only; a few small file reads).
+    pub fn refresh_hints(&self) {
+        let folders: Vec<PathBuf> = self.cfg.read().folders.iter().map(|f| f.path.clone()).collect();
+        let mut extra: Vec<PathBuf> = self.sm_downloads.read().as_ref().and_then(|d| d.parent().map(Path::to_path_buf)).into_iter().collect();
+        if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) {
+            extra.push(dir);
+        }
+        let found = roles::find_sorter_dirs(&folders, &extra);
+        if *self.sorter.read() != found {
+            *self.sorter.write() = found;
+            self.library.bump();
+        }
+    }
+
+    pub fn hints(&self) -> roles::Hints {
+        roles::Hints { downloads: self.sm_downloads.read().clone(), sorter: self.sorter.read().clone() }
+    }
+
+    /// The role of a shared folder and whether it was chosen by hand.
+    pub fn role_of(&self, path: &Path) -> (Role, bool) {
+        let cfg = self.cfg.read();
+        (roles::effective(&cfg, path, &self.hints()), cfg.roles.contains_key(&crate::config::norm(&path.to_string_lossy())))
+    }
+
+    /// Choose a folder's role by hand; `None` goes back to detection.
+    pub fn set_role(&self, path: &Path, role: Option<Role>) {
+        let key = crate::config::norm(&path.to_string_lossy());
+        self.update_config(|c| {
+            match role {
+                Some(r) => c.roles.insert(key, r),
+                None => c.roles.remove(&key),
+            };
+        });
+    }
+
+    /// The browse tree as players see it right now.
+    pub fn catalog(&self) -> Arc<Catalog> {
+        let id = self.library.update_id();
+        let mut slot = self.catalog.lock();
+        if let Some((at, c)) = &*slot {
+            if *at == id {
+                return c.clone();
+            }
+        }
+        let cfg = self.config();
+        let hints = self.hints();
+        let mut folder_roles: Vec<(PathBuf, Role, roles::ViewKind)> = Vec::new();
+        let mut role_of = |p: &Path| match folder_roles.iter().find(|(f, ..)| f == p) {
+            Some((_, r, v)) => (*r, *v),
+            None => {
+                let rv = (roles::effective(&cfg, p, &hints), roles::view_kind(p, &hints));
+                folder_roles.push((p.to_path_buf(), rv.0, rv.1));
+                rv
+            }
+        };
+        let mut sources = Vec::new();
+        self.library.for_each_file_in_folder(|folder, f| {
+            let (role, view) = role_of(folder);
+            sources.push(catalog::Source { folder: folder.to_path_buf(), role, view, file: f.clone() });
+        });
+        let roots = self.library.roots().into_iter().map(|(path, items)| catalog::Root { role: role_of(&path).0, path, items }).collect();
+        let live = self
+            .library
+            .live_files()
+            .into_iter()
+            .map(|file| {
+                let model = self.recording_info(&file.real).map(|r| r.username).or_else(|| crate::live::model_from_path(Path::new(&file.path)).map(|(m, _)| m)).unwrap_or_default();
+                catalog::LiveEntry { file, model }
+            })
+            .collect();
+        let opts = catalog::Options { layout: cfg.layout, emoji: cfg.emoji, titles: cfg.titles, always_live: cfg.layout == Layout::Curated || cfg.streamonitor.enabled };
+        let built = Arc::new(Catalog::build(opts, sources, roots, live, &|p| crate::library::file_identity(p), chrono::Local::now().naive_local()));
+        *slot = Some((id, built.clone()));
+        built
+    }
+
+    // ── pause ───────────────────────────────────────────────────────────────
+
+    pub fn paused(&self) -> bool {
+        self.hub.paused()
+    }
+
+    /// Pause: say goodbye on SSDP, refuse requests and end the streams; the
+    /// library, the watcher and the StreaMonitor link keep running. Resume
+    /// announces the server again. Returns the announcement to await.
+    pub fn set_paused(&self, on: bool) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let was = self.hub.paused();
+        let active = self.hub.active_streams();
+        self.hub.set_paused(on);
+        if was != on {
+            self.hub.info(if on { format!("server paused ({active} streams ended)") } else { "server resumed".to_owned() });
+        }
+        let announcer = self.ssdp_announcer.lock().clone().filter(|_| was != on);
+        async move {
+            if let Some(a) = announcer {
+                a.announce(!on).await;
+            }
+        }
     }
 
     pub fn config(&self) -> Config {
@@ -128,6 +242,22 @@ impl Engine {
     /// StreaMonitor's downloads directory, when known (API or settings file).
     pub fn streamonitor_downloads(&self) -> Option<PathBuf> {
         self.sm_downloads.read().clone()
+    }
+
+    /// Everything StreaMonitor reported as recording at the last poll.
+    pub fn recordings(&self) -> Vec<streamonitor::Recording> {
+        self.sm_recordings.read().clone()
+    }
+
+    /// Absolute path of a file StreaMonitor reported (it may report paths
+    /// relative to its downloads directory).
+    pub fn recording_path(&self, file: &str) -> Option<PathBuf> {
+        let p = Path::new(file);
+        if p.is_absolute() {
+            return Some(p.to_path_buf());
+        }
+        let rel = file.trim_start_matches(".\\").trim_start_matches("./").trim_start_matches(['\\', '/']);
+        self.sm_downloads.read().as_ref().map(|d| d.join(rel))
     }
 
     /// What StreaMonitor says about a file it is recording (model, site).
@@ -171,7 +301,10 @@ impl Engine {
         self.library.live.set_heuristic_secs(new.live.heuristic_secs);
         if folders_changed {
             self.library.set_folders(&new.folders);
+            self.refresh_hints();
         }
+        // layout, titles and roles change what a Browse returns
+        self.library.bump();
         if !new.streamonitor.enabled {
             *self.sm_status.write() = SmStatus::Disabled;
             self.library.live.set_api_files(Vec::new());
@@ -221,7 +354,9 @@ impl Engine {
     /// Bind the HTTP listener and start SSDP and the background workers.
     pub async fn start(self: &Arc<Self>) -> std::io::Result<Running> {
         let cfg = self.config();
-        let listener = tokio::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, cfg.port))).await?;
+        // the port this engine was created with (a later change in the
+        // settings applies to the next start of the program)
+        let listener = tokio::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, self.port()))).await?;
         let addr = listener.local_addr()?;
         self.port.store(addr.port(), Relaxed);
         self.stop.store(false, Relaxed);
@@ -239,6 +374,7 @@ impl Engine {
             match ssdp::Ssdp::start(self.local_ip, addr.port(), &self.uuid, self.hub.clone()).await {
                 Ok(s) => {
                     *self.ssdp_status.write() = format!("advertising on {}", self.local_ip);
+                    *self.ssdp_announcer.lock() = Some(s.announcer());
                     Some(s)
                 }
                 Err(e) => {
@@ -259,12 +395,22 @@ impl Engine {
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut last = Instant::now();
             let mut last_rescan = Instant::now();
+            let mut ticks = 0u64;
             loop {
                 tick.tick().await;
                 engine.hub.sample(last.elapsed(), Duration::from_secs(120));
                 last = Instant::now();
                 let e2 = engine.clone();
-                let _ = tokio::task::spawn_blocking(move || e2.library.live.poll()).await;
+                ticks += 1;
+                let _ = tokio::task::spawn_blocking(move || {
+                    e2.library.live.poll();
+                    // a recording started or ended: players get a new update id
+                    e2.library.sync_live();
+                    if ticks % 60 == 0 {
+                        e2.refresh_hints();
+                    }
+                })
+                .await;
                 let every = engine.cfg.read().rescan_minutes;
                 if every > 0 && last_rescan.elapsed() >= Duration::from_secs(every * 60) {
                     last_rescan = Instant::now();
@@ -304,6 +450,13 @@ impl Engine {
                 Ok((bots, recs)) => {
                     let files: Vec<String> = recs.iter().map(|r| r.file.clone()).collect();
                     *self.sm_recordings.write() = recs;
+                    // Track every reported file, shared or not, so its growth
+                    // (and a recorder that stops writing) is visible.
+                    for f in &files {
+                        if let Some(p) = self.recording_path(f).filter(|p| p.is_file()) {
+                            self.library.live.observe(&p.to_string_lossy(), std::fs::metadata(&p).map_or(0, |m| m.len()));
+                        }
+                    }
                     if !last_error.is_empty() || *self.sm_status.read() == SmStatus::Connecting {
                         self.hub.info(format!("StreaMonitor connected at {} ({bots} bots)", cfg.base_url));
                         last_error.clear();
@@ -333,7 +486,11 @@ impl Engine {
                     None => settings.and_then(|s| s.downloads_dir),
                 };
                 if let Some(d) = dir.filter(|d| d.is_dir()) {
-                    *self.sm_downloads.write() = Some(d.clone());
+                    if self.sm_downloads.read().as_ref() != Some(&d) {
+                        *self.sm_downloads.write() = Some(d.clone());
+                        self.refresh_hints();
+                        self.library.bump(); // the downloads role is known now
+                    }
                     if cfg.auto_add_downloads_dir && !self.cfg.read().has_folder(&d) {
                         match self.add_folder(&d) {
                             Ok(()) => self.hub.info(format!("sharing StreaMonitor downloads folder {}", d.display())),

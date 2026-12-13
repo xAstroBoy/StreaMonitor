@@ -398,6 +398,8 @@ pub struct VideoItem<'a> {
     pub id: &'a str,
     pub parent_id: &'a str,
     pub path: &'a str,
+    /// What the player shows (see `Catalog::title`).
+    pub title: &'a str,
     pub base_url: &'a str,
     pub info: &'a MkvInfo,
     /// still being recorded
@@ -411,16 +413,13 @@ pub struct VideoItem<'a> {
 
 pub fn video_item_xml(v: &VideoItem) -> String {
     let mut didl = String::with_capacity(1024);
-    // Clean title: the real name only. No appended format labels.
-    // A recording in progress is marked so it stands out in the player's list.
-    let stem = file_stem(v.path);
-    let title = if v.live { format!("{LIVE_MARK}{stem}") } else { stem.to_string() };
+    let title = v.title;
     let res = if v.info.width > 0 && v.info.height > 0 { format!(r#" resolution="{}x{}""#, v.info.width, v.info.height) } else { String::new() };
     let dur = if v.duration_sec > 0.0 { format!(r#" duration="{}""#, dlna_duration(v.duration_sec)) } else { String::new() };
     let size = if v.size > 0 { format!(r#" size="{}""#, v.size) } else { String::new() };
 
     didl.push_str(&format!(r#"<item id="{}" parentID="{}" restricted="1">"#, esc(v.id), esc(v.parent_id)));
-    didl.push_str(&format!("<dc:title>{}</dc:title>", esc(&title)));
+    didl.push_str(&format!("<dc:title>{}</dc:title>", esc(title)));
     didl.push_str("<upnp:class>object.item.videoItem</upnp:class>");
     // The recording's own date (so SKYBOX shows a real date, not blank/grey).
     didl.push_str(&format!("<dc:date>{}</dc:date>", v.date.format("%Y-%m-%dT%H:%M:%S")));
@@ -756,6 +755,7 @@ mod tests {
             id: "QUJD.1f-2a",
             parent_id: "PARENT",
             path: r"F:\StripChat\model\2025\March\07 a&b.mkv",
+            title: "07 a&b",
             base_url: "http://192.168.1.5:8200",
             info: &info,
             live: false,
@@ -786,6 +786,7 @@ mod tests {
             id: "ID.live-1",
             parent_id: "0",
             path: r"F:\Stripchat VR\m\rec.mkv",
+            title: "● LIVE rec",
             base_url: "http://h:1",
             info: &info,
             live: true,

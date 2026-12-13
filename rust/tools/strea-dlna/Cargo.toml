@@ -16,7 +16,7 @@ path = "src/main.rs"
 default = ["gui"]
 # The egui front end. Build with `--no-default-features` for a headless-only
 # binary (service / Docker).
-gui = ["dep:eframe", "dep:rfd", "dep:image"]
+gui = ["dep:eframe", "dep:rfd", "dep:image", "dep:tray-icon", "dep:winreg"]
 
 [dependencies]
 tokio.workspace = true
@@ -37,6 +37,12 @@ notify = "8"
 eframe = { version = "0.34", optional = true }
 rfd = { version = "0.15", optional = true }
 image = { workspace = true, optional = true }
+# system tray, same crate and version as the main StreaMonitor GUI
+tray-icon = { version = "0.21", default-features = false, optional = true }
+
+[target.'cfg(windows)'.dependencies]
+# "Start with Windows" (HKCU Run key)
+winreg = { version = "0.55", optional = true }
 
 [dev-dependencies]
 tempfile = "3"

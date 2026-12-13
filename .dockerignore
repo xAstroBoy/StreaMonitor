@@ -1,7 +1,0 @@
-build/
-.git/
-web/
-web-dashboard/node_modules/
-*.exe
-*.pdb
-*.obj

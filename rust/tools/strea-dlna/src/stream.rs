@@ -260,6 +260,10 @@ fn read_loop(job: &ReadJob, mut file: std::fs::File, tx: &mpsc::Sender<Chunk>, s
     let mut last_data = Instant::now();
     let mut cur = chunk;
     loop {
+        if lib.paused() {
+            // the server was paused: drop the connection (logged by the engine)
+            return Outcome::ClientDisconnected;
+        }
         let want = match limit {
             Some(l) if pos >= l => return Outcome::Completed,
             Some(l) => (l - pos).min(cur as u64) as usize,

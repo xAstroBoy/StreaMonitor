@@ -4,6 +4,7 @@
 //! GUI and the `/api/folders` endpoint both edit it through [`crate::engine::Engine`],
 //! which saves it atomically after every change.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -102,6 +103,70 @@ pub struct Config {
     pub favorites_dir: PathBuf,
     /// Advertise on the LAN via SSDP.
     pub ssdp: bool,
+    /// What the top level looks like on a player.
+    pub layout: Layout,
+    /// Symbols in the names of the curated top-level entries ("👤 Models").
+    /// Turn off for players that cannot draw them.
+    pub emoji: bool,
+    pub titles: TitleStyle,
+    /// Folder roles chosen by hand (normalised path -> role). Folders without
+    /// an entry are classified automatically, see [`crate::roles`].
+    pub roles: BTreeMap<String, Role>,
+}
+
+/// Top level of the browse tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Layout {
+    /// The shared folders as they are (plus "Live recordings").
+    Folders,
+    /// Live now / Recent / Models / Favorites / VR / Mobile / Normal /
+    /// Pipeline / Folders, built from the folder roles.
+    Curated,
+}
+
+/// How a video is named on a player.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TitleStyle {
+    /// "Model · 2026-11-27 21:04 · 42m · 1080p · VR"
+    Friendly,
+    /// The file name without its extension.
+    FileName,
+}
+
+/// What a shared folder is used for; decides where its videos show up in the
+/// curated layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Role {
+    /// The sorted master library: `<Model>\<Year>\<Month>\...`.
+    Master,
+    /// A tree of links into the master library (VR / Mobile / Normal / New).
+    View,
+    /// Links to favourite videos.
+    Favorites,
+    /// StreaMonitor's downloads folder (recordings in progress).
+    Downloads,
+    /// A work folder of the recording pipeline (unprocessed, to check, ...).
+    Pipeline,
+    /// Anything else (movies): browsed as it is.
+    Plain,
+}
+
+impl Role {
+    pub const ALL: [Role; 6] = [Role::Master, Role::View, Role::Favorites, Role::Downloads, Role::Pipeline, Role::Plain];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Role::Master => "Library (master)",
+            Role::View => "View (links)",
+            Role::Favorites => "Favorites",
+            Role::Downloads => "Downloads / live",
+            Role::Pipeline => "Pipeline",
+            Role::Plain => "Plain folder",
+        }
+    }
 }
 
 impl Default for Config {
@@ -117,8 +182,68 @@ impl Default for Config {
             rescan_minutes: 15,
             favorites_dir: PathBuf::from(r"F:\Favorites"),
             ssdp: true,
+            layout: Layout::Folders,
+            emoji: true,
+            titles: TitleStyle::Friendly,
+            roles: BTreeMap::new(),
         }
     }
+}
+
+/// The servers of this process (`strea-dlna.app.json`): one DLNA server per
+/// entry, each with its own config file, plus what is shared between them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppConfig {
+    /// Config files of the servers; relative paths are next to the app file.
+    pub servers: Vec<PathBuf>,
+    /// Closing or minimising the window keeps the servers running in the tray.
+    pub to_tray: bool,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        AppConfig { servers: Vec::new(), to_tray: true }
+    }
+}
+
+impl AppConfig {
+    pub fn load(path: &Path) -> Result<Option<AppConfig>, String> {
+        match std::fs::read_to_string(path) {
+            Ok(s) if s.trim().is_empty() => Ok(None),
+            Ok(s) => serde_json::from_str(&s).map(Some).map_err(|e| format!("{}: {e}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("{}: {e}", path.display())),
+        }
+    }
+
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?)?;
+        std::fs::rename(&tmp, path)
+    }
+}
+
+pub fn default_app_config_path() -> PathBuf {
+    app_data_dir().join("strea-dlna.app.json")
+}
+
+/// The two servers a fresh install starts with.
+pub const DEFAULT_SERVERS: [(&str, u16, Layout); 2] = [("StreaMonitor", 8200, Layout::Curated), ("Movies", 8201, Layout::Folders)];
+
+/// A new server profile. `roots_file`: text of the C# server's
+/// `roots.<name>.txt`, taken over when present.
+pub fn new_profile(name: &str, port: u16, layout: Layout, roots_file: Option<&str>) -> Config {
+    let mut cfg = Config { name: name.to_string(), port, layout, ..Default::default() };
+    // only the recordings server follows StreaMonitor
+    cfg.streamonitor.enabled = layout == Layout::Curated;
+    if let Some(text) = roots_file {
+        cfg.folders = folders_from_roots_file(text);
+    }
+    cfg
 }
 
 /// `%LOCALAPPDATA%\StreaDLNA` (or the XDG equivalent).
@@ -210,6 +335,12 @@ pub struct Cli {
     pub live_mode: Option<LiveMode>,
     /// GUI page to open first (dashboard, live, streams, library, logs, settings).
     pub tab: Option<String>,
+    /// Start hidden in the system tray.
+    pub minimized: bool,
+    /// The file listing the servers (default `strea-dlna.app.json`).
+    pub app_config: Option<PathBuf>,
+    /// Added to every server's port (a second instance next to a running one).
+    pub port_offset: u16,
 }
 
 pub const USAGE: &str = "\
@@ -227,9 +358,16 @@ usage: strea-dlna [options] [FOLDER...]
   --live-mode MODE        auto | chunked | virtual-size
   --no-ssdp               do not advertise via SSDP
   --tab NAME              GUI page to open: dashboard | live | streams | library | logs | settings
+  --minimized             start hidden in the system tray
+  --app-config FILE       the list of servers (default %LOCALAPPDATA%\\StreaDLNA\\strea-dlna.app.json)
+  --port-offset N         add N to every server's port (run next to another instance)
   -v, --verbose           log every request
   -h, --help              this text
 
+Without --name / --config all servers of the app config run in this one process
+(a fresh install starts with \"StreaMonitor\" on 8200 and \"Movies\" on 8201, taking
+over the folder lists of the old roots.<name>.txt files). With --name or --config
+only that one server runs.
 Options given on the command line are merged into the config file and saved.";
 
 impl Cli {
@@ -251,6 +389,9 @@ impl Cli {
                 "--no-streamonitor" => cli.no_streamonitor = true,
                 "--no-ssdp" => cli.no_ssdp = true,
                 "--tab" => cli.tab = it.next(),
+                "--minimized" | "--tray" => cli.minimized = true,
+                "--app-config" => cli.app_config = it.next().map(PathBuf::from),
+                "--port-offset" => cli.port_offset = it.next().and_then(|v| v.parse().ok()).unwrap_or(0),
                 "--live-mode" => {
                     cli.live_mode = match it.next().as_deref() {
                         Some("auto") => Some(LiveMode::Auto),
@@ -266,6 +407,12 @@ impl Cli {
             }
         }
         cli
+    }
+
+    /// `--name` / `--config` select one server (the way the old launcher
+    /// started it); otherwise every server of the app config runs.
+    pub fn single_server(&self) -> bool {
+        self.name.is_some() || self.config.is_some()
     }
 
     pub fn config_path(&self) -> PathBuf {

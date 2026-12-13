@@ -19,7 +19,8 @@ use axum::Router;
 use crate::config::LiveMode;
 use crate::didl::{self, CdAction, VideoItem};
 use crate::engine::Engine;
-use crate::library::{self, Child, FileEntry, ROOT_ID};
+use crate::catalog::{Catalog, Node};
+use crate::library::{self, FileEntry, ROOT_ID};
 use crate::metrics::{human_bytes, Bottleneck, Health, Outcome, RequestLog};
 use crate::mkv_live::LIVE_TOTAL;
 use crate::stream::{self, Follow, Plan, ReadJob};
@@ -104,7 +105,14 @@ async fn request_log(State(engine): St, ConnectInfo(peer): ConnectInfo<SocketAdd
     let range = req.headers().get(RANGE).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
     let agent = req.headers().get(USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
     let soap = path.ends_with("/control");
-    let mut resp = next.run(req).await;
+    let mut resp = if engine.hub.paused() {
+        // paused from the tray: nothing is served until it is resumed
+        let mut r = text(StatusCode::SERVICE_UNAVAILABLE, "server paused");
+        set(&mut r, axum::http::header::RETRY_AFTER, "30");
+        r
+    } else {
+        next.run(req).await
+    };
     let detail = resp.extensions_mut().remove::<LogDetail>().map(|d| d.0).unwrap_or(range);
     set(&mut resp, axum::http::header::SERVER, SERVER);
     engine.hub.request(
@@ -183,45 +191,53 @@ fn fault(code: i32, msg: &str) -> Response {
 /// UPnP error (701 = no such object).
 pub fn browse(engine: &Engine, req: &didl::BrowseRequest, base: &str) -> Result<String, (i32, &'static str)> {
     let lib = &engine.library;
+    // read the update id first: a change during the build is then seen by the
+    // player as a newer id on its next request, never missed
+    let update_id = lib.update_id();
+    let cat = engine.catalog();
     let mut out = String::from(didl::DIDL_OPEN);
     let (total, returned);
     if req.flag == "BrowseMetadata" {
         if req.object_id == ROOT_ID {
             out.push_str(&didl::container_xml(ROOT_ID, "-1", &engine.config().name));
-        } else if let Some((title, parent, _)) = lib.container(&req.object_id) {
+        } else if let Some((title, parent)) = cat.container(lib, &req.object_id) {
             out.push_str(&didl::container_xml(&req.object_id, &parent, &title));
         } else if let Some((file, parent)) = lib.file(&req.object_id) {
-            out.push_str(&video_xml(engine, &parent, &file, base));
+            let parent = cat.live_parent(&file.real).unwrap_or(parent);
+            out.push_str(&video_xml(engine, &cat, &parent, &file, base));
         } else {
             return Err((701, "No such object"));
         }
         total = 1;
         returned = 1;
     } else {
-        let page = lib.browse(&req.object_id, req.start, req.count).ok_or((701, "No such object"))?;
+        let all = cat.children(lib, &req.object_id).ok_or((701, "No such object"))?;
+        total = all.len();
+        let page: Vec<Node> = all.into_iter().skip(req.start).take(req.count).collect();
         // Warm the metadata of this page in parallel so header reads overlap
         // instead of serialising (matters on network shares); each is bounded.
-        let files: Vec<&FileEntry> = page.children.iter().filter_map(|c| if let Child::File(f) = c { Some(f) } else { None }).collect();
+        let files: Vec<&FileEntry> = page.iter().filter_map(|c| if let Node::Video { file, .. } = c { Some(file) } else { None }).collect();
         if files.len() > 1 {
             library::par_for_each(&files, 8, |f| {
                 lib.meta(f, lib.live.is_live(&f.real));
             });
         }
-        for c in &page.children {
+        for c in &page {
             match c {
-                Child::Dir { path, name, .. } => out.push_str(&didl::container_xml(&library::id_for(path), &req.object_id, name)),
-                Child::File(f) => out.push_str(&video_xml(engine, &req.object_id, f, base)),
+                Node::Container { id, title, .. } => out.push_str(&didl::container_xml(id, &req.object_id, title)),
+                Node::Video { file, .. } => out.push_str(&video_xml(engine, &cat, &req.object_id, file, base)),
             }
         }
-        total = page.total;
-        returned = page.children.len();
+        returned = page.len();
     }
     out.push_str(didl::DIDL_CLOSE);
-    Ok(didl::browse_response(&out, returned, total, lib.update_id()))
+    Ok(didl::browse_response(&out, returned, total, update_id))
 }
 
-fn video_xml(engine: &Engine, parent_id: &str, indexed: &FileEntry, base: &str) -> String {
+fn video_xml(engine: &Engine, cat: &Catalog, parent_id: &str, listed: &FileEntry, base: &str) -> String {
     let lib = &engine.library;
+    // one object per physical file: a link is answered with the video it leads to
+    let indexed = cat.video_for(&listed.real).map_or(listed, |v| &v.file);
     let live = lib.live.is_live(&indexed.real);
     // A live file's indexed size is stale by definition: stat it now.
     let fresh = if live { library::stat_entry(&indexed.path) } else { None };
@@ -232,8 +248,9 @@ fn video_xml(engine: &Engine, parent_id: &str, indexed: &FileEntry, base: &str) 
     // the entry's own timestamp (a symlink's own time), like the file browser shows
     let own = std::fs::symlink_metadata(&f.path).and_then(|m| m.modified()).unwrap_or(f.mtime);
     let mtime: chrono::DateTime<chrono::Local> = own.into();
-    let date = didl::recording_date(&f.path, mtime.naive_local());
-    didl::video_item_xml(&VideoItem { id: &f.item_id(live), parent_id, path: &f.path, base_url: base, info: &info, live, size: f.size, duration_sec, date })
+    let date = crate::catalog::video_date(&f.path, mtime.naive_local());
+    let title = cat.title(f, &info, live);
+    didl::video_item_xml(&VideoItem { id: &f.item_id(live), parent_id, path: &f.path, title: &title, base_url: base, info: &info, live, size: f.size, duration_sec, date })
 }
 
 // ── media ────────────────────────────────────────────────────────────────────

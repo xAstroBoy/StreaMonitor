@@ -14,17 +14,24 @@
 //! projection, cover art) and [`mkv_live`] (on-the-fly header patching and a
 //! virtual seek index for recordings that are still being written).
 
+//!
+//! One process can run several servers ([`host`]). What a player sees when it
+//! browses one is decided by [`catalog`] from the folder roles ([`roles`]).
+
+pub mod catalog;
 pub mod config;
 pub mod didl;
 pub mod engine;
 #[cfg(feature = "gui")]
 pub mod gui;
+pub mod host;
 pub mod http;
 pub mod library;
 pub mod live;
 pub mod metrics;
 pub mod mkv_live;
 pub mod mkv_meta;
+pub mod roles;
 pub mod ssdp;
 pub mod stream;
 pub mod streamonitor;

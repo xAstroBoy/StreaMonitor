@@ -162,6 +162,9 @@ impl Ssdp {
                 };
                 let text = String::from_utf8_lossy(&buf[..n]);
                 let Some(st) = parse_msearch(&text) else { continue };
+                if hub.paused() {
+                    continue; // a paused server does not answer searches
+                }
                 let agent = header_value(&text, "USER-AGENT").or_else(|| header_value(&text, "X-AV-Client-Info")).unwrap_or_default();
                 let targets = match_targets(&st, &usn);
                 let kind = if targets.is_empty() { SsdpKind::SearchIgnored } else { SsdpKind::Search };
@@ -181,6 +184,9 @@ impl Ssdp {
             ssdp.tasks.push(tokio::spawn(async move {
                 loop {
                     tokio::time::sleep(Duration::from_secs(60)).await;
+                    if hub.paused() {
+                        continue;
+                    }
                     announce(&sock, &location, &usn, true, &hub).await;
                 }
             }));
@@ -197,11 +203,33 @@ impl Ssdp {
         announce(&self.socket, &self.location, &self.usn_base, alive, &self.hub).await;
     }
 
+    /// A detached way to announce alive / byebye (pause and resume).
+    pub fn announcer(&self) -> Announcer {
+        Announcer { socket: self.socket.clone(), location: self.location.clone(), usn_base: self.usn_base.clone(), hub: self.hub.clone(), announces: self.announces }
+    }
+
     /// Say goodbye (ssdp:byebye) and stop the loops.
     pub async fn shutdown(self) {
         self.announce(false).await;
         for t in &self.tasks {
             t.abort();
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct Announcer {
+    socket: Arc<UdpSocket>,
+    location: String,
+    usn_base: String,
+    hub: Arc<Hub>,
+    announces: bool,
+}
+
+impl Announcer {
+    pub async fn announce(&self, alive: bool) {
+        if self.announces {
+            announce(&self.socket, &self.location, &self.usn_base, alive, &self.hub).await;
         }
     }
 }

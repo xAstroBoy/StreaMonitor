@@ -1,4 +1,0 @@
-// Sorter Windows resource file — embeds the application icon
-#include <winresrc.h>
-
-101  ICON  "sorter.ico"

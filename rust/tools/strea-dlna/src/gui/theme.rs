@@ -247,6 +247,21 @@ pub fn progress(ui: &mut Ui, fraction: f32, color: Color32, width: f32) {
     }
 }
 
+/// Samples a full-width sparkline holds (one per second: two minutes).
+const SPARK_SAMPLES: usize = 120;
+
+/// Top of the sparkline's value axis. A stream starts with one burst that
+/// fills the player's buffer; scaling to that peak would flatten everything
+/// after it, so the axis follows the typical level (90th percentile) and the
+/// rare peak is clipped at the top edge.
+pub fn spark_scale(history: &[f32]) -> f32 {
+    let mut sorted: Vec<f32> = history.to_vec();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let max = sorted.last().copied().unwrap_or(0.0);
+    let p90 = sorted.get(sorted.len().saturating_sub(1) * 9 / 10).copied().unwrap_or(0.0);
+    (p90 * 1.5).min(max).max(max * 0.2).max(1.0)
+}
+
 /// Throughput history as a filled line chart.
 pub fn sparkline(ui: &mut Ui, history: &[f32], color: Color32, size: Vec2) {
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
@@ -258,13 +273,16 @@ pub fn sparkline(ui: &mut Ui, history: &[f32], color: Color32, size: Vec2) {
     if history.len() < 2 {
         return;
     }
-    let max = history.iter().copied().fold(1.0_f32, f32::max);
+    let max = spark_scale(history);
     let n = history.len();
     let inner = rect.shrink2(Vec2::new(2.0, 3.0));
+    // the newest sample sits at the right edge; a young stream fills in from
+    // the right instead of being stretched over the whole width
+    let step = inner.width() / (SPARK_SAMPLES.max(n) - 1) as f32;
     let pts: Vec<egui::Pos2> = history
         .iter()
         .enumerate()
-        .map(|(i, v)| egui::pos2(inner.left() + inner.width() * i as f32 / (n - 1) as f32, inner.bottom() - inner.height() * (v / max)))
+        .map(|(i, v)| egui::pos2(inner.right() - step * (n - 1 - i) as f32, inner.bottom() - inner.height() * (v / max).min(1.0)))
         .collect();
     // fill under the curve, one quad per segment (always convex)
     let fill = color.gamma_multiply(0.18);

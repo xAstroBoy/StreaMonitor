@@ -8,6 +8,7 @@
 
 mod pages;
 pub mod theme;
+pub mod tray;
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -19,10 +20,13 @@ use eframe::egui::{self, Color32, Ui};
 use parking_lot::Mutex;
 use tokio::sync::broadcast;
 
-use crate::config::{same_path, Config};
+use crate::catalog::Catalog;
+use crate::config::{norm, same_path, Config, Layout, Role};
 use crate::engine::Engine;
+use crate::host::{Host, Server};
+use tray::{Tray, TrayCmd, TrayState};
 use crate::library::FolderStatus;
-use crate::live::LiveFile;
+use crate::live::{model_from_path, recorder_stall_after, recorder_state, suffix_match, LiveFile, RecorderState};
 use crate::metrics::{Event, Health, Level, Outcome, SsdpKind, StreamStats};
 use crate::streamonitor::SmStatus;
 use theme as t;
@@ -75,6 +79,31 @@ pub struct LiveRow {
     pub model: String,
     pub site: String,
     pub created: Option<SystemTime>,
+    pub state: RecorderState,
+    /// StreaMonitor reports the file but it is not on disk (where we can see it).
+    pub missing: bool,
+    /// Video size, once the header could be read (MKV only).
+    pub resolution: Option<(i32, i32)>,
+    /// Inside an enabled library folder, so players can open it.
+    pub in_library: bool,
+    /// What a player (or VLC/ffplay) opens to watch it; only when `in_library`.
+    pub url: Option<String>,
+}
+
+/// Width and height from the MKV header; cached, since they never change.
+fn resolution_of(path: &str, cache: &mut HashMap<String, (i32, i32)>) -> Option<(i32, i32)> {
+    if let Some(r) = cache.get(path) {
+        return Some(*r);
+    }
+    if !path.to_ascii_lowercase().ends_with(".mkv") {
+        return None;
+    }
+    let mut reader = crate::mkv_meta::file_ranges(path, Some(Instant::now() + Duration::from_secs(2)));
+    let info = crate::mkv_meta::read(&mut reader).ok().flatten()?;
+    (info.width > 0 && info.height > 0).then(|| {
+        cache.insert(path.to_owned(), (info.width, info.height));
+        (info.width, info.height)
+    })
 }
 
 /// Everything that needs a lock or a syscall to read; refreshed off-thread.
@@ -88,27 +117,71 @@ pub struct Snapshot {
     pub sm: SmStatus,
     pub sm_downloads: Option<PathBuf>,
     pub ssdp: String,
+    /// The browse tree players get (built off the UI thread).
+    pub catalog: Arc<Catalog>,
+    /// Role of each entry of `folders`, and whether it was chosen by hand.
+    pub roles: Vec<(Role, bool)>,
 }
 
-fn take_snapshot(engine: &Engine) -> Snapshot {
-    let live = engine
+/// One row per recording in progress: everything StreaMonitor reports, plus
+/// files that are simply seen growing.
+fn take_snapshot(engine: &Engine, res_cache: &mut HashMap<String, (i32, i32)>) -> Snapshot {
+    let cfg = engine.config();
+    let heuristic = Duration::from_secs(cfg.live.heuristic_secs);
+    let stall_after = recorder_stall_after(cfg.live.heuristic_secs, cfg.stall_secs);
+    let base = engine.base_url();
+    let mut live: Vec<LiveRow> = engine
         .library
         .live
         .snapshot()
         .into_iter()
-        .filter(|f| f.live)
-        .map(|file| {
+        .filter_map(|file| {
+            let state = recorder_state(file.api, file.grew, file.since_growth, heuristic, stall_after);
+            if state == RecorderState::Ended {
+                return None;
+            }
             let (model, site) = match engine.recording_info(&file.path) {
                 Some(r) => (r.username, r.site),
                 None => model_from_path(Path::new(&file.path)).unwrap_or_else(|| (file_stem(&file.path), String::new())),
             };
-            let created = std::fs::metadata(&file.path).ok().and_then(|m| m.created().ok());
-            LiveRow { file, model, site, created }
+            let entry = crate::library::stat_entry(&file.path);
+            let created = entry.as_ref().and_then(|e| e.created);
+            let in_library = engine.library.resolve_media(&crate::library::id_for(&file.path)).is_some();
+            let url = entry.filter(|_| in_library).map(|e| format!("{base}/media/{}/{}?live=1", e.item_id(true), crate::didl::escape_data_string(&e.name)));
+            let resolution = resolution_of(&file.path, res_cache);
+            Some(LiveRow { file, model, site, created, state, missing: false, resolution, in_library, url })
         })
         .collect();
+    // reported by StreaMonitor, but the file is not where we can see it
+    for rec in engine.recordings() {
+        let reported = norm(&rec.file);
+        if live.iter().any(|r| suffix_match(&norm(&r.file.path), &reported)) {
+            continue;
+        }
+        let path = engine.recording_path(&rec.file);
+        if path.as_ref().is_some_and(|p| p.is_file()) {
+            continue; // on disk, picked up by the tracker on its next pass
+        }
+        let path = path.map(|p| p.to_string_lossy().into_owned()).unwrap_or(rec.file);
+        live.push(LiveRow {
+            file: LiveFile { path, size: 0, rate_bps: 0.0, since_growth: Duration::ZERO, grew: false, api: true, live: true },
+            model: rec.username,
+            site: rec.site,
+            created: None,
+            state: RecorderState::Recording,
+            missing: true,
+            resolution: None,
+            in_library: false,
+            url: None,
+        });
+    }
+    res_cache.retain(|p, _| live.iter().any(|r| &r.file.path == p));
+    let folders = engine.library.folders();
     Snapshot {
-        cfg: engine.config(),
-        folders: engine.library.folders(),
+        cfg,
+        catalog: engine.catalog(),
+        roles: folders.iter().map(|f| engine.role_of(&f.path)).collect(),
+        folders,
         live,
         total_items: engine.library.total_items(),
         scanning: engine.library.is_scanning(),
@@ -124,34 +197,6 @@ fn file_stem(path: &str) -> String {
 
 pub fn file_name(path: &Path) -> String {
     path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string())
-}
-
-/// StreaMonitor stores recordings under `<Model> [<SITE TAG>]\...`; recover
-/// the model and site from the nearest such folder.
-pub fn model_from_path(path: &Path) -> Option<(String, String)> {
-    path.parent()?.ancestors().find_map(|dir| {
-        let name = dir.file_name()?.to_str()?.trim();
-        let rest = name.strip_suffix(']')?;
-        let (model, tag) = rest.rsplit_once('[')?;
-        let (model, tag) = (model.trim(), tag.trim());
-        (!model.is_empty() && !tag.is_empty()).then(|| (model.to_owned(), site_name(tag)))
-    })
-}
-
-fn site_name(tag: &str) -> String {
-    match tag.to_ascii_uppercase().as_str() {
-        "SC" => "StripChat",
-        "SCVR" => "StripChat VR",
-        "CB" => "Chaturbate",
-        "BC" => "BongaCams",
-        "C4" => "Cam4",
-        "CS" => "CamSoda",
-        "MFC" => "MyFreeCams",
-        "SM" => "Streamate",
-        "F4F" => "Flirt4Free",
-        _ => return tag.to_owned(),
-    }
-    .to_owned()
 }
 
 /// "02:13" or "1:02:13".
@@ -175,9 +220,18 @@ pub fn ago(d: Duration) -> String {
 }
 
 /// Chip text, colour and a plain-English explanation for a stream.
-pub fn describe(health: Health, s: &StreamStats) -> (&'static str, Color32, String) {
+///
+/// `recorder_stalled`: the file is a recording whose recorder stopped writing
+/// (see [`RecorderState::RecorderStalled`]); a player waiting at its end is
+/// not waiting for a healthy recording.
+pub fn describe(health: Health, s: &StreamStats, recorder_stalled: bool) -> (&'static str, Color32, String) {
     let idle = s.idle().as_secs();
     match health {
+        Health::WaitingForData if recorder_stalled => (
+            "RECORDER STALLED",
+            t::ORANGE,
+            "The player has everything that was recorded, but the recorder has stopped writing while StreaMonitor still lists the recording. The player and the network are fine; look at StreaMonitor.".to_owned(),
+        ),
         Health::Flowing => {
             let why = match s.bottleneck() {
                 crate::metrics::Bottleneck::Disk => "Data is flowing. The disk is the slower side: reads take longer than sending.",
@@ -253,6 +307,20 @@ pub struct LogLine {
     pub extra: String,
 }
 
+/// Media ids are the whole file path in base64: far too long for a log line.
+/// `/media/<id>/<name>` becomes `/media/<first 8>.../<name>`.
+pub fn short_path(path: &str) -> String {
+    let mut parts = path.splitn(4, '/');
+    let (Some(""), Some(kind), Some(id)) = (parts.next(), parts.next(), parts.next()) else { return path.to_owned() };
+    if id.len() <= 16 || !id.is_char_boundary(8) {
+        return path.to_owned();
+    }
+    match parts.next() {
+        Some(name) => format!("/{kind}/{}.../{name}", &id[..8]),
+        None => format!("/{kind}/{}...", &id[..8]),
+    }
+}
+
 fn log_line(ev: &Event) -> LogLine {
     let (at, cat, level, text, extra) = match ev {
         Event::Request(r) => {
@@ -262,7 +330,7 @@ fn log_line(ev: &Event) -> LogLine {
                 _ => Level::Info,
             };
             let detail = if r.detail.is_empty() { String::new() } else { format!("   {}", r.detail) };
-            (r.at, Cat::Http, level, format!("{}  {} {}  {}{}", r.status, r.method, r.path, r.client, detail), format!("{:.1} ms", r.latency.as_secs_f64() * 1000.0))
+            (r.at, Cat::Http, level, format!("{}  {} {}  {}{}", r.status, r.method, short_path(&r.path), r.client, detail), format!("{:.1} ms", r.latency.as_secs_f64() * 1000.0))
         }
         Event::Ssdp(s) => {
             let kind = match s.kind {
@@ -310,6 +378,35 @@ pub(crate) enum Act {
     Remove(PathBuf),
     Enable(PathBuf, bool),
     Rescan(Option<PathBuf>),
+    /// Show a file in the system file manager, selected.
+    Reveal(PathBuf),
+    /// Open a folder in the system file manager.
+    Open(PathBuf),
+    /// Choose a folder's role by hand (`None`: detect it again).
+    Role(PathBuf, Option<Role>),
+    AddServer(String, u16, Layout),
+    RemoveServer(Arc<Server>),
+    /// Remove a start-up entry of the old launcher (the user asked for it).
+    RemoveLegacy(tray::LegacyStartup),
+}
+
+fn open_folder(path: &Path) -> std::io::Result<()> {
+    let program = if cfg!(windows) { "explorer.exe" } else { "xdg-open" };
+    std::process::Command::new(program).arg(path).spawn().map(drop)
+}
+
+/// Open Explorer on the file's folder with the file selected.
+fn reveal(path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // explorer parses its own command line: the path must be quoted as a whole
+        std::process::Command::new("explorer.exe").raw_arg(format!("/select,\"{}\"", path.display())).spawn().map(drop)
+    }
+    #[cfg(not(windows))]
+    {
+        std::process::Command::new("xdg-open").arg(path.parent().unwrap_or(path)).spawn().map(drop)
+    }
 }
 
 pub(crate) struct LogFilter {
@@ -345,11 +442,33 @@ impl SettingsDraft {
     }
 }
 
+/// The "Add server" form on the Settings page.
+pub(crate) struct NewServer {
+    pub name: String,
+    pub port: u16,
+    pub curated: bool,
+}
+
 pub struct App {
+    pub(crate) host: Arc<Host>,
+    pub(crate) servers: Vec<Arc<Server>>,
+    /// The server the pages show.
     pub(crate) engine: Arc<Engine>,
+    /// Same, for the worker threads.
+    current: Arc<Mutex<Arc<Engine>>>,
     pub(crate) page: Page,
     pub(crate) banner: Option<String>,
-    events: broadcast::Receiver<Event>,
+    events: Vec<(Arc<Engine>, broadcast::Receiver<Event>)>,
+    tray: Option<Tray>,
+    /// The window is hidden in the tray.
+    hidden: bool,
+    quitting: bool,
+    tray_checked: Instant,
+    pub(crate) autostart: bool,
+    pub(crate) new_server: NewServer,
+    pub(crate) confirm_remove_server: Option<Arc<Server>>,
+    /// Start-up entries of the old launcher script, found at start.
+    pub(crate) legacy: Arc<Mutex<Vec<tray::LegacyStartup>>>,
     pub(crate) logs: VecDeque<LogLine>,
     log_gen: u64,
     pub(crate) filter: LogFilter,
@@ -367,20 +486,41 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, engine: Arc<Engine>, banner: Option<String>, page: Page) -> App {
+    /// `start_hidden`: the window was created invisible (`--minimized`).
+    pub fn new(cc: &eframe::CreationContext<'_>, host: Arc<Host>, page: Page, start_hidden: bool, keep_autostart_current: bool) -> App {
         t::apply(&cc.egui_ctx);
-        let events = engine.hub.subscribe();
-        let first = Arc::new(take_snapshot(&engine));
+        let servers = host.servers();
+        let engine = servers.first().expect("the host has at least one server").engine.clone();
+        let events = servers.iter().map(|s| (s.engine.clone(), s.engine.hub.subscribe())).collect();
+        let first = Arc::new(take_snapshot(&engine, &mut HashMap::new()));
         let shared = Arc::new(Mutex::new(first.clone()));
+        let current = Arc::new(Mutex::new(engine.clone()));
         let stop = Arc::new(AtomicBool::new(false));
+        let tray = match Tray::new(&cc.egui_ctx) {
+            Ok(t) => Some(t),
+            Err(e) => {
+                engine.hub.warn(format!("no tray icon: {e}"));
+                None
+            }
+        };
+        if start_hidden && tray.is_none() {
+            // nothing to bring the window back with: show it after all
+            cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        }
 
         // snapshot worker: folder states and live files need locks and stat()
         {
-            let (engine, shared, stop, ctx) = (engine.clone(), shared.clone(), stop.clone(), cc.egui_ctx.clone());
+            let (current, shared, stop, ctx) = (current.clone(), shared.clone(), stop.clone(), cc.egui_ctx.clone());
             let _ = std::thread::Builder::new().name("gui-snapshot".into()).spawn(move || {
+                let mut res_cache = HashMap::new();
                 while !stop.load(Relaxed) {
                     std::thread::sleep(Duration::from_millis(600));
-                    *shared.lock() = Arc::new(take_snapshot(&engine));
+                    let engine = current.lock().clone();
+                    let snap = Arc::new(take_snapshot(&engine, &mut res_cache));
+                    // the selected server may have changed meanwhile
+                    if Arc::ptr_eq(&engine, &current.lock()) {
+                        *shared.lock() = snap;
+                    }
                     ctx.request_repaint();
                 }
             });
@@ -388,10 +528,11 @@ impl App {
         // thumbnail worker: preview pictures of recordings (HTTP or ffmpeg)
         let (thumb_tx, thumb_rx) = mpsc::channel();
         {
-            let (engine, shared, stop, ctx) = (engine.clone(), shared.clone(), stop.clone(), cc.egui_ctx.clone());
+            let (current, shared, stop, ctx) = (current.clone(), shared.clone(), stop.clone(), cc.egui_ctx.clone());
             let _ = std::thread::Builder::new().name("gui-thumbs".into()).spawn(move || {
                 let mut fetched: HashMap<String, Instant> = HashMap::new();
                 while !stop.load(Relaxed) {
+                    let engine = current.lock().clone();
                     let snap = shared.lock().clone();
                     fetched.retain(|p, _| snap.live.iter().any(|l| &l.file.path == p));
                     for row in &snap.live {
@@ -415,11 +556,41 @@ impl App {
 
         let (toast_tx, toast_rx) = mpsc::channel();
         let draft_base = first.cfg.clone();
+        let hidden = start_hidden && tray.is_some();
+        // "Start with Windows" registered for an older build or a moved exe
+        if keep_autostart_current {
+            if let Some(old) = tray::refresh_autostart(tray::AUTOSTART_VALUE) {
+                engine.hub.info(format!("\"Start with Windows\" pointed at {old}; it now starts this program"));
+            }
+        }
+        // how the old launcher script was started at login, if it was (only reported)
+        let legacy: Arc<Mutex<Vec<tray::LegacyStartup>>> = Arc::default();
+        {
+            let (legacy, hub) = (legacy.clone(), engine.hub.clone());
+            let _ = std::thread::Builder::new().name("gui-startup-scan".into()).spawn(move || {
+                let found = tray::find_legacy_startup();
+                for f in &found {
+                    hub.warn(format!("the old StreaDLNA launcher still starts at login ({}); see Settings to remove it", f.describe()));
+                }
+                *legacy.lock() = found;
+            });
+        }
         App {
+            host,
+            servers,
             engine,
+            current,
             page,
-            banner,
+            banner: None,
             events,
+            tray,
+            hidden,
+            quitting: false,
+            tray_checked: Instant::now().checked_sub(Duration::from_secs(60)).unwrap_or_else(Instant::now),
+            autostart: tray::autostart_enabled(),
+            new_server: NewServer { name: String::new(), port: 8202, curated: false },
+            confirm_remove_server: None,
+            legacy,
             logs: VecDeque::new(),
             log_gen: 0,
             filter: LogFilter { cats: [true; 4], min_level: 0, search: String::new(), follow: true, key: (u64::MAX, [true; 4], 0, String::new()), rows: Vec::new() },
@@ -439,19 +610,43 @@ impl App {
 
     /// Pull everything the workers produced since the last frame.
     fn pump(&mut self, ctx: &egui::Context) {
-        loop {
-            match self.events.try_recv() {
-                Ok(ev) => {
-                    if self.logs.len() == LOG_CAP {
-                        self.logs.pop_front();
-                    }
-                    self.logs.push_back(log_line(&ev));
-                    self.log_gen += 1;
+        // servers added or removed since the last frame
+        let servers = self.host.servers();
+        if servers.len() != self.servers.len() || servers.iter().zip(&self.servers).any(|(a, b)| !Arc::ptr_eq(a, b)) {
+            self.events.retain(|(e, _)| servers.iter().any(|s| Arc::ptr_eq(&s.engine, e)));
+            for s in &servers {
+                if !self.events.iter().any(|(e, _)| Arc::ptr_eq(e, &s.engine)) {
+                    self.events.push((s.engine.clone(), s.engine.hub.subscribe()));
                 }
-                Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
-                Err(_) => break,
+            }
+            if !servers.iter().any(|s| Arc::ptr_eq(&s.engine, &self.engine)) {
+                self.select(servers[0].engine.clone());
+            }
+            self.servers = servers;
+        }
+        let several = self.servers.len() > 1;
+        for (engine, rx) in &mut self.events {
+            loop {
+                match rx.try_recv() {
+                    Ok(ev) => {
+                        if self.logs.len() == LOG_CAP {
+                            self.logs.pop_front();
+                        }
+                        let mut line = log_line(&ev);
+                        if several {
+                            // say which server a line is about
+                            line.text = format!("[{}]  {}", engine.config().name, line.text);
+                            line.lower = line.text.to_lowercase();
+                        }
+                        self.logs.push_back(line);
+                        self.log_gen += 1;
+                    }
+                    Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                    Err(_) => break,
+                }
             }
         }
+        self.banner = self.servers.iter().find(|s| Arc::ptr_eq(&s.engine, &self.engine)).and_then(|s| s.error());
         self.snap = self.shared.lock().clone();
         while let Ok((path, img)) = self.thumb_rx.try_recv() {
             let tex = ctx.load_texture(format!("live:{path}"), img, egui::TextureOptions::LINEAR);
@@ -472,6 +667,151 @@ impl App {
                 self.draft.cfg.folders = self.snap.cfg.folders.clone();
             }
             self.draft_base = self.snap.cfg.clone();
+        }
+    }
+
+    /// Show another server on the pages.
+    pub(crate) fn select(&mut self, engine: Arc<Engine>) {
+        if Arc::ptr_eq(&engine, &self.engine) {
+            return;
+        }
+        *self.current.lock() = engine.clone();
+        // one snapshot right away, so no page shows the other server's data
+        let snap = Arc::new(take_snapshot(&engine, &mut HashMap::new()));
+        *self.shared.lock() = snap.clone();
+        self.draft = SettingsDraft::from(&snap.cfg);
+        self.draft_base = snap.cfg.clone();
+        self.snap = snap;
+        self.thumbs.clear();
+        self.engine = engine;
+    }
+
+    /// State of all servers together, for the tray: tooltip text and badge.
+    fn tray_status(&self) -> (String, TrayState) {
+        let (mut active, mut stalled, mut lines, mut up) = (0, 0, Vec::new(), 0);
+        for s in &self.servers {
+            let cfg = s.engine.config();
+            let stall_after = Duration::from_secs(cfg.stall_secs.max(1));
+            let streams = s.engine.hub.streams();
+            let mine: Vec<_> = streams.iter().filter(|x| !x.is_finished()).collect();
+            active += mine.len();
+            stalled += mine.iter().filter(|x| matches!(x.health(stall_after), Health::StalledClient | Health::StalledDisk)).count();
+            let state = if !s.listening() {
+                "not running (port in use?)".to_owned()
+            } else if s.engine.paused() {
+                "paused".to_owned()
+            } else {
+                up += 1;
+                format!("running on port {}", s.engine.port())
+            };
+            lines.push(format!("{}: {state}", cfg.name));
+        }
+        let rec_stalled = self.snap.live.iter().filter(|r| r.state == RecorderState::RecorderStalled).count();
+        let streams = match (active, stalled) {
+            (0, _) => "no active streams".to_owned(),
+            (n, 0) => format!("{n} active stream{}", if n == 1 { "" } else { "s" }),
+            (n, k) => format!("{n} active stream{}, {k} stalled", if n == 1 { "" } else { "s" }),
+        };
+        let mut text = format!("{streams}\n{}", lines.join("\n"));
+        if rec_stalled > 0 {
+            text.push_str(&format!("\n{rec_stalled} recorder{} stalled", if rec_stalled == 1 { "" } else { "s" }));
+        }
+        let state = if self.host.paused() {
+            TrayState::Paused
+        } else if up == 0 {
+            TrayState::Down
+        } else if stalled > 0 || rec_stalled > 0 {
+            TrayState::Stalled
+        } else if active > 0 {
+            TrayState::Streaming
+        } else {
+            TrayState::Idle
+        };
+        (text, state)
+    }
+
+    fn hide_to_tray(&mut self, ctx: &egui::Context) {
+        if self.tray.is_some() {
+            self.hidden = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+    }
+
+    fn show_from_tray(&mut self, ctx: &egui::Context) {
+        self.hidden = false;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        ctx.request_repaint();
+    }
+
+    pub(crate) fn set_autostart(&mut self, on: bool) {
+        if let Err(e) = tray::set_autostart(tray::AUTOSTART_VALUE, on) {
+            self.toast(Level::Warn, format!("Cannot change \"Start with Windows\": {e}"));
+        }
+        self.autostart = tray::autostart_enabled();
+        if let Some(t) = &self.tray {
+            t.set_autostart_checked(self.autostart);
+        }
+    }
+
+    fn on_tray(&mut self, cmd: TrayCmd, ctx: &egui::Context) {
+        match cmd {
+            TrayCmd::Toggle if self.hidden => self.show_from_tray(ctx),
+            TrayCmd::Toggle => self.hide_to_tray(ctx),
+            TrayCmd::Show => self.show_from_tray(ctx),
+            TrayCmd::PauseResume => self.host.set_paused(!self.host.paused()),
+            TrayCmd::Rescan => {
+                for s in &self.servers {
+                    s.engine.rescan(None);
+                }
+            }
+            TrayCmd::OpenFolder(p) => self.run(Act::Open(p)),
+            TrayCmd::Autostart => self.set_autostart(!self.autostart),
+            TrayCmd::Quit => {
+                self.quitting = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+    }
+
+    /// Runs every pass, also while the window is hidden in the tray: the
+    /// close and minimise buttons, tray commands, and the tray's status.
+    fn housekeeping(&mut self, ctx: &egui::Context) {
+        let to_tray = self.tray.is_some() && self.host.to_tray();
+        if ctx.input(|i| i.viewport().close_requested()) && !self.quitting && to_tray {
+            // the close button only hides the window; "Quit" in the tray menu exits
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.hide_to_tray(ctx);
+        }
+        let mut cmds = Vec::new();
+        if let Some(tray) = &self.tray {
+            while let Some(c) = tray.poll() {
+                cmds.push(c);
+            }
+        }
+        for c in cmds {
+            self.on_tray(c, ctx);
+        }
+        if !self.hidden && to_tray && ctx.input(|i| i.viewport().minimized) == Some(true) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            self.hide_to_tray(ctx);
+        }
+        if self.tray.is_some() && self.tray_checked.elapsed() >= Duration::from_secs(1) {
+            self.tray_checked = Instant::now();
+            if self.hidden {
+                // nothing is drawn while hidden: keep the data for the tooltip fresh
+                self.servers = self.host.servers();
+                self.snap = self.shared.lock().clone();
+                ctx.request_repaint_after(Duration::from_secs(1));
+            }
+            let (text, state) = self.tray_status();
+            let paused = self.host.paused();
+            let folders: Vec<PathBuf> = self.servers.iter().flat_map(|s| s.engine.config().folders).filter(|f| f.enabled).map(|f| f.path).collect();
+            if let Some(tray) = &mut self.tray {
+                tray.set_status(&text, state, paused);
+                tray.set_folders(&folders);
+            }
         }
     }
 
@@ -502,9 +842,9 @@ impl App {
     /// Engine operations touch the disk (config save, scans): run them off the
     /// UI thread and report failures as a toast.
     pub(crate) fn run(&self, act: Act) {
-        let (engine, tx) = (self.engine.clone(), self.toast_tx.clone());
+        let (engine, tx, host, legacy) = (self.engine.clone(), self.toast_tx.clone(), self.host.clone(), self.legacy.clone());
         let _ = std::thread::Builder::new().name("gui-op".into()).spawn(move || {
-            let add = |p: &Path| match engine.add_folder(p) {
+            let add =|p: &Path| match engine.add_folder(p) {
                 Ok(()) => {
                     let _ = tx.send((Level::Info, format!("Added {}", p.display())));
                 }
@@ -526,6 +866,41 @@ impl App {
                 }
                 Act::Enable(p, on) => engine.set_folder_enabled(&p, on),
                 Act::Rescan(p) => engine.rescan(p.as_deref()),
+                Act::Reveal(p) => {
+                    if let Err(e) = reveal(&p) {
+                        let _ = tx.send((Level::Warn, format!("Cannot open the folder: {e}")));
+                    }
+                }
+                Act::Open(p) => {
+                    if let Err(e) = open_folder(&p) {
+                        let _ = tx.send((Level::Warn, format!("Cannot open {}: {e}", p.display())));
+                    }
+                }
+                Act::Role(p, role) => engine.set_role(&p, role),
+                Act::AddServer(name, port, layout) => {
+                    let _ = match host.add_server(&name, port, layout) {
+                        Ok(s) => match s.error() {
+                            Some(e) => tx.send((Level::Warn, format!("Server \"{name}\" added, but: {e}"))),
+                            None => tx.send((Level::Info, format!("Server \"{name}\" is running on port {}", s.engine.port()))),
+                        },
+                        Err(e) => tx.send((Level::Warn, e)),
+                    };
+                }
+                Act::RemoveServer(s) => {
+                    let name = s.engine.config().name;
+                    if host.remove_server(&s) {
+                        let _ = tx.send((Level::Info, format!("Server \"{name}\" removed (its settings file is kept)")));
+                    }
+                }
+                Act::RemoveLegacy(item) => {
+                    let _ = match item.remove() {
+                        Ok(()) => {
+                            legacy.lock().retain(|x| *x != item);
+                            tx.send((Level::Info, "Old start-up entry removed".into()))
+                        }
+                        Err(e) => tx.send((Level::Warn, format!("Cannot remove it: {e}"))),
+                    };
+                }
             }
         });
     }
@@ -542,8 +917,28 @@ impl App {
         });
     }
 
-    pub(crate) fn watchers(&self, path: &str) -> usize {
-        self.engine.hub.streams().iter().filter(|s| !s.is_finished() && same_path(&s.path, Path::new(path))).count()
+    /// Players streaming this file right now: "Kodi (192.168.1.20)".
+    pub(crate) fn watchers(&self, path: &str) -> Vec<String> {
+        let mut v: Vec<String> = self
+            .engine
+            .hub
+            .streams()
+            .iter()
+            .filter(|s| !s.is_finished() && same_path(&s.path, Path::new(path)))
+            .map(|s| format!("{} ({})", crate::metrics::device_name(&s.user_agent), s.client))
+            .collect();
+        v.sort();
+        v.dedup();
+        v
+    }
+
+    pub(crate) fn toast(&self, level: Level, msg: impl Into<String>) {
+        let _ = self.toast_tx.send((level, msg.into()));
+    }
+
+    /// Recordings whose recorder stopped writing (paths, normalised).
+    pub(crate) fn stalled_recorders(&self) -> Vec<String> {
+        self.snap.live.iter().filter(|r| r.state == RecorderState::RecorderStalled).map(|r| norm(&r.file.path)).collect()
     }
 
     fn sidebar(&mut self, ui: &mut Ui, active: usize, stalled: usize) {
@@ -552,13 +947,61 @@ impl App {
             ui.add_space(12.0);
             ui.vertical(|ui| {
                 ui.label(egui::RichText::new("StreaDLNA").size(19.0).strong());
-                ui.label(t::faint(format!("\"{}\"", self.snap.cfg.name)));
+                if self.servers.len() <= 1 {
+                    ui.label(t::faint(format!("\"{}\"", self.snap.cfg.name)));
+                }
             });
         });
-        ui.add_space(16.0);
+        // one row per server; the pages show the selected one
+        if self.servers.len() > 1 {
+            ui.add_space(8.0);
+            let mut pick = None;
+            for s in &self.servers {
+                let selected = Arc::ptr_eq(&s.engine, &self.engine);
+                let (dot, tip) = if !s.listening() {
+                    (t::RED, "Not running")
+                } else if s.engine.paused() {
+                    (t::GREY, "Paused")
+                } else if s.engine.hub.active_streams() > 0 {
+                    (t::GREEN, "Streaming")
+                } else {
+                    (t::ACCENT, "Running")
+                };
+                let name = s.engine.config().name;
+                let resp = egui::Frame::new()
+                    .fill(if selected { t::SURFACE_HI } else { Color32::TRANSPARENT })
+                    .stroke(egui::Stroke::new(1.0_f32, if selected { t::ACCENT.gamma_multiply(0.6) } else { t::BORDER }))
+                    .corner_radius(6)
+                    .inner_margin(egui::Margin::symmetric(8, 5))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            let (rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                            ui.painter().circle_filled(rect.center(), 4.0, dot);
+                            ui.add(egui::Label::new(egui::RichText::new(name).color(if selected { t::TEXT } else { t::TEXT_DIM }).strong()).truncate().selectable(false));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.add(egui::Label::new(t::faint(format!(":{}", s.engine.port()))).selectable(false));
+                            });
+                        });
+                    })
+                    .response
+                    .interact(egui::Sense::click())
+                    .on_hover_text(format!("{tip}. Click to show this server."));
+                if resp.clicked() {
+                    pick = Some(s.engine.clone());
+                }
+                ui.add_space(2.0);
+            }
+            if let Some(e) = pick {
+                self.select(e);
+            }
+        }
+        ui.add_space(12.0);
         let errors = self.logs.iter().rev().take(500).filter(|l| l.level == Level::Error).count();
+        let rec_stalled = self.snap.live.iter().filter(|r| r.state == RecorderState::RecorderStalled).count();
         for page in Page::ALL {
             let badge = match page {
+                Page::Live if rec_stalled > 0 => Some((format!("{rec_stalled} stalled"), t::ORANGE)),
                 Page::Live if !self.snap.live.is_empty() => Some((self.snap.live.len().to_string(), t::RED)),
                 Page::Streams if stalled > 0 => Some((format!("{stalled} stalled"), t::RED)),
                 Page::Streams if active > 0 => Some((active.to_string(), t::GREEN)),
@@ -667,6 +1110,10 @@ impl Drop for App {
 }
 
 impl eframe::App for App {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.housekeeping(ctx);
+    }
+
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.pump(&ctx);
@@ -710,6 +1157,7 @@ impl eframe::App for App {
         });
 
         self.confirm_remove_ui(&ctx);
+        self.confirm_remove_server_ui(&ctx);
         self.toasts_ui(&ctx);
         self.drag_drop(&ctx);
         // sparklines and counters move once a second; no need to spin faster
@@ -718,17 +1166,23 @@ impl eframe::App for App {
 }
 
 /// Open the window and block until it is closed.
-pub fn run(engine: Arc<Engine>, start_error: Option<String>, tab: Option<String>) -> Result<(), String> {
+///
+/// `minimized`: start hidden in the tray. `keep_autostart_current`: when
+/// "Start with Windows" is on but registered for another executable, point it
+/// at this one (off for test instances started with their own config).
+pub fn run(host: Arc<Host>, tab: Option<String>, minimized: bool, keep_autostart_current: bool) -> Result<(), String> {
     let page = tab.as_deref().and_then(Page::parse).unwrap_or(Page::Dashboard);
-    let title = format!("StreaDLNA - {}", engine.config().name);
+    let servers = host.servers();
+    let title = if servers.len() == 1 { format!("StreaDLNA - {}", servers[0].engine.config().name) } else { "StreaDLNA".to_owned() };
     let viewport = egui::ViewportBuilder::default()
         .with_title(title.clone())
+        .with_visible(!minimized)
         .with_inner_size([1240.0, 800.0])
         .with_min_inner_size([980.0, 620.0])
         .with_drag_and_drop(true)
         .with_icon(Arc::new(t::app_icon()));
     let native = eframe::NativeOptions { viewport, vsync: true, depth_buffer: 0, stencil_buffer: 0, multisampling: 0, ..Default::default() };
-    eframe::run_native(&title, native, Box::new(move |cc| Ok(Box::new(App::new(cc, engine, start_error, page))))).map_err(|e| e.to_string())
+    eframe::run_native(&title, native, Box::new(move |cc| Ok(Box::new(App::new(cc, host, page, minimized, keep_autostart_current))))).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -751,6 +1205,24 @@ mod tests {
         assert_eq!(Page::parse("activity"), Some(Page::Streams));
         assert_eq!(Page::parse("ssdp"), Some(Page::Logs));
         assert_eq!(Page::parse("nope"), None);
+    }
+
+    #[test]
+    fn long_media_ids_are_shortened_in_logs() {
+        assert_eq!(short_path("/media/QzpcVXNlcnNceEFzdHJvQm95/big.ts"), "/media/QzpcVXNl.../big.ts");
+        assert_eq!(short_path("/thumb/QzpcVXNlcnNceEFzdHJvQm95"), "/thumb/QzpcVXNl...");
+        assert_eq!(short_path("/cd/control"), "/cd/control");
+        assert_eq!(short_path("/api/status"), "/api/status");
+    }
+
+    #[test]
+    fn sparkline_axis_ignores_the_startup_burst() {
+        let mut h = vec![1000.0_f32; 60];
+        assert_eq!(theme::spark_scale(&h), 1000.0);
+        h[0] = 20000.0; // one burst
+        assert_eq!(theme::spark_scale(&h), 4000.0); // clipped, but never below a fifth of the peak
+        assert_eq!(theme::spark_scale(&[0.0, 0.0]), 1.0);
+        assert_eq!(theme::spark_scale(&[]), 1.0);
     }
 
     #[test]

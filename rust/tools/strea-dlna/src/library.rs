@@ -298,6 +298,9 @@ pub struct Library {
     update_id: AtomicU32,
     meta: DashMap<String, MetaEntry>,
     pub live: LiveTracker,
+    /// Files listed under "Live recordings" instead of in their folder
+    /// (normalised real paths); refreshed by [`Library::sync_live`].
+    live_set: RwLock<Vec<String>>,
     watcher: Mutex<Option<notify::RecommendedWatcher>>,
 }
 
@@ -316,8 +319,84 @@ impl Library {
             update_id: AtomicU32::new(1),
             meta: DashMap::new(),
             live: LiveTracker::new(heuristic_secs),
+            live_set: RwLock::new(Vec::new()),
             watcher: Mutex::new(None),
         })
+    }
+
+    /// Something outside the index changed what a Browse returns (settings).
+    pub fn bump(&self) {
+        self.changed();
+    }
+
+    pub fn paused(&self) -> bool {
+        self.hub.paused()
+    }
+
+    // ── live recordings ─────────────────────────────────────────────────────
+
+    /// `path` (normalised) is inside an enabled folder.
+    fn shared(&self, n: &str) -> bool {
+        self.folders.read().iter().any(|f| f.enabled && under(n, &norm(&f.path.to_string_lossy())))
+    }
+
+    /// Recompute which files are being recorded. When the set changed, the
+    /// update id is bumped (players refresh) and the folders of recordings
+    /// that just finished are re-read, so the finished file shows up in its
+    /// real folder with its final size. Returns whether anything changed.
+    pub fn sync_live(&self) -> bool {
+        let mut now: Vec<String> = self.live.snapshot().into_iter().filter(|f| f.live).map(|f| norm(&f.path)).filter(|n| self.shared(n)).collect();
+        now.sort();
+        now.dedup();
+        let ended: Vec<String> = {
+            let mut set = self.live_set.write();
+            if *set == now {
+                return false;
+            }
+            let ended = set.iter().filter(|p| !now.contains(p)).cloned().collect();
+            *set = now;
+            ended
+        };
+        self.changed();
+        for p in ended {
+            if let Some(dir) = Path::new(&p).parent() {
+                self.refresh_dir(dir);
+            }
+        }
+        true
+    }
+
+    /// Listed under "Live recordings" (and therefore hidden in its folder).
+    pub fn is_live_listed(&self, real: &str) -> bool {
+        let set = self.live_set.read();
+        !set.is_empty() && set.contains(&norm(real))
+    }
+
+    /// The recordings in progress inside the shared folders, by path.
+    pub fn live_files(&self) -> Vec<FileEntry> {
+        let set = self.live_set.read().clone();
+        let tracked = self.live.snapshot();
+        set.iter()
+            .filter_map(|n| {
+                // the tracker remembers the path with its real case
+                let path = tracked.iter().find(|t| &norm(&t.path) == n).map_or(n.as_str(), |t| t.path.as_str());
+                stat_entry(path)
+            })
+            .collect()
+    }
+
+    /// The enabled folders with the number of videos indexed in each.
+    pub fn roots(&self) -> Vec<(PathBuf, usize)> {
+        self.folders.read().iter().filter(|f| f.enabled).map(|f| (f.path.clone(), f.tree.as_ref().map_or(0, |t| t.total))).collect()
+    }
+
+    /// Visit every indexed file together with the shared folder it is in.
+    pub fn for_each_file_in_folder(&self, mut f: impl FnMut(&Path, &FileEntry)) {
+        for folder in self.folders.read().iter().filter(|f| f.enabled) {
+            if let Some(t) = &folder.tree {
+                t.for_each_file(&mut |e| f(&folder.path, e));
+            }
+        }
     }
 
     /// ContentDirectory SystemUpdateID: bumps whenever the index changes.
@@ -583,10 +662,14 @@ impl Library {
             return Some(Page { children: all.into_iter().skip(start).take(count).collect(), total });
         }
         let path = try_path(id)?;
+        // recordings in progress are listed under "Live recordings" only
+        let live = self.live_set.read().clone();
         self.with_node(&path, |n, _| {
             let dirs = n.dirs.iter().map(|d| Child::Dir { path: d.path.clone(), name: d.name.clone(), items: d.total });
-            let files = n.files.iter().map(|f| Child::File(f.clone()));
-            Page { children: dirs.chain(files).skip(start).take(count).collect(), total: n.dirs.len() + n.files.len() }
+            let shown = |f: &&FileEntry| live.is_empty() || !live.contains(&norm(&f.real));
+            let hidden = if live.is_empty() { 0 } else { n.files.iter().filter(|f| !shown(f)).count() };
+            let files = n.files.iter().filter(shown).map(|f| Child::File(f.clone()));
+            Page { children: dirs.chain(files).skip(start).take(count).collect(), total: n.dirs.len() + n.files.len() - hidden }
         })
     }
 
@@ -695,8 +778,49 @@ pub fn stat_entry(path: &str) -> Option<FileEntry> {
     })
 }
 
+/// Identity of the physical file (volume serial, file index): equal for every
+/// hard link to the same data. `None` when the file cannot be opened.
+#[cfg(windows)]
+pub fn file_identity(path: &str) -> Option<(u32, u64)> {
+    use std::os::windows::io::AsRawHandle;
+    #[repr(C)]
+    struct ByHandleFileInformation {
+        attributes: u32,
+        creation: [u32; 2],
+        access: [u32; 2],
+        write: [u32; 2],
+        volume_serial: u32,
+        size_high: u32,
+        size_low: u32,
+        links: u32,
+        index_high: u32,
+        index_low: u32,
+    }
+    extern "system" {
+        fn GetFileInformationByHandle(handle: *mut std::ffi::c_void, info: *mut ByHandleFileInformation) -> i32;
+    }
+    let file = crate::stream::open_shared(path).ok()?;
+    let mut info = std::mem::MaybeUninit::<ByHandleFileInformation>::zeroed();
+    // SAFETY: the handle is open for the duration of the call and `info`
+    // points to a writable BY_HANDLE_FILE_INFORMATION-sized struct.
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as *mut _, info.as_mut_ptr()) };
+    if ok == 0 {
+        return None;
+    }
+    // SAFETY: the call succeeded, so the struct was filled in.
+    let info = unsafe { info.assume_init() };
+    Some((info.volume_serial, (info.index_high as u64) << 32 | info.index_low as u64))
+}
+
+#[cfg(unix)]
+pub fn file_identity(path: &str) -> Option<(u32, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let md = std::fs::metadata(path).ok()?;
+    Some((md.dev() as u32, md.ino()))
+}
+
 /// `path` is `root` or below it (both normalised).
-fn under(path: &str, root: &str) -> bool {
+pub(crate) fn under(path: &str, root: &str) -> bool {
     path == root || (path.starts_with(root) && (root.ends_with('\\') || path.as_bytes().get(root.len()) == Some(&b'\\')))
 }
 

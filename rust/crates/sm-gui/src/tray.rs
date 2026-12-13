@@ -5,7 +5,7 @@ use std::sync::mpsc;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
-static ICON_ICO: &[u8] = include_bytes!("../../../../src/resources/app_icon.ico");
+static ICON_ICO: &[u8] = include_bytes!("../../../assets/app_icon.ico");
 
 /// Decode the largest image of the app icon as RGBA.
 pub fn icon_rgba() -> Option<(Vec<u8>, u32, u32)> {

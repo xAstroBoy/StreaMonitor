@@ -309,6 +309,8 @@ pub struct Hub {
     next_stream: AtomicU64,
     /// Echo log lines to stdout (headless / verbose).
     pub echo: AtomicBool,
+    /// The server is paused: requests are refused, streams end, SSDP is quiet.
+    paused: AtomicBool,
 }
 
 impl Default for Hub {
@@ -319,7 +321,15 @@ impl Default for Hub {
 
 impl Hub {
     pub fn new() -> Hub {
-        Hub { events: broadcast::channel(8192).0, clients: DashMap::new(), streams: DashMap::new(), next_stream: AtomicU64::new(1), echo: AtomicBool::new(false) }
+        Hub { events: broadcast::channel(8192).0, clients: DashMap::new(), streams: DashMap::new(), next_stream: AtomicU64::new(1), echo: AtomicBool::new(false), paused: AtomicBool::new(false) }
+    }
+
+    pub fn paused(&self) -> bool {
+        self.paused.load(Relaxed)
+    }
+
+    pub fn set_paused(&self, on: bool) {
+        self.paused.store(on, Relaxed);
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<Event> {

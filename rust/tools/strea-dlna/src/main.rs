@@ -5,8 +5,9 @@
 
 use std::sync::Arc;
 
-use strea_dlna::config::{Cli, Config, USAGE};
+use strea_dlna::config::{Cli, USAGE};
 use strea_dlna::engine::Engine;
+use strea_dlna::host::Host;
 use strea_dlna::metrics::{Event, Level, Outcome};
 
 /// A `windows_subsystem = "windows"` binary has no stdout; borrow the parent's
@@ -31,29 +32,6 @@ fn main() {
         println!("{USAGE}");
         return;
     }
-    let config_path = cli.config_path();
-    let (mut cfg, load_error) = match Config::load(&config_path) {
-        Ok(Some(c)) => (c, None),
-        Ok(None) => (Config::default(), None),
-        Err(e) => (Config::default(), Some(e)),
-    };
-    if let Some(e) = &load_error {
-        // never overwrite a config we could not read
-        attach_console();
-        eprintln!("cannot read config: {e}\nfix or delete the file and start again");
-        std::process::exit(2);
-    }
-    // First run after the C# server: take over its folder list (read-only; the
-    // old `roots.<name>.txt` is left alone).
-    if !config_path.exists() && cli.config.is_none() {
-        let name = cli.name.as_deref().unwrap_or(&cfg.name);
-        let old = strea_dlna::config::app_data_dir().join(format!("roots.{}.txt", strea_dlna::config::safe_name(name)));
-        if let Ok(text) = std::fs::read_to_string(old) {
-            cfg.folders = strea_dlna::config::folders_from_roots_file(&text);
-        }
-    }
-    cli.apply(&mut cfg);
-
     let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().thread_name("net").build() {
         Ok(r) => r,
         Err(e) => {
@@ -61,59 +39,84 @@ fn main() {
             std::process::exit(1);
         }
     };
-    let engine = Engine::new(cfg.clone(), Some(config_path.clone()));
-    // persist what the command line merged in
-    engine.update_config(|_| {});
+    // One server (--name / --config) or every server of the app config. A
+    // first run takes over the C# server's folder lists (read-only).
+    let host = match Host::load(&cli, runtime.handle().clone()) {
+        Ok(h) => h,
+        Err(e) => {
+            // never overwrite a config we could not read
+            attach_console();
+            eprintln!("cannot read config: {e}\nfix or delete the file and start again");
+            std::process::exit(2);
+        }
+    };
 
     let headless = cli.headless || !cfg!(feature = "gui");
     if headless {
         attach_console();
-        let code = runtime.block_on(run_headless(engine, cli.verbose));
+        let code = run_headless(&host, &runtime, cli.verbose);
         std::process::exit(code);
     }
 
     #[cfg(feature = "gui")]
     {
-        let running = match runtime.block_on(engine.start()) {
-            Ok(r) => Some(r),
-            Err(e) => {
-                engine.hub.error(format!("cannot listen on port {}: {e}", cfg.port));
-                None
-            }
-        };
-        let start_error = running.is_none().then(|| format!("Cannot listen on port {} (already in use?). Change the port in Settings and restart.", cfg.port));
-        if let Err(e) = strea_dlna::gui::run(engine.clone(), start_error, cli.tab.clone()) {
+        host.start_all();
+        // a plain start manages "Start with Windows"; an instance started with
+        // its own config (tests, the old launcher) leaves the entry alone
+        let plain = !cli.single_server() && cli.app_config.is_none();
+        if let Err(e) = strea_dlna::gui::run(host.clone(), cli.tab.clone(), cli.minimized, plain) {
             eprintln!("GUI failed: {e}");
         }
-        if let Some(r) = running {
-            runtime.block_on(r.stop());
-        }
+        host.stop_all();
     }
 }
 
 /// Run until Ctrl+C, logging to stdout.
-async fn run_headless(engine: Arc<Engine>, verbose: bool) -> i32 {
-    let mut events = engine.hub.subscribe();
-    let cfg = engine.config();
-    let running = match engine.start().await {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("cannot listen on port {}: {e}", cfg.port);
-            return 1;
+fn run_headless(host: &Arc<Host>, runtime: &tokio::runtime::Runtime, verbose: bool) -> i32 {
+    let servers = host.servers();
+    let loggers: Vec<_> = servers.iter().map(|s| runtime.spawn(log_events(s.engine.clone(), verbose, servers.len() > 1))).collect();
+    host.start_all();
+    if !servers.iter().any(|s| s.listening()) {
+        for s in &servers {
+            eprintln!("{}: {}", s.engine.config().name, s.error().unwrap_or_default());
         }
-    };
-    println!("StreaDLNA '{}' - {}", cfg.name, engine.base_url());
-    println!("  config : {}", engine.config_path().map(|p| p.display().to_string()).unwrap_or_default());
-    for f in &cfg.folders {
-        println!("  folder : {}{}{}", f.path.display(), if f.enabled { "" } else { "  (disabled)" }, if f.path.is_dir() { "" } else { "  (MISSING)" });
+        return 1;
     }
-    if cfg.folders.is_empty() {
-        println!("  no folders shared yet: pass one on the command line or open {}/", engine.base_url());
+    for s in &servers {
+        let (engine, cfg) = (&s.engine, s.engine.config());
+        match s.error() {
+            Some(e) => println!("StreaDLNA '{}' - NOT RUNNING: {e}", cfg.name),
+            None => println!("StreaDLNA '{}' - {}", cfg.name, engine.base_url()),
+        }
+        println!("  config : {}", engine.config_path().map(|p| p.display().to_string()).unwrap_or_default());
+        for f in &cfg.folders {
+            println!("  folder : {}{}{}  [{}]", f.path.display(), if f.enabled { "" } else { "  (disabled)" }, if f.path.is_dir() { "" } else { "  (MISSING)" }, engine.role_of(&f.path).0.label());
+        }
+        if cfg.folders.is_empty() {
+            println!("  no folders shared yet: pass one on the command line or open {}/", engine.base_url());
+        }
+        println!("  status : {}/api/status", engine.base_url());
     }
-    println!("  status : {}/api/status   (Ctrl+C to stop)", engine.base_url());
+    println!("(Ctrl+C to stop)");
+    runtime.block_on(async {
+        let _ = tokio::signal::ctrl_c().await;
+    });
+    println!("stopping...");
+    host.stop_all();
+    // let the last log lines out
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    for l in loggers {
+        l.abort();
+    }
+    0
+}
 
-    let ts = |at: &chrono::DateTime<chrono::Local>| at.format("%H:%M:%S").to_string();
-    let logger = tokio::spawn(async move {
+/// Print one server's events; with several servers each line names its server.
+async fn log_events(engine: Arc<Engine>, verbose: bool, tag: bool) {
+    let mut events = engine.hub.subscribe();
+    let name = if tag { format!(" [{}]", engine.config().name) } else { String::new() };
+    let ts = move |at: &chrono::DateTime<chrono::Local>| format!("{}{name}", at.format("%H:%M:%S"));
+    {
         loop {
             match events.recv().await {
                 Ok(Event::Log { at, level, msg }) => {
@@ -161,13 +164,5 @@ async fn run_headless(engine: Arc<Engine>, verbose: bool) -> i32 {
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         }
-    });
-
-    let _ = tokio::signal::ctrl_c().await;
-    println!("stopping...");
-    running.stop().await;
-    // let the last log lines out
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    logger.abort();
-    0
+    }
 }

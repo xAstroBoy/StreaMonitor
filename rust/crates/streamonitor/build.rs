@@ -3,7 +3,7 @@ fn main() {
     #[cfg(windows)]
     {
         let icon = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../src/resources/app_icon.ico");
+            .join("../../assets/app_icon.ico");
         println!("cargo:rerun-if-changed={}", icon.display());
         if icon.exists() {
             let mut res = winresource::WindowsResource::new();

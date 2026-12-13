@@ -383,11 +383,27 @@ async fn growing_file_is_followed_until_the_writer_stops() {
     let writer = spawn_writer(file.clone(), 50, 20_000, Duration::from_millis(100));
     wait_live(&s, &file).await;
 
-    // while it grows it is listed as live
+    // while it grows it is listed under "Live recordings" only, and players are told to refresh
     let dir_id = id_for(&d.path().join("Model [SC]").to_string_lossy());
-    let x = didl(&browse(&s.base, &dir_id, "BrowseDirectChildren", 0, 0).await);
-    assert!(x.contains("<dc:title>● LIVE recording</dc:title>"), "{x}");
+    let before = s.engine.library.update_id();
+    let t = Instant::now();
+    let x = loop {
+        let r = browse(&s.base, "!live", "BrowseDirectChildren", 0, 0).await;
+        let x = didl(&r);
+        if x.contains("<item ") {
+            break x;
+        }
+        assert!(t.elapsed() < Duration::from_secs(4), "the live list stayed empty: {x}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert!(x.contains("<dc:title>● LIVE Model · recording</dc:title>"), "{x}");
     assert!(x.contains(".live-") && x.contains("recording.ts?live=1</res>"), "{x}");
+    let during = s.engine.library.update_id();
+    assert!(during > before || before > 1, "update id {before} -> {during}");
+    let root = didl(&browse(&s.base, "0", "BrowseDirectChildren", 0, 0).await);
+    assert!(root.contains("id=\"!live\"") && root.contains("Live recordings</dc:title>"), "{root}");
+    let x = didl(&browse(&s.base, &dir_id, "BrowseDirectChildren", 0, 0).await);
+    assert!(!x.contains("recording"), "a live file must not be mixed into its folder: {x}");
 
     // plain GET: no length, follows the tail
     let url = media_url(&s.base, &file);
@@ -426,7 +442,16 @@ async fn growing_file_is_followed_until_the_writer_stops() {
     let r = get(url).await;
     assert_eq!(r.header("content-length"), Some(expected.len().to_string().as_str()));
     let x = didl(&browse(&s.base, &dir_id, "BrowseDirectChildren", 0, 0).await);
-    assert!(x.contains("<dc:title>recording</dc:title>"), "{x}");
+    assert!(x.contains("recording.ts</res>") && !x.contains("LIVE"), "{x}");
+    assert!(s.engine.library.update_id() > during, "players are told when a recording ends");
+    let x = didl(&browse(&s.base, "!live", "BrowseDirectChildren", 0, 0).await);
+    assert!(!x.contains("<item "), "{x}");
+
+    // paused: nothing is served until resumed
+    s.engine.set_paused(true).await;
+    assert_eq!(browse(&s.base, "0", "BrowseDirectChildren", 0, 0).await.status, 503);
+    s.engine.set_paused(false).await;
+    assert_eq!(browse(&s.base, "0", "BrowseDirectChildren", 0, 0).await.status, 200);
     s.stop().await;
 }
 

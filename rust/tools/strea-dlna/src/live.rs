@@ -25,7 +25,10 @@ pub struct LiveFile {
     pub size: u64,
     /// Bytes per second, smoothed.
     pub rate_bps: f64,
+    /// Time since the size last changed (since tracking began, until `grew`).
     pub since_growth: Duration,
+    /// A size change has been observed.
+    pub grew: bool,
     /// Reported by StreaMonitor (as opposed to inferred from growth).
     pub api: bool,
     pub live: bool,
@@ -167,7 +170,7 @@ impl LiveTracker {
             .map(|e| {
                 let api = self.api_reports(&e.path);
                 let since = e.last_growth.elapsed();
-                (e.grew, LiveFile { path: e.path.clone(), size: e.size, rate_bps: e.rate_bps, since_growth: since, api, live: api || (e.grew && since < window) })
+                (e.grew, LiveFile { path: e.path.clone(), size: e.size, rate_bps: e.rate_bps, since_growth: since, grew: e.grew, api, live: api || (e.grew && since < window) })
             })
             .filter(|(grew, f)| f.live || (*grew && f.since_growth < Duration::from_secs(60)))
             .map(|(_, f)| f)
@@ -175,6 +178,79 @@ impl LiveTracker {
         v.sort_by(|a, b| b.live.cmp(&a.live).then(b.rate_bps.total_cmp(&a.rate_bps)));
         v
     }
+}
+
+/// What the recorder (not any player) is doing with a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecorderState {
+    /// The file is being written.
+    Recording,
+    /// StreaMonitor still reports the recording, but the file has stopped
+    /// growing: the recorder itself is stuck. Unlike a client stall (a player
+    /// not taking data) or "waiting for live data" (a player that has caught
+    /// up with a healthy recording), no player can do anything about this.
+    RecorderStalled,
+    /// Nothing reports it and it no longer grows: the recording is over.
+    Ended,
+}
+
+/// Classify a recording. `api`: StreaMonitor lists the file as being recorded;
+/// `grew`: a size change was observed; `since_growth`: time since the last one
+/// (or since tracking began). Without the API a quiet file cannot be told from
+/// a finished one, so only API-reported recordings can be "stalled".
+pub fn recorder_state(api: bool, grew: bool, since_growth: Duration, heuristic: Duration, stall_after: Duration) -> RecorderState {
+    if api {
+        if since_growth >= stall_after {
+            RecorderState::RecorderStalled
+        } else {
+            RecorderState::Recording
+        }
+    } else if grew && since_growth < heuristic {
+        RecorderState::Recording
+    } else {
+        RecorderState::Ended
+    }
+}
+
+/// How long an API-reported recording may go without growing before it is
+/// flagged: recorders write a segment every few seconds, so allow a few of
+/// them (never less than the growth heuristic window).
+pub fn recorder_stall_after(heuristic_secs: u64, stall_secs: u64) -> Duration {
+    Duration::from_secs(heuristic_secs.max(stall_secs.saturating_mul(3)).max(5))
+}
+
+/// StreaMonitor stores recordings under `<Model> [<SITE TAG>]\...`; recover
+/// the model and site from the nearest such folder.
+pub fn model_from_path(path: &std::path::Path) -> Option<(String, String)> {
+    path.parent()?.ancestors().find_map(|dir| {
+        let name = dir.file_name()?.to_str()?.trim();
+        let (model, tag) = split_site_tag(name)?;
+        Some((model.to_owned(), site_name(tag)))
+    })
+}
+
+/// "Model [SC]" -> ("Model", "SC").
+pub fn split_site_tag(name: &str) -> Option<(&str, &str)> {
+    let rest = name.trim().strip_suffix(']')?;
+    let (model, tag) = rest.rsplit_once('[')?;
+    let (model, tag) = (model.trim(), tag.trim());
+    (!model.is_empty() && !tag.is_empty()).then_some((model, tag))
+}
+
+pub fn site_name(tag: &str) -> String {
+    match tag.to_ascii_uppercase().as_str() {
+        "SC" => "StripChat",
+        "SCVR" => "StripChat VR",
+        "CB" => "Chaturbate",
+        "BC" => "BongaCams",
+        "C4" => "Cam4",
+        "CS" => "CamSoda",
+        "MFC" => "MyFreeCams",
+        "SM" => "Streamate",
+        "F4F" => "Flirt4Free",
+        _ => return tag.to_owned(),
+    }
+    .to_owned()
 }
 
 /// `full` equals `reported`, or ends with `\reported` (relative API path).
@@ -189,6 +265,35 @@ pub fn suffix_match(full: &str, reported: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recorder_state_classification() {
+        use RecorderState::*;
+        let s = Duration::from_secs;
+        let (heur, stall) = (s(10), s(15));
+        // StreaMonitor reports it and it grows: recording
+        assert_eq!(recorder_state(true, true, s(2), heur, stall), Recording);
+        // reported, quiet but within tolerance (between segments)
+        assert_eq!(recorder_state(true, true, s(14), heur, stall), Recording);
+        // reported, quiet for too long: the recorder is stuck
+        assert_eq!(recorder_state(true, true, s(15), heur, stall), RecorderStalled);
+        assert_eq!(recorder_state(true, true, s(600), heur, stall), RecorderStalled);
+        // reported but never seen growing since we started watching: same thing
+        assert_eq!(recorder_state(true, false, s(3), heur, stall), Recording);
+        assert_eq!(recorder_state(true, false, s(40), heur, stall), RecorderStalled);
+        // not reported: growth heuristic only, and quiet means finished, never "stalled"
+        assert_eq!(recorder_state(false, true, s(2), heur, stall), Recording);
+        assert_eq!(recorder_state(false, true, s(10), heur, stall), Ended);
+        assert_eq!(recorder_state(false, true, s(600), heur, stall), Ended);
+        assert_eq!(recorder_state(false, false, s(0), heur, stall), Ended);
+    }
+
+    #[test]
+    fn recorder_stall_threshold() {
+        assert_eq!(recorder_stall_after(10, 5), Duration::from_secs(15));
+        assert_eq!(recorder_stall_after(30, 5), Duration::from_secs(30));
+        assert_eq!(recorder_stall_after(0, 0), Duration::from_secs(5));
+    }
 
     #[test]
     fn growth_and_rate() {
