@@ -125,8 +125,8 @@ pub fn run_with(ctl: Arc<dyn Control>, rt: tokio::runtime::Handle, opts: GuiOpti
     let geom = opts.data_dir_for(&cfg).and_then(|d| prefs::Prefs::load(&d.join(prefs::FILE_NAME)).window).unwrap_or_default();
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(opts.title.clone())
-        .with_inner_size([geom.w.max(900.0), geom.h.max(520.0)])
-        .with_min_inner_size([900.0, 520.0])
+        .with_inner_size([geom.w.max(1000.0), geom.h.max(520.0)])
+        .with_min_inner_size([1000.0, 520.0])
         .with_maximized(geom.maximized)
         .with_visible(!start_hidden);
     if let Some(pos) = geom.restorable_pos() {

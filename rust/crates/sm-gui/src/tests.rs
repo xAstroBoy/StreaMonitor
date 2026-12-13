@@ -219,6 +219,8 @@ struct H {
     ctl: Arc<TestCtl>,
     _rt: tokio::runtime::Runtime,
     t: f64,
+    /// Window width in points.
+    width: f32,
 }
 
 impl H {
@@ -239,7 +241,7 @@ impl H {
         let ctx = egui::Context::default();
         let opts = GuiOptions { tray: false, dry_run: true, ..opts };
         let app = App::build(&ctx, ctl.clone(), rt.handle().clone(), opts, false);
-        let mut h = Self { ctx, app, ctl, _rt: rt, t: 1.0 };
+        let mut h = Self { ctx, app, ctl, _rt: rt, t: 1.0, width: 1500.0 };
         h.frames(3);
         h
     }
@@ -267,7 +269,7 @@ impl H {
     }
     fn frame(&mut self, events: Vec<Event>, modifiers: Modifiers) {
         let input = RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1500.0, 900.0))),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(self.width, 900.0))),
             time: Some(self.t),
             events,
             modifiers,
@@ -1061,6 +1063,29 @@ fn default_sort_is_recording_then_live_then_name_ignoring_case() {
     assert_eq!(h.app.sort, (SortKey::Smart, true));
     let names: Vec<&str> = h.app.model.rows.iter().map(|&i| h.app.model.snap.bots[i].username.as_str()).collect();
     assert_eq!(names, ["amy", "Zed", "Alice", "carl", "Dora", "bob"]);
+}
+
+/// The two halves of the top bar must not run into each other, from the
+/// smallest window the app allows up to a wide one.
+#[test]
+fn top_bar_fits_at_every_window_width() {
+    let mut h = H::new(30);
+    for width in [1000.0, 1100.0, 1180.0, 1250.0, 1320.0, 1480.0, 1500.0, 1700.0, 2400.0] {
+        for view in [ViewMode::Table, ViewMode::Grid] {
+            h.width = width;
+            h.app.view = view;
+            h.app.search = "a fairly long search text".into();
+            h.frames(3);
+            let slack: f32 = h.ctx.data(|d| d.get_temp(egui::Id::new("probe_topbar_slack"))).unwrap();
+            assert!(slack >= 0.0, "top bar overlaps by {:.0} px at width {width} in {view:?}", -slack);
+        }
+    }
+    // The measurement does notice an overlap: far below the minimum
+    // window width nothing can fit.
+    h.width = 500.0;
+    h.frames(3);
+    let slack: f32 = h.ctx.data(|d| d.get_temp(egui::Id::new("probe_topbar_slack"))).unwrap();
+    assert!(slack < 0.0, "probe is blind to overlaps ({slack})");
 }
 
 #[test]

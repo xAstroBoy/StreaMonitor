@@ -760,9 +760,19 @@ fn sites_tab(ui: &mut Ui, st: &mut SettingsState, sites: &[SiteSummary]) {
             let gap_cur = st.draft.site_min_request_interval_ms.get(key).copied();
             let mut gap = gap_cur.unwrap_or(0);
             ui.push_id((key, "gap"), |ui| {
-                ui.add(drag(&mut gap).range(0..=600_000).suffix(" ms").custom_formatter(|v, _| {
-                    if v == 0.0 { "off".to_owned() } else { format!("{v:.0}") }
-                }));
+                ui.add(
+                    drag(&mut gap)
+                        .range(0..=600_000)
+                        .custom_formatter(|v, _| if v == 0.0 { "off".to_owned() } else { format!("{v:.0} ms") })
+                        .custom_parser(|s| {
+                            let s = s.trim();
+                            if s.eq_ignore_ascii_case("off") {
+                                Some(0.0)
+                            } else {
+                                s.trim_end_matches("ms").trim().parse::<f64>().ok()
+                            }
+                        }),
+                );
             });
             if gap != gap_cur.unwrap_or(0) {
                 if gap == 0 {

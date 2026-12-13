@@ -1073,6 +1073,10 @@ impl App {
 
     fn top_bar(&mut self, ui: &mut Ui) {
         let mut actions = Vec::new();
+        // Shorter labels, then fewer buttons, as the window gets narrower.
+        let width = ui.available_width();
+        let compact = width < 1500.0;
+        let narrow = width < 1180.0;
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             ui.label(RichText::new("StreaMonitor").size(17.0).strong().color(theme::strong()));
@@ -1080,18 +1084,38 @@ impl App {
             if ui.add(theme::accent_button("+ Add model")).on_hover_text("Ctrl+N").clicked() {
                 actions.push(Action::AddDialog);
             }
-            if ui.button("▶ Start all").clicked() {
+            if ui.button(if compact { "▶" } else { "▶ Start all" }).on_hover_text("Start all models").clicked() {
                 actions.push(Action::StartAll);
             }
-            if ui.button("⏹ Stop all").clicked() {
+            if ui.button(if compact { "⏹" } else { "⏹ Stop all" }).on_hover_text("Stop all models").clicked() {
                 actions.push(Action::StopAll);
             }
-            if ui.button("⟳ Resync").on_hover_text("Re-check the status of every model now").clicked() {
+            let resync = ui.button(if compact { "⟳" } else { "⟳ Resync" }).on_hover_text("Re-check the status of every model now");
+            if resync.clicked() {
                 actions.push(Action::ResyncAll);
             }
+            #[cfg(test)]
+            let left_end = resync.rect.right();
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.menu_button("☰", |ui| {
+                    if narrow {
+                        // The toggles that do not fit in a narrow bar.
+                        if ui.selectable_label(self.show_detail, "Details panel").clicked() {
+                            self.show_detail = !self.show_detail;
+                            ui.close();
+                        }
+                        if ui.selectable_label(self.show_log, "Log panel        Ctrl+L").clicked() {
+                            self.show_log = !self.show_log;
+                            ui.close();
+                        }
+                        if ui.selectable_label(self.incognito, "Incognito").clicked() {
+                            let on = !self.incognito;
+                            self.set_incognito(on, true);
+                            ui.close();
+                        }
+                        ui.separator();
+                    }
                     if ui.button("Settings…        Ctrl+,").clicked() {
                         self.toggle_settings();
                         ui.close();
@@ -1132,21 +1156,23 @@ impl App {
                 if ui.selectable_label(self.settings.is_some(), "⚙").on_hover_text("Settings (Ctrl+,)").clicked() {
                     self.toggle_settings();
                 }
-                if ui.selectable_label(self.show_log, "Log").on_hover_text("Log panel (Ctrl+L)").clicked() {
-                    self.show_log = !self.show_log;
+                if !narrow {
+                    if ui.selectable_label(self.show_log, "Log").on_hover_text("Log panel (Ctrl+L)").clicked() {
+                        self.show_log = !self.show_log;
+                    }
+                    if ui.selectable_label(self.show_detail, "Details").on_hover_text("Details side panel").clicked() {
+                        self.show_detail = !self.show_detail;
+                    }
+                    if ui
+                        .selectable_label(self.incognito, "Incognito")
+                        .on_hover_text("Hide previews and show only models with errors")
+                        .clicked()
+                    {
+                        let on = !self.incognito;
+                        self.set_incognito(on, true);
+                    }
+                    ui.add_space(6.0);
                 }
-                if ui.selectable_label(self.show_detail, "Details").on_hover_text("Details side panel").clicked() {
-                    self.show_detail = !self.show_detail;
-                }
-                if ui
-                    .selectable_label(self.incognito, "Incognito")
-                    .on_hover_text("Hide previews and show only models with errors")
-                    .clicked()
-                {
-                    let on = !self.incognito;
-                    self.set_incognito(on, true);
-                }
-                ui.add_space(6.0);
 
                 // Site filter.
                 let current = self
@@ -1155,7 +1181,7 @@ impl App {
                     .and_then(|s| self.model.sites.iter().find(|x| &x.slug == s))
                     .map(|s| s.name.clone())
                     .unwrap_or_else(|| "All sites".into());
-                egui::ComboBox::from_id_salt("site_filter").selected_text(current).width(130.0).height(420.0).show_ui(ui, |ui| {
+                egui::ComboBox::from_id_salt("site_filter").selected_text(current).width(if narrow { 96.0 } else { 130.0 }).height(420.0).show_ui(ui, |ui| {
                     if ui.selectable_label(self.site_filter.is_none(), "All sites").clicked() {
                         self.site_filter = None;
                         self.rows_dirty = true;
@@ -1170,10 +1196,14 @@ impl App {
                     }
                 });
 
+                // The view switch (and the tile size in grid view) still has
+                // to fit to the left of the search box.
+                let reserve = if self.view == ViewMode::Grid { 236.0 } else { 150.0 };
+                let search_w = (ui.available_width() - reserve).clamp(90.0, 230.0);
                 let search = ui.add(
                     egui::TextEdit::singleline(&mut self.search)
-                        .hint_text("🔍 Search model, site, group")
-                        .desired_width(230.0),
+                        .hint_text(if search_w < 200.0 { "🔍 Search" } else { "🔍 Search model, site, group" })
+                        .desired_width(search_w),
                 );
                 if search.changed() {
                     self.rows_dirty = true;
@@ -1190,9 +1220,13 @@ impl App {
                 if ui.selectable_label(self.view == ViewMode::Grid, "Grid").clicked() {
                     self.view = ViewMode::Grid;
                 }
-                if ui.selectable_label(self.view == ViewMode::Table, "Table").clicked() {
+                let table = ui.selectable_label(self.view == ViewMode::Table, "Table");
+                if table.clicked() {
                     self.view = ViewMode::Table;
                 }
+                // Space left between the two halves of the bar (negative = overlap).
+                #[cfg(test)]
+                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("probe_topbar_slack"), table.rect.left() - left_end));
             });
         });
 
