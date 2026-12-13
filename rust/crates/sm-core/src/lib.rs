@@ -3,6 +3,7 @@
 //! against the definitions here, so change them with care.
 
 pub mod config;
+pub mod control;
 pub mod site;
 pub mod recorder;
 pub mod types;

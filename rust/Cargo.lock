@@ -356,6 +356,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
+name = "sm-app"
+version = "3.0.0"
+dependencies = [
+ "sm-core",
+ "sm-recorder",
+ "sm-sites",
+]
+
+[[package]]
 name = "sm-core"
 version = "3.0.0"
 dependencies = [
@@ -373,6 +382,44 @@ dependencies = [
 ]
 
 [[package]]
+name = "sm-gui"
+version = "3.0.0"
+dependencies = [
+ "sm-core",
+]
+
+[[package]]
+name = "sm-net"
+version = "3.0.0"
+dependencies = [
+ "sm-core",
+]
+
+[[package]]
+name = "sm-recorder"
+version = "3.0.0"
+dependencies = [
+ "anyhow",
+ "sm-core",
+ "sm-net",
+]
+
+[[package]]
+name = "sm-sites"
+version = "3.0.0"
+dependencies = [
+ "sm-core",
+ "sm-net",
+]
+
+[[package]]
+name = "sm-web"
+version = "3.0.0"
+dependencies = [
+ "sm-core",
+]
+
+[[package]]
 name = "smallvec"
 version = "1.16.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -386,6 +433,27 @@ checksum = "6c82ecb6d3ec0fdcb95f7888314ae961077031c05fb6977ed0f27dab5433f17b"
 dependencies = [
  "libc",
  "windows-sys",
+]
+
+[[package]]
+name = "sorter"
+version = "3.0.0"
+dependencies = [
+ "sm-core",
+]
+
+[[package]]
+name = "strea-dlna"
+version = "3.0.0"
+dependencies = [
+ "sm-core",
+]
+
+[[package]]
+name = "strip-helper"
+version = "3.0.0"
+dependencies = [
+ "sm-core",
 ]
 
 [[package]]
@@ -428,6 +496,13 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "thumbnail-tool"
+version = "3.0.0"
+dependencies = [
+ "sm-core",
 ]
 
 [[package]]

@@ -1,0 +1,9 @@
+[package]
+name = "sm-recorder"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+sm-core.workspace = true
+sm-net.workspace = true
+anyhow.workspace = true

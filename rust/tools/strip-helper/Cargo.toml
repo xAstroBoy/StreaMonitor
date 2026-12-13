@@ -1,0 +1,7 @@
+[package]
+name = "strip-helper"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+sm-core.workspace = true

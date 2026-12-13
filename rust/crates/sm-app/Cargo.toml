@@ -1,0 +1,9 @@
+[package]
+name = "sm-app"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+sm-core.workspace = true
+sm-sites.workspace = true
+sm-recorder.workspace = true
