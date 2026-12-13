@@ -1,7 +1,7 @@
 //! Segment feeder: polls the media playlist, downloads every new segment
 //! with the site's headers and hands the raw bytes to the muxer.
 //!
-//! FFmpeg never touches the network or an HLS playlist: it sees one
+//! The muxer never touches the network or an HLS playlist: it sees one
 //! continuous fMP4 / MPEG-TS byte stream. Split audio (LL-HLS) is merged
 //! here: both init segments become one two-track init and audio fragments
 //! are renumbered to track 2.

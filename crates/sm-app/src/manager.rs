@@ -24,7 +24,7 @@ use sm_core::control::{Control, CtlResult, DiskUsage, ImportResult, ManagerEvent
 use sm_core::site::SiteContext;
 use sm_core::{BotState, CrossRegisterGroup, Gender, ModelConfig, ModelGroupState, PreviewFrame, Status};
 use std::collections::{BTreeSet, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -492,6 +492,7 @@ impl BotManager {
     /// Start the bots that were running when the app was last closed.
     /// Members of a group are driven by the group, not started here.
     pub fn start_all(&self) {
+        self.repair_unfinished_recordings();
         let mut started = 0;
         {
             let st = self.inner.state.lock();
@@ -505,6 +506,35 @@ impl BotManager {
         }
         self.refresh_cache();
         tracing::info!("Started {started} bots");
+    }
+
+    /// In the background, finish the recordings a crash, a kill or a power
+    /// cut left unfinished (they play, but have no index). Files being
+    /// recorded are left alone. Runs once per process.
+    pub fn repair_unfinished_recordings(&self) {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        let me = self.clone();
+        ONCE.call_once(move || {
+            let dirs = {
+                let cfg = me.inner.config.get();
+                let mut d = vec![cfg.downloads_dir.clone()];
+                d.extend(paths::batch_dirs(&paths::batch_base(&cfg)));
+                d
+            };
+            std::thread::Builder::new()
+                .name("repair-unfinished".into())
+                .spawn(move || {
+                    for dir in dirs {
+                        for (file, r) in sm_recorder::repair_unfinished(&dir, &|p| me.is_being_recorded(p)) {
+                            match r {
+                                Ok(()) => tracing::info!("Finished an interrupted recording: {}", file.display()),
+                                Err(e) => tracing::warn!("Could not finish interrupted recording {}: {e}", file.display()),
+                            }
+                        }
+                    }
+                })
+                .ok();
+        });
     }
 
     /// Start every bot and remember them as running.
@@ -821,10 +851,19 @@ impl BotManager {
 
     // ── Files ───────────────────────────────────────────────────────
 
-    /// Move a model's recordings to `<downloads>/../unprocessed/<folder>`.
+    /// Move a model's recordings to `<downloads>/../unprocessed/<folder>`,
+    /// the newest batch. When that batch already has this model's folder, a
+    /// new batch is opened first (older batches shift to `unprocessed 2`, …)
+    /// so clips of two moves are never merged together.
     /// Monitoring goes on: a file that is being recorded right now (and
     /// its temp files) stays where it is, so the show is not split.
     pub async fn move_files_to_unprocessed(&self, username: &str, site: &str) -> MoveResult {
+        self.move_model_files(username, site, None).await
+    }
+
+    /// `batch`: the batch folder to move into; `None` picks one with
+    /// [`paths::batch_for_model`].
+    async fn move_model_files(&self, username: &str, site: &str, batch: Option<PathBuf>) -> MoveResult {
         let Some(bot) = self.find_bot(&self.inner.state.lock(), username, site) else {
             return MoveResult::new(false, "Bot not found");
         };
@@ -839,15 +878,29 @@ impl BotManager {
             return MoveResult::new(false, "No files to move");
         }
 
-        let dest = paths::unprocessed_dir(&cfg).join(build_folder_name(&cfg.folder_format, username, slug));
+        let folder_name = build_folder_name(&cfg.folder_format, username, slug);
+        let base = paths::batch_base(&cfg);
         let me = self.clone();
-        let moved = tokio::task::spawn_blocking(move || {
-            paths::move_folder(&source, &dest, &|p| me.is_being_recorded(p))
+        let moved = tokio::task::spawn_blocking(move || -> Result<paths::MoveCounts, String> {
+            let skip = |p: &Path| me.is_being_recorded(p);
+            if batch.is_none() && !paths::has_movable_file(&source, &skip) {
+                // Only the running recording is there: no new batch for nothing
+                return Ok(paths::move_folder(&source, &base.join(paths::batch_name(0)).join(&folder_name), &skip));
+            }
+            let batch = match batch {
+                Some(b) => b,
+                None => paths::batch_for_model(&base, &folder_name)?,
+            };
+            Ok(paths::move_folder(&source, &batch.join(&folder_name), &skip))
         })
         .await;
 
         match moved {
-            Ok(counts) => MoveResult::from_counts(counts),
+            Ok(Ok(counts)) => MoveResult::from_counts(counts),
+            Ok(Err(msg)) => {
+                tracing::warn!("Move to unprocessed for {}: {}", username, msg);
+                MoveResult::new(false, msg)
+            }
             Err(e) => {
                 tracing::error!("Error moving files for {}: {}", username, e);
                 MoveResult::new(false, format!("Error: {e}"))
@@ -868,14 +921,33 @@ impl BotManager {
 
     /// Move every model's recordings, then every other folder left in the
     /// downloads directory.
+    /// Everything goes into one new batch: `unprocessed`, with the older
+    /// batches renumbered `unprocessed 2`, `unprocessed 3`, … newest first.
     pub async fn move_all_files_to_unprocessed(&self) -> MoveResult {
         let cfg = self.inner.config.get();
         let mut handled: BTreeSet<String> = BTreeSet::new();
         let (mut moved, mut failed) = (0, 0);
         let mut details = String::new();
 
+        let downloads = cfg.downloads_dir.clone();
+        let base = paths::batch_base(&cfg);
+        let me = self.clone();
+        let opened = tokio::task::spawn_blocking(move || -> Result<Option<PathBuf>, String> {
+            if !paths::has_movable_file(&downloads, &|p| me.is_being_recorded(p)) {
+                return Ok(None);
+            }
+            paths::open_new_batch(&base).map(Some)
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+        let batch = match opened {
+            Ok(Some(b)) => b,
+            Ok(None) => return MoveResult::new(true, "No files to move"),
+            Err(msg) => return MoveResult::new(false, msg),
+        };
+
         for st in self.get_all_states() {
-            let result = self.move_files_to_unprocessed(&st.username, &st.site_slug).await;
+            let result = self.move_model_files(&st.username, &st.site_slug, Some(batch.clone())).await;
             if result.success && result.moved_files == 0 {
                 // Only the file being recorded is there
                 details += &format!("  [{}] {}: {}\n", st.site_slug, st.username, result.message);
@@ -891,7 +963,7 @@ impl BotManager {
 
         // Folders that belong to no current bot
         let downloads = cfg.downloads_dir.clone();
-        let unprocessed = paths::unprocessed_dir(&cfg);
+        let unprocessed = batch.clone();
         let me = self.clone();
         let orphans = tokio::task::spawn_blocking(move || {
             let mut names = Vec::new();
@@ -919,10 +991,12 @@ impl BotManager {
         }
 
         if moved == 0 && failed == 0 {
+            paths::remove_empty_dirs(&batch, true);
             return MoveResult::new(true, "No files to move");
         }
         let failed_part = if failed > 0 { format!(", {failed} failed") } else { String::new() };
-        MoveResult::new(failed == 0, format!("Moved files for {moved} folder(s){failed_part}\n{details}"))
+        let into = batch.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        MoveResult::new(failed == 0, format!("Moved files for {moved} folder(s) into '{into}'{failed_part}\n{details}"))
     }
 
     // ── Resync ──────────────────────────────────────────────────────
@@ -1390,12 +1464,7 @@ impl BotManager {
     /// Replace the settings and save them to `app_config.json`. The config
     /// directory itself cannot be changed at run time.
     pub fn set_app_config(&self, mut cfg: AppConfig) -> Result<(), String> {
-        let (config_dir, read_rate) = {
-            let old = self.inner.config.read();
-            (old.config_dir.clone(), old.ffmpeg_read_rate)
-        };
-        cfg.config_dir = config_dir;
-        cfg.ffmpeg_read_rate = read_rate;
+        cfg.config_dir = self.inner.config.read().config_dir.clone();
         cfg.recording_mode = cfg.recording_mode.clamp(0, 2);
         cfg.chunk_size_mb = cfg.chunk_size_mb.clamp(50, 10000);
         cfg.chunk_duration_min = cfg.chunk_duration_min.clamp(1, 1440);

@@ -5,7 +5,7 @@
 //! measured A/V start offset, validated, and only then moved over the
 //! requested output.
 
-use crate::{ffmpeg, media};
+use crate::media;
 use sm_core::config::AppConfig;
 use sm_core::recorder::{RecordOutcome, RecordRequest, RecorderEvent};
 use sm_core::{RecordingStats, Status};
@@ -91,46 +91,14 @@ pub fn build_args(cfg: &AppConfig, url: &str, out_dir: &Path, out_name: &str, he
     if let Some(p) = proxy_url(cfg) {
         a.extend([s("--custom-proxy"), p]);
     }
-    if !cfg.ffmpeg_path.as_os_str().is_empty() && cfg.ffmpeg_path != Path::new("ffmpeg") {
-        a.extend([s("--ffmpeg-binary-path"), cfg.ffmpeg_path.to_string_lossy().into_owned()]);
-    }
     a
 }
 
-/// FFmpeg arguments that mux the sidecar files into `out`.
-/// `starts`: (video start, audio start) in seconds when both are known.
-pub fn mux_args(video: &Path, audio: Option<&Path>, starts: Option<(f64, f64)>, out: &Path) -> Vec<String> {
-    let s = |v: &str| v.to_string();
-    let p = |v: &Path| v.to_string_lossy().into_owned();
-    let mut a = vec![s("-y"), s("-hide_banner"), s("-loglevel"), s("error"), s("-fflags"), s("+genpts")];
-    match audio {
-        Some(audio) => {
-            // Offsets over 30 s are unrelated clocks, not capture skew:
-            // never create minutes of blank lead-in.
-            let delta = starts.map(|(v, au)| (au - v).abs()).filter(|d| *d > 0.001 && *d <= 30.0);
-            match (delta, starts) {
-                // Delay the later stream instead of cutting the other one
-                // at a non-keyframe (which shows as a frozen first frame).
-                (Some(d), Some((v, au))) if au > v => a.extend([s("-i"), p(video), s("-itsoffset"), format!("{d:.6}"), s("-i"), p(audio)]),
-                (Some(d), Some(_)) => a.extend([s("-itsoffset"), format!("{d:.6}"), s("-i"), p(video), s("-i"), p(audio)]),
-                _ => a.extend([s("-i"), p(video), s("-i"), p(audio)]),
-            }
-            a.extend([s("-map"), s("0:v:0"), s("-map"), s("1:a:0")]);
-            a.extend([s("-map_metadata"), s("0"), s("-map_chapters"), s("0"), s("-c"), s("copy"), s("-shortest")]);
-        }
-        None => {
-            a.extend([s("-i"), p(video), s("-map"), s("0:v:0")]);
-            a.extend([s("-map_metadata"), s("0"), s("-map_chapters"), s("0"), s("-c"), s("copy")]);
-        }
-    }
-    a.extend([s("-avoid_negative_ts"), s("make_zero"), s("-max_interleave_delta"), s("5000000")]);
-    if out.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4")) {
-        a.extend([s("-movflags"), s("+faststart")]);
-    } else if out.extension().is_some_and(|e| e.eq_ignore_ascii_case("mkv")) {
-        a.extend([s("-reserve_index_space"), s("1048576")]);
-    }
-    a.push(p(out));
-    a
+/// Writer settings for the post-mux output (container by extension).
+fn mux_options(desired: &Path) -> sm_media::FileOptions {
+    let mut o = sm_media::FileOptions { format: sm_media::OutputFormat::from_path(desired), ..Default::default() };
+    o.mkv.writing_app = format!("StreaMonitor {}", env!("CARGO_PKG_VERSION"));
+    o
 }
 
 enum Stop {
@@ -144,23 +112,26 @@ enum Stop {
 
 /// Mux the sidecars into `desired`. Returns the file that holds the
 /// recording (the sidecar itself when muxing failed).
-fn post_mux(cfg: &AppConfig, dir: &Path, name: &str, desired: &Path, log: &dyn Fn(Level, String)) -> Option<PathBuf> {
+fn post_mux(dir: &Path, name: &str, desired: &Path, log: &dyn Fn(Level, String)) -> Option<PathBuf> {
     let video = dir.join(format!("{name}.mp4"));
     let audio = dir.join(format!("{name}.m4a"));
     let ext = desired.extension().and_then(|e| e.to_str()).unwrap_or("mkv");
     let tmp = dir.join(format!("{name}.muxing.{ext}"));
-    let ff = &cfg.ffmpeg_path;
+    let opts = mux_options(desired);
 
     if video.exists() && audio.exists() {
-        let start = |p: &Path| ffmpeg::probe(ff, p).ok().and_then(|i| i.start_time);
-        let starts = start(&video).zip(start(&audio));
-        match starts {
-            Some((v, a)) => log(Level::INFO, format!("Split A/V: video_start={v:.3}s audio_start={a:.3}s delta={:.3}s", (a - v).abs())),
-            None => log(Level::WARN, "Could not probe split A/V start timestamps; regenerating timestamps".into()),
+        let start = |p: &Path| media::probe(p).ok().and_then(|i| i.start_time);
+        if let Some((v, a)) = start(&video).zip(start(&audio)) {
+            log(Level::INFO, format!("Split A/V: video_start={v:.3}s audio_start={a:.3}s delta={:.3}s", (a - v).abs()));
         }
         let _ = std::fs::remove_file(&tmp);
-        let (ok, err) = ffmpeg::run_blocking(ff, &mux_args(&video, Some(&audio), starts, &tmp));
-        let verified = ok && media::check_playback_ready(ff, &tmp, true).is_ok();
+        // the broadcast timestamps keep the two in sync (offsets over 30 s
+        // are unrelated clocks: both start at 0 then)
+        let (ok, err) = match sm_media::mux_av(&video, &audio, &tmp, &opts) {
+            Ok(_) => (true, String::new()),
+            Err(e) => (false, e.to_string()),
+        };
+        let verified = ok && media::check_playback_ready(&tmp, true).is_ok();
         if verified && media::promote_verified_file(&tmp, desired).is_ok() {
             if video != desired {
                 let _ = std::fs::remove_file(&video);
@@ -178,8 +149,8 @@ fn post_mux(cfg: &AppConfig, dir: &Path, name: &str, desired: &Path, log: &dyn F
             return Some(video);
         }
         let _ = std::fs::remove_file(&tmp);
-        let (ok, _) = ffmpeg::run_blocking(ff, &mux_args(&video, None, None, &tmp));
-        if ok && media::check_playback_ready(ff, &tmp, false).is_ok() && media::promote_verified_file(&tmp, desired).is_ok() {
+        let ok = sm_media::remux_files(std::slice::from_ref(&video), &tmp, &opts).is_ok();
+        if ok && media::check_playback_ready(&tmp, false).is_ok() && media::promote_verified_file(&tmp, desired).is_ok() {
             let _ = std::fs::remove_file(&video);
             return Some(desired.to_path_buf());
         }
@@ -214,9 +185,12 @@ pub async fn record(cfg: &AppConfig, req: RecordRequest) -> RecordOutcome {
     }
     let url = master.unwrap_or_else(|| req.source.media_url.clone());
     let args = build_args(cfg, &url, &dir, &name, &req.source.headers);
-    let mut cmd = ffmpeg::command(&cfg.n_m3u8dl_path);
-    // No FFmpeg pipe: binary merge into separate video/audio files.
-    cmd.args(&args).env("N_M3U8DL_NO_FFMPEG_PIPE", "1").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut cmd = tokio::process::Command::new(&cfg.n_m3u8dl_path);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    cmd.kill_on_drop(true);
+    // Binary merge into separate video/audio files; they are muxed here.
+    cmd.args(&args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
@@ -310,8 +284,8 @@ pub async fn record(cfg: &AppConfig, req: RecordRequest) -> RecordOutcome {
 
     // A partial recording is still worth keeping, whatever stopped it.
     let final_file = {
-        let (cfg2, dir2, name2, desired2, emit2) = (cfg.clone(), dir.clone(), name.clone(), desired.clone(), emit.clone());
-        tokio::task::spawn_blocking(move || post_mux(&cfg2, &dir2, &name2, &desired2, &|level, message| emit2(RecorderEvent::Log { level, message }))).await.ok().flatten()
+        let (dir2, name2, desired2, emit2) = (dir.clone(), name.clone(), desired.clone(), emit.clone());
+        tokio::task::spawn_blocking(move || post_mux(&dir2, &name2, &desired2, &|level, message| emit2(RecorderEvent::Log { level, message }))).await.ok().flatten()
     };
     let _ = std::fs::remove_dir_all(dir.join(".tmp_nm3u8dl"));
     match &final_file {
@@ -359,21 +333,11 @@ mod tests {
         assert!(has_seq(&a, &["--live-record-limit", "01:30:00"]));
         assert!(has_seq(&a, &["-H", "Referer: https://site/"]));
         assert!(a.iter().any(|x| x.starts_with("User-Agent: Mozilla")));
-        assert!(!a.iter().any(|x| x == "--ffmpeg-binary-path"));
     }
 
     #[test]
-    fn mux_delays_the_later_stream() {
-        let (v, au, out) = (Path::new("a.mp4"), Path::new("a.m4a"), Path::new("a.mkv"));
-        let late_audio = mux_args(v, Some(au), Some((10.0, 10.5)), out);
-        assert!(has_seq(&late_audio, &["-i", "a.mp4", "-itsoffset", "0.500000", "-i", "a.m4a"]));
-        let late_video = mux_args(v, Some(au), Some((10.5, 10.0)), out);
-        assert!(has_seq(&late_video, &["-itsoffset", "0.500000", "-i", "a.mp4", "-i", "a.m4a"]));
-        for starts in [None, Some((0.0, 400.0)), Some((5.0, 5.0))] {
-            let plain = mux_args(v, Some(au), starts, out);
-            assert!(!plain.iter().any(|x| x == "-itsoffset"));
-            assert!(has_seq(&plain, &["-map", "0:v:0", "-map", "1:a:0"]));
-        }
-        assert!(has_seq(&mux_args(v, None, None, Path::new("a.mp4")), &["-movflags", "+faststart"]));
+    fn mux_container_follows_the_name() {
+        assert_eq!(mux_options(Path::new("a.mp4")).format, Some(sm_media::OutputFormat::Mp4));
+        assert_eq!(mux_options(Path::new("a.mkv")).format, Some(sm_media::OutputFormat::Matroska));
     }
 }

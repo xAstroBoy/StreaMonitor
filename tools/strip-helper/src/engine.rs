@@ -3,7 +3,7 @@
 //! by the egui front end and the headless `--cli` mode.
 
 use crate::config::*;
-use crate::ffmpeg::{head, Ff, PipeError};
+use crate::media::{head, Ctx, PipeError};
 use crate::pipeline::{find_work_folders, purge_temp, Cbs, Pipe, PipeCfg};
 use crate::post::{self, FinalizeOpts, ThumbnailConfig};
 use std::collections::VecDeque;
@@ -191,7 +191,7 @@ impl Shared {
 
 /// Immutable inputs of one batch.
 struct Job {
-    ff: Arc<Ff>,
+    ctx: Arc<Ctx>,
     cfg: PipeCfg,
     cuda: Arc<AtomicBool>,
     purged: AtomicBool,
@@ -202,16 +202,16 @@ pub struct Engine {
     pub shared: Arc<Shared>,
     /// Encoder mode toggle, readable by running workers.
     pub cuda: Arc<AtomicBool>,
-    ff: Arc<Ff>,
+    ctx: Arc<Ctx>,
     workers: Vec<JoinHandle<()>>,
 }
 
 impl Engine {
-    pub fn new(paths: &Paths) -> Self {
+    pub fn new(_paths: &Paths) -> Self {
         Engine {
             shared: Arc::new(Shared::new()),
             cuda: Arc::new(AtomicBool::new(false)),
-            ff: Arc::new(Ff::new(&paths.ffmpeg, &paths.ffprobe)),
+            ctx: Arc::new(Ctx::new()),
             workers: Vec::new(),
         }
     }
@@ -245,11 +245,6 @@ impl Engine {
         for w in self.workers.drain(..) {
             let _ = w.join();
         }
-        // Tool paths may have changed (settings import) since the last batch.
-        if self.ff.ffmpeg != paths.ffmpeg || self.ff.ffprobe != paths.ffprobe {
-            self.ff = Arc::new(Ff::new(&paths.ffmpeg, &paths.ffprobe));
-        }
-
         if let Ok(mut rows) = sh.rows.lock() {
             *rows = folders.iter().map(|f| FolderRow::new(f, root)).collect();
         }
@@ -262,15 +257,16 @@ impl Engine {
         sh.next_idx.store(0, Ordering::SeqCst);
         sh.stop_req.store(false, Ordering::SeqCst);
         sh.auto_close.store(settings.auto_close, Ordering::SeqCst);
-        self.ff.reset_stop();
+        self.ctx.reset_stop();
         self.cuda.store(settings.use_cuda, Ordering::SeqCst);
         sh.running.store(true, Ordering::SeqCst);
 
         let threads = (settings.threads.clamp(1, 32) as usize).min(folders.len());
         sh.add_log(&format!("Found {} folders. Starting {} workers...", folders.len(), settings.threads));
+        sh.add_log(&format!("Encoders: {}", self.ctx.caps().describe().join("; ")));
 
         let job = Arc::new(Job {
-            ff: self.ff.clone(),
+            ctx: self.ctx.clone(),
             cfg: PipeCfg::from_settings(settings, paths, sm_config.clone()),
             cuda: self.cuda.clone(),
             purged: AtomicBool::new(false), // re-arm the once-per-batch To Process wipe
@@ -288,11 +284,11 @@ impl Engine {
         true
     }
 
-    /// Kill active FFmpeg processes and wait for the workers to exit.
+    /// Interrupt the running jobs and wait for the workers to exit.
     pub fn stop(&mut self) {
         self.shared.stop_req.store(true, Ordering::SeqCst);
-        self.ff.request_stop();
-        self.shared.add_log("Stop requested — killing active processes...");
+        self.ctx.request_stop();
+        self.shared.add_log("Stop requested — interrupting active jobs...");
         for w in self.workers.drain(..) {
             let _ = w.join();
         }
@@ -310,7 +306,7 @@ impl Engine {
 impl Drop for Engine {
     fn drop(&mut self) {
         self.shared.stop_req.store(true, Ordering::SeqCst);
-        self.ff.request_stop();
+        self.ctx.request_stop();
         for w in self.workers.drain(..) {
             let _ = w.join();
         }
@@ -364,14 +360,14 @@ fn post_merge(sh: &Shared, job: &Job, folder: &Path, note: &dyn Fn(&str)) -> Res
             thumb_log(&format!("cleaned orphan: {name}"));
         }
         note("generating thumbnail...");
-        if post::generate_contact_sheet(&job.ff, &merged, &thumb_path, tc, &thumb_log)? && thumb_path.exists() {
+        if post::generate_contact_sheet(&job.ctx, &merged, &thumb_path, tc, &thumb_log)? && thumb_path.exists() {
             opts.cover = Some(thumb_name.to_string());
         } else {
             thumb_log("WARNING: contact sheet was not generated");
         }
     }
 
-    let result = post::finalize_mkv(&job.ff, folder, "0.mkv", &opts, &post_log);
+    let result = post::finalize_mkv(&job.ctx, folder, "0.mkv", &opts, &post_log);
     if opts.cover.is_some() {
         match &result {
             Ok(true) => match std::fs::remove_file(&thumb_path) {
@@ -432,7 +428,7 @@ fn process_one(sh: &Shared, job: &Job, idx: usize) {
         });
     };
 
-    let pipe = Pipe { ff: &job.ff, cfg: &job.cfg, cuda: &job.cuda, purged: &job.purged };
+    let pipe = Pipe { ctx: &job.ctx, cfg: &job.cfg, cuda: &job.cuda, purged: &job.purged };
     let cbs = Cbs { note: &note, gui: Some(&gui), metric: Some(&metric) };
 
     let result = pipe.merge_folder(&folder, &cbs).and_then(|()| post_merge(sh, job, &folder, &note));
@@ -548,29 +544,32 @@ mod tests {
     }
 
     #[test]
-    fn batch_with_missing_tools_reports_error_and_keeps_files() {
+    fn batch_drops_garbage_and_keeps_real_containers() {
         let root = std::env::temp_dir().join(format!("sh_engine_batch_{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
-        let media = root.join("clip.mkv");
-        fs::write(&media, b"not really matroska").unwrap();
+        let junk = root.join("clip.mkv");
+        fs::write(&junk, b"not really matroska").unwrap();
+        // A Matroska-looking file the readers cannot parse must survive.
+        let real = root.join("odd.mp4");
+        let mut body = vec![0u8; 1024 * 1024 + 16];
+        body[4..8].copy_from_slice(b"ftyp");
+        fs::write(&real, &body).unwrap();
 
-        let mut paths = Paths::resolve(|_| None, Path::new("."));
-        paths.ffmpeg = "ffmpeg-missing-xyz".into();
-        paths.ffprobe = "ffprobe-missing-xyz".into();
+        let paths = Paths::resolve(|_| None, Path::new("."));
         let mut e = Engine::new(&paths);
-        let s = Settings { threads: 2, ..Default::default() };
+        let s = Settings { threads: 2, thumbnail_enabled: false, ..Default::default() };
         assert!(e.start(&root, &s, &paths, &serde_json::Value::Null));
         e.wait();
         assert!(!e.is_running());
-        assert_eq!(e.shared.errors.load(Ordering::SeqCst), 1);
-        assert_eq!(e.shared.done.load(Ordering::SeqCst), 0);
-        let rows = e.shared.rows.lock().unwrap();
-        assert_eq!(rows[0].status, RowStatus::Error);
-        assert!(rows[0].info.starts_with("tools: "));
-        // The unprobeable file must NOT have been deleted.
-        assert!(media.exists());
-        drop(rows);
+        assert_eq!(e.shared.errors.load(Ordering::SeqCst), 0);
+        assert_eq!(e.shared.done.load(Ordering::SeqCst), 1);
+        assert_eq!(e.shared.rows.lock().unwrap()[0].status, RowStatus::Done);
+        assert!(!junk.exists(), "an unreadable 19-byte file is junk");
+        assert!(real.exists(), "a real container header is never deleted");
+        let log: Vec<String> = e.shared.log.lock().unwrap().iter().cloned().collect();
+        assert!(log.iter().any(|l| l.starts_with("Encoders: ")));
+        assert!(log.iter().any(|l| l.contains("SKIP unreadable odd.mp4")));
         let _ = fs::remove_dir_all(&root);
     }
 }

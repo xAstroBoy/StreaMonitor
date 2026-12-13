@@ -43,21 +43,17 @@ pub fn exe_dir() -> PathBuf {
 /// Runtime-resolved paths (`initPaths()` in the original).
 #[derive(Debug, Clone)]
 pub struct Paths {
-    pub ffmpeg: String,
-    pub ffprobe: String,
     pub config_path: PathBuf,
     pub to_process: PathBuf,
     pub settings_path: PathBuf,
 }
 
 impl Paths {
-    /// Resolve from an environment lookup. `FFMPEG`, `FFPROBE`,
-    /// `STRIPHELPER_CONFIG` and `STRIPHELPER_TO_PROCESS` override defaults;
-    /// `settings.json` lives next to the executable.
+    /// Resolve from an environment lookup. `STRIPHELPER_CONFIG` and
+    /// `STRIPHELPER_TO_PROCESS` override defaults; `settings.json` lives next
+    /// to the executable.
     pub fn resolve(env: impl Fn(&str) -> Option<String>, exe_dir: &Path) -> Self {
         Paths {
-            ffmpeg: env("FFMPEG").unwrap_or_else(|| "ffmpeg".into()),
-            ffprobe: env("FFPROBE").unwrap_or_else(|| "ffprobe".into()),
             config_path: env("STRIPHELPER_CONFIG")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_PATH)),
@@ -259,16 +255,8 @@ impl Settings {
             self.thumbnail_rows = v;
             imported += 1;
         }
-        if let Some(v) = j.get("ffmpegPath").and_then(|v| v.as_str()) {
-            paths.ffmpeg = v.to_string();
-            log.push(format!("Imported ffmpeg path: {v}"));
-            imported += 1;
-        }
-        if let Some(v) = j.get("ffprobePath").and_then(|v| v.as_str()) {
-            paths.ffprobe = v.to_string();
-            log.push(format!("Imported ffprobe path: {v}"));
-            imported += 1;
-        }
+        // Keys for external tool paths in older StreaMonitor configs are
+        // ignored: all media work runs in process.
         log.push(format!("Import complete: {imported} settings imported."));
         Some((log, imported))
     }
@@ -502,14 +490,11 @@ mod tests {
     fn paths_env_overrides() {
         let p = Paths::resolve(
             |k| match k {
-                "FFMPEG" => Some("C:/ff/ffmpeg.exe".into()),
                 "STRIPHELPER_TO_PROCESS" => Some("D:/tp".into()),
                 _ => None,
             },
             Path::new("C:/app"),
         );
-        assert_eq!(p.ffmpeg, "C:/ff/ffmpeg.exe");
-        assert_eq!(p.ffprobe, "ffprobe");
         assert_eq!(p.to_process, PathBuf::from("D:/tp"));
         assert_eq!(p.config_path, PathBuf::from(DEFAULT_CONFIG_PATH));
         assert_eq!(p.settings_path, Path::new("C:/app").join("settings.json"));
@@ -569,18 +554,19 @@ mod tests {
         let mut s = Settings::default();
         let (log, n) = s
             .import_sm_config(
-                r#"{"downloadDir":"D:\\dl","thumbnailWidth":1920,"ffmpegPath":"X:\\ffmpeg.exe"}"#,
+                r#"{"downloadDir":"D:\\dl","thumbnailWidth":1920,"legacyToolPath":"X:\\tool.exe"}"#,
                 r"D:\sm\config.json",
                 &mut paths,
             )
             .unwrap();
-        assert_eq!(n, 4);
+        // Unknown and legacy keys are accepted and ignored.
+        assert_eq!(n, 3);
         assert_eq!(s.default_path, r"D:\dl");
         assert_eq!(s.config_path, r"D:\sm\config.json");
         assert_eq!(s.thumbnail_width, 1920);
-        assert_eq!(paths.ffmpeg, r"X:\ffmpeg.exe");
         assert_eq!(paths.config_path, PathBuf::from(r"D:\sm\config.json"));
-        assert_eq!(log.last().unwrap(), "Import complete: 4 settings imported.");
+        assert!(!log.iter().any(|l| l.contains("tool.exe")));
+        assert_eq!(log.last().unwrap(), "Import complete: 3 settings imported.");
         assert!(s.import_sm_config("nope", "x", &mut paths).is_none());
     }
 

@@ -16,7 +16,7 @@
 
 use async_trait::async_trait;
 use parking_lot::Mutex;
-use sm_core::config::{AppConfig, FfmpegTuning, ProxyEntry, ProxyType, SiteOptions};
+use sm_core::config::{AppConfig, ProxyEntry, RecorderTuning, ProxyType, SiteOptions};
 use sm_core::control::*;
 use sm_core::*;
 use sm_gui::selftest::{Report, SelfTestConfig};
@@ -661,12 +661,10 @@ fn custom_config() -> AppConfig {
     AppConfig {
         config_dir: "mock-config".into(),
         downloads_dir: "D:/mock/downloads".into(),
-        ffmpeg_path: "C:/tools/ffmpeg/bin/ffmpeg.exe".into(),
         n_m3u8dl_path: "C:/tools/N_m3u8DL-RE.exe".into(),
         container: ContainerFormat::Mp4,
         resolution: 1080,
         resolution_pref: ResolutionPref::ExactOrLeastHigher,
-        ffmpeg_read_rate: true,
         segment_time: 600,
         filename_format: "{site}-{model}-{datetime}".into(),
         folder_format: "{site}/{model}".into(),
@@ -707,6 +705,7 @@ fn custom_config() -> AppConfig {
         thumbnail_width: 1920,
         thumbnail_columns: 5,
         thumbnail_rows: 6,
+        video_decoder: "cpu".into(),
         site_options,
         site_vr_defaults,
         site_min_request_interval_ms,
@@ -733,11 +732,8 @@ fn custom_config() -> AppConfig {
             max_height: 1080,
             threads: 8,
         },
-        ffmpeg: FfmpegTuning {
-            live_last_segments: 5,
+        recorder: RecorderTuning {
             rw_timeout_sec: 7,
-            socket_timeout_sec: 8,
-            reconnect_delay_max: 12,
             max_restarts: 20,
             graceful_quit_timeout_sec: 9,
             startup_grace_sec: 14,
@@ -745,10 +741,6 @@ fn custom_config() -> AppConfig {
             stall_same_time_sec: 22,
             speed_low_threshold: 0.7,
             speed_low_sustain_sec: 28,
-            max_single_lag_sec: 15,
-            playlist_probe_interval_sec: 10,
-            probe_size: "8M".into(),
-            analyze_duration: "5000000".into(),
         },
     }
 }

@@ -2,7 +2,7 @@
 //! and orientation tracking. No I/O, every clock value is passed in, so
 //! all of it is unit-tested.
 
-use sm_core::config::{AppConfig, FfmpegTuning};
+use sm_core::config::{AppConfig, RecorderTuning};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
@@ -116,7 +116,7 @@ impl StallDetector {
     }
 
     /// Muxer progress report. `realtime_ratio` comes from [`SpeedTracker`].
-    pub fn on_progress(&mut self, now: Instant, media_us: i64, realtime_ratio: Option<f64>, t: &FfmpegTuning) {
+    pub fn on_progress(&mut self, now: Instant, media_us: i64, realtime_ratio: Option<f64>, t: &RecorderTuning) {
         if media_us > self.last_media_us {
             self.last_media_us = media_us;
             self.last_advance = now;
@@ -129,7 +129,7 @@ impl StallDetector {
         }
     }
 
-    pub fn check(&self, now: Instant, t: &FfmpegTuning) -> Option<Stall> {
+    pub fn check(&self, now: Instant, t: &RecorderTuning) -> Option<Stall> {
         let secs = |v: i32| Duration::from_secs(v.max(1) as u64);
         if now.duration_since(self.started) <= secs(t.startup_grace_sec) {
             return None;
@@ -340,7 +340,7 @@ mod tests {
 
     #[test]
     fn stall_grace_then_no_data() {
-        let t = FfmpegTuning::default();
+        let t = RecorderTuning::default();
         let t0 = Instant::now();
         let mut d = StallDetector::new(t0);
         // nothing at all, but still inside the startup grace
@@ -352,7 +352,7 @@ mod tests {
 
     #[test]
     fn stall_frozen_output_and_recovery() {
-        let t = FfmpegTuning::default();
+        let t = RecorderTuning::default();
         let t0 = Instant::now();
         let mut d = StallDetector::new(t0);
         for s in 0..60u64 {
@@ -370,7 +370,7 @@ mod tests {
 
     #[test]
     fn stall_low_speed_must_be_sustained() {
-        let t = FfmpegTuning::default();
+        let t = RecorderTuning::default();
         let t0 = Instant::now();
         let mut d = StallDetector::new(t0);
         let mut media = 0i64;

@@ -80,26 +80,18 @@
       ],
     },
     {
-      id: 'ffmpeg',
-      title: 'FFmpeg',
+      id: 'recorder',
+      title: 'Recorder',
       fields: [
-        text('ffmpeg_path', 'ffmpeg', undefined, true),
         text('n_m3u8dl_path', 'N_m3u8DL-RE', undefined, true),
-        num('ffmpeg.live_last_segments', 'Start this many segments back'),
-        num('ffmpeg.rw_timeout_sec', 'Read/write timeout (s)'),
-        num('ffmpeg.socket_timeout_sec', 'Socket timeout (s)'),
-        num('ffmpeg.reconnect_delay_max', 'Max reconnect delay (s)'),
-        num('ffmpeg.max_restarts', 'Max restarts'),
-        num('ffmpeg.graceful_quit_timeout_sec', 'Graceful quit timeout (s)'),
-        num('ffmpeg.startup_grace_sec', 'Startup grace (s)'),
-        num('ffmpeg.suspect_stall_sec', 'Suspect a stall after (s)'),
-        num('ffmpeg.stall_same_time_sec', 'Stall when time stands still for (s)'),
-        num('ffmpeg.speed_low_threshold', 'Low speed threshold', undefined, 0.05),
-        num('ffmpeg.speed_low_sustain_sec', 'Low speed for (s)'),
-        num('ffmpeg.max_single_lag_sec', 'Max single lag (s)'),
-        num('ffmpeg.playlist_probe_interval_sec', 'Playlist probe interval (s)'),
-        text('ffmpeg.probe_size', 'Probe size'),
-        text('ffmpeg.analyze_duration', 'Analyze duration'),
+        num('recorder.rw_timeout_sec', 'Write timeout (s)'),
+        num('recorder.max_restarts', 'Max restarts'),
+        num('recorder.graceful_quit_timeout_sec', 'Close timeout (s)'),
+        num('recorder.startup_grace_sec', 'Startup grace (s)'),
+        num('recorder.suspect_stall_sec', 'Suspect a stall after (s)'),
+        num('recorder.stall_same_time_sec', 'Stall when time stands still for (s)'),
+        num('recorder.speed_low_threshold', 'Low speed threshold', undefined, 0.05),
+        num('recorder.speed_low_sustain_sec', 'Low speed for (s)'),
       ],
     },
     {
@@ -136,7 +128,7 @@
   // editable: it is drawn from its JSON value, so a setting added to
   // AppConfig shows up here without a change to this page.
   const NAMED = new Set(SECTIONS.flatMap((s) => s.fields.map((f) => f.k)))
-  const HIDDEN = new Set(['config_dir', 'proxies', 'site_options', 'encoding', 'ffmpeg', 'web_password', 'stripchat_cookies', 'proxy_count'])
+  const HIDDEN = new Set(['config_dir', 'proxies', 'site_options', 'encoding', 'recorder', 'web_password', 'stripchat_cookies', 'proxy_count'])
   const SITE_NAMED = new Set(['enabled', 'quality'])
   const title = (k: string) => {
     const s = k.replace(/_/g, ' ').replace(/\b(sec|ms|mb|min)$/, '($1)')

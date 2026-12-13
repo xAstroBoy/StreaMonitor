@@ -192,12 +192,7 @@ pub fn post_download_cleanup(final_path: &Path, mut ok: bool) -> bool {
         if file_len(&actual) == Some(0) && std::fs::remove_file(&actual).is_ok() {
             tracing::info!("Removed failed output file");
         }
-        let mut candidates = sidecars_for(final_path);
-        if let Some(dir) = final_path.parent() {
-            candidates.push(dir.join("ffmpeg2pass-0.log"));
-            candidates.push(dir.join("ffmpeg2pass-0.log.mbtree"));
-        }
-        for tmp in candidates {
+        for tmp in sidecars_for(final_path) {
             if !tmp.exists() {
                 continue;
             }
@@ -276,9 +271,25 @@ pub fn free_disk_percent(path: &Path) -> Option<f32> {
 // Move to "unprocessed"
 // ─────────────────────────────────────────────────────────────────
 
-/// `<downloads>/../unprocessed`.
+/// `<downloads>/../unprocessed`: the newest batch.
 pub fn unprocessed_dir(cfg: &AppConfig) -> PathBuf {
-    cfg.downloads_dir.parent().map(Path::to_path_buf).unwrap_or_default().join("unprocessed")
+    batch_base(cfg).join(batch_name(0))
+}
+
+/// The folder that holds the unprocessed batches: the downloads folder's parent.
+pub fn batch_base(cfg: &AppConfig) -> PathBuf {
+    cfg.downloads_dir.parent().map(Path::to_path_buf).unwrap_or_default()
+}
+
+pub use sm_core::batch::{batch_dirs, batch_for_model, batch_index, batch_name, open_new_batch};
+
+/// Does `dir` hold a file that `skip` would not leave behind?
+pub fn has_movable_file(dir: &Path, skip: &dyn Fn(&Path) -> bool) -> bool {
+    let Ok(rd) = std::fs::read_dir(dir) else { return false };
+    rd.flatten().any(|e| {
+        let p = e.path();
+        if p.is_dir() { has_movable_file(&p, skip) } else { !skip(&p) }
+    })
 }
 
 /// Destination for `filename` in `dest_dir` that never overwrites: on a
@@ -606,13 +617,11 @@ mod tests {
         std::fs::write(root.join("1.part"), b"").unwrap();
         std::fs::write(root.join("1.tmp"), b"<!DOCTYPE html><HTML>blocked").unwrap();
         std::fs::write(root.join("1.ts.tmp"), b"\x47real ts data").unwrap();
-        std::fs::write(root.join("ffmpeg2pass-0.log"), b"").unwrap();
         std::fs::write(root.join("2.part"), b"").unwrap(); // another recording's
         assert!(!post_download_cleanup(&f, false));
         assert!(!root.join("1.part").exists());
         assert!(!root.join("1.tmp").exists());
         assert!(root.join("1.ts.tmp").exists());
-        assert!(!root.join("ffmpeg2pass-0.log").exists());
         assert!(root.join("2.part").exists());
         let _ = std::fs::remove_dir_all(root);
     }

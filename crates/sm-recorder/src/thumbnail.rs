@@ -1,20 +1,20 @@
 //! Contact sheet ("thumbnail") generator.
 //!
 //! Frames are taken evenly across the video, but a black, flat or
-//! duplicate frame is replaced by a nearby one. FFmpeg scales every frame
-//! straight to its tile size with Lanczos (one resampling step, no blur),
-//! the sheet is composed here: header with file name, duration,
-//! resolution, codecs and size, and a timestamp on every tile.
+//! duplicate frame is replaced by a nearby one. sm-decode decodes every
+//! frame in-process and scales it straight to its tile size
+//! with Lanczos (one resampling step, no blur); the sheet is composed
+//! here: header with file name, duration, resolution, codecs and size, and
+//! a timestamp on every tile.
 //!
-//! Blocking API (plain threads + `std::process`), so tools without a
-//! Tokio runtime can call it directly.
+//! Blocking API (plain threads), so tools without a Tokio runtime can call
+//! it directly.
 
-use crate::ffmpeg::{self, MediaInfo};
+use crate::session::MediaInfo;
 use ab_glyph::{Font, FontVec, PxScale, ScaleFont};
 use anyhow::{bail, Context};
 use image::{Rgb, RgbImage};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SheetFormat {
@@ -59,7 +59,7 @@ pub struct SheetOptions {
     pub jpeg_quality: u8,
     pub header: bool,
     pub timestamps: bool,
-    /// Parallel FFmpeg frame grabs.
+    /// Parallel frame grabs (one decoder thread each).
     pub jobs: usize,
 }
 
@@ -421,32 +421,38 @@ struct Frame {
     stats: FrameStats,
 }
 
-/// Decode the frame at `time`, scaled by FFmpeg straight to the tile size.
-fn grab_frame(ffmpeg: &Path, video: &Path, time: f64, w: u32, h: u32) -> Option<Frame> {
-    let mut cmd = std::process::Command::new(ffmpeg);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
+/// Decode the frame at `time` (the first one at or after it, frame
+/// accurate), scaled straight to the tile size.
+fn grab_frame(grabber: &mut sm_decode::FrameGrabber, time: f64, w: u32, h: u32) -> Option<Frame> {
+    let f = grabber.grab_rgb(time, w, h, sm_decode::Accuracy::Exact).ok()?;
+    let stats = FrameStats::from_rgb(&f.rgb, w, h);
+    Some(Frame { time, rgb: f.rgb, stats })
+}
+
+/// Probe `video` in-process, in the shape the recorder uses.
+pub fn media_info(video: &Path) -> anyhow::Result<MediaInfo> {
+    let p = sm_decode::probe(video).map_err(|e| anyhow::anyhow!("cannot open {}: {e}", video.display()))?;
+    Ok(media_info_from(&p))
+}
+
+pub fn media_info_from(p: &sm_decode::MediaProbe) -> MediaInfo {
+    let v = p.video();
+    let a = p.audio();
+    MediaInfo {
+        duration: p.duration,
+        start_time: p.start_time,
+        width: v.map_or(0, |v| v.width),
+        height: v.map_or(0, |v| v.height),
+        video_codec: v.map(|v| v.codec_name.clone()).unwrap_or_default(),
+        audio_codec: a.map(|a| a.codec_name.clone()).unwrap_or_default(),
+        fps: v.map_or(0.0, |v| v.fps as f32),
+        has_video: v.is_some(),
+        has_audio: a.is_some(),
+        has_cover: p.cover().is_some(),
+        rotation: v.map_or(0, |v| v.rotation),
+        tags: p.tags.iter().map(|(k, v)| (k.to_uppercase(), v.clone())).collect(),
+        format: p.format_name.clone(),
     }
-    let out = cmd
-        .args(["-v", "error", "-nostdin", "-ss", &format!("{time:.3}"), "-i"])
-        .arg(video)
-        .args(["-map", "0:v:0", "-frames:v", "1", "-an", "-sn", "-dn"])
-        .args(["-vf", &format!("scale={w}:{h}:flags=lanczos+accurate_rnd+full_chroma_int,setsar=1")])
-        .args(["-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    let need = (w * h * 3) as usize;
-    if out.stdout.len() < need {
-        return None;
-    }
-    let mut rgb = out.stdout;
-    rgb.truncate(need);
-    let stats = FrameStats::from_rgb(&rgb, w, h);
-    Some(Frame { time, rgb, stats })
 }
 
 fn header_lines(video: &Path, info: &MediaInfo, duration: f64) -> (String, String) {
@@ -469,19 +475,24 @@ fn header_lines(video: &Path, info: &MediaInfo, duration: f64) -> (String, Strin
 /// Build a contact sheet of `video` and write it to `output`.
 ///
 /// `opts.format` decides the encoding; use [`SheetFormat::from_path`] to
-/// follow the output extension. Reusable from any tool: it needs only the
-/// ffmpeg binary.
-pub fn contact_sheet(ffmpeg: &Path, video: &Path, output: &Path, opts: &SheetOptions) -> anyhow::Result<SheetInfo> {
-    contact_sheet_with_cancel(ffmpeg, video, output, opts, &|| false)
+/// follow the output extension. Reusable from any tool: everything runs
+/// in-process, no external binary.
+pub fn contact_sheet(video: &Path, output: &Path, opts: &SheetOptions) -> anyhow::Result<SheetInfo> {
+    contact_sheet_with_cancel(video, output, opts, &|| false)
 }
 
 /// Like [`contact_sheet`], checking `cancelled` between frame grabs.
-pub fn contact_sheet_with_cancel(ffmpeg: &Path, video: &Path, output: &Path, opts: &SheetOptions, cancelled: &(dyn Fn() -> bool + Sync)) -> anyhow::Result<SheetInfo> {
-    let info = ffmpeg::probe(ffmpeg, video).with_context(|| format!("probing {}", video.display()))?;
+pub fn contact_sheet_with_cancel(video: &Path, output: &Path, opts: &SheetOptions, cancelled: &(dyn Fn() -> bool + Sync)) -> anyhow::Result<SheetInfo> {
+    let probe = sm_decode::probe(video).map_err(|e| anyhow::anyhow!("{e}")).with_context(|| format!("probing {}", video.display()))?;
+    let info = media_info_from(&probe);
     if !info.has_video {
         bail!("{} has no video track", video.display());
     }
-    let Some(duration) = info.duration else { bail!("{} has no duration (recording not finalized?)", video.display()) };
+    // A recording still being written has no duration in its header: use
+    // the last timestamp in the file instead.
+    let Some(duration) = probe.best_duration() else { bail!("{} has no duration (recording not finalized?)", video.display()) };
+    // Fail early (unsupported codec) instead of once per tile.
+    sm_decode::FrameGrabber::open(video).map_err(|e| anyhow::anyhow!("{}: {e}", video.display()))?;
     let (vw, vh) = info.display_size();
     let columns = opts.columns.clamp(1, 16);
     let rows = opts.rows.clamp(1, 16);
@@ -494,12 +505,16 @@ pub fn contact_sheet_with_cancel(ffmpeg: &Path, video: &Path, output: &Path, opt
     let primary: Vec<parking_lot::Mutex<Option<Frame>>> = slots.iter().map(|_| parking_lot::Mutex::new(None)).collect();
     std::thread::scope(|scope| {
         for _ in 0..jobs {
-            scope.spawn(|| loop {
-                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if i >= slots.len() || cancelled() {
-                    break;
+            scope.spawn(|| {
+                // One open file per worker, reused for all its grabs.
+                let Ok(mut grabber) = sm_decode::FrameGrabber::open(video) else { return };
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if i >= slots.len() || cancelled() {
+                        break;
+                    }
+                    *primary[i].lock() = grab_frame(&mut grabber, slots[i].center(), lay.tile_w, lay.tile_h);
                 }
-                *primary[i].lock() = grab_frame(ffmpeg, video, slots[i].center(), lay.tile_w, lay.tile_h);
             });
         }
     });
@@ -511,6 +526,7 @@ pub fn contact_sheet_with_cancel(ffmpeg: &Path, video: &Path, output: &Path, opt
     // another frame from the same slot.
     let mut chosen: Vec<Option<Frame>> = Vec::with_capacity(slots.len());
     let mut replaced = 0usize;
+    let mut grabber = sm_decode::FrameGrabber::open(video).map_err(|e| anyhow::anyhow!("{}: {e}", video.display()))?;
     for (i, slot) in slots.iter().enumerate() {
         let previous = chosen.iter().rev().flatten().next().map(|f: &Frame| f.stats.clone());
         let mut candidates: Vec<Frame> = primary[i].lock().take().into_iter().collect();
@@ -519,7 +535,7 @@ pub fn contact_sheet_with_cancel(ffmpeg: &Path, video: &Path, output: &Path, opt
                 if cancelled() {
                     bail!("cancelled");
                 }
-                if let Some(f) = grab_frame(ffmpeg, video, time, lay.tile_w, lay.tile_h) {
+                if let Some(f) = grab_frame(&mut grabber, time, lay.tile_w, lay.tile_h) {
                     let good = acceptable(&f.stats, previous.as_ref());
                     candidates.push(f);
                     if good {

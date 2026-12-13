@@ -1097,8 +1097,14 @@ impl App {
             if resync.clicked() {
                 actions.push(Action::ResyncAll);
             }
+            let to_unprocessed = ui
+                .button(if compact { "📦" } else { "📦 To unprocessed" })
+                .on_hover_text("Move every finished recording into a new 'unprocessed' batch\n(older batches become 'unprocessed 2', 'unprocessed 3', …)");
+            if to_unprocessed.clicked() {
+                actions.push(Action::MoveUnprocessed(None));
+            }
             #[cfg(test)]
-            let left_end = resync.rect.right();
+            let left_end = to_unprocessed.rect.right();
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.menu_button("☰", |ui| {

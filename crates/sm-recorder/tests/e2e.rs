@@ -7,14 +7,16 @@
 //! publishing for a while, switch the init segment, flip the master
 //! playlist, end the stream.
 //!
-//! Needs `ffmpeg` on PATH; every test is skipped (with a note) without it.
+//! The recorder itself never runs ffmpeg. The tests use an `ffmpeg` on
+//! PATH only to generate the fixtures and as an independent oracle that
+//! decodes the results; every test is skipped (with a note) without it.
 
 use async_trait::async_trait;
 use sm_core::config::{AppConfig, ResolutionSelect};
 use sm_core::recorder::{RecordOutcome, RecordRequest, RecorderEvent};
 use sm_core::site::{SiteInfo, SitePlugin, StreamSource};
 use sm_core::{EncoderType, PreviewFrame, RecordingStats, Status, VrConfig};
-use sm_recorder::{ffmpeg, media, LiveOptions, PreviewOptions, RecorderOptions};
+use sm_recorder::{media, LiveOptions, MediaInfo, PreviewOptions, RecorderOptions};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -330,7 +332,7 @@ impl TestSite {
 #[async_trait]
 impl SitePlugin for TestSite {
     fn info(&self) -> SiteInfo {
-        SiteInfo { name: "Test", slug: "TS", color: 0, allow_ffmpeg_network_fetch: false, prefer_external_recorder: false, master_url_is_single_use: false, is_vr: false }
+        SiteInfo { name: "Test", slug: "TS", color: 0, prefer_external_recorder: false, master_url_is_single_use: false, is_vr: false }
     }
     fn username(&self) -> String {
         "tester".into()
@@ -386,7 +388,6 @@ fn collector() -> (Arc<Mutex<Seen>>, Arc<dyn Fn(RecorderEvent) + Send + Sync>) {
 /// stream that never returns.
 fn config() -> AppConfig {
     let mut cfg = AppConfig::default();
-    cfg.ffmpeg_path = ffmpeg_bin();
     cfg.resume_grace_sec = 3;
     cfg
 }
@@ -450,9 +451,9 @@ fn request(origin: &Origin, playlist: &str, output: &Path, events: Arc<dyn Fn(Re
 
 /// The file must satisfy a strict player: finite duration, decodable
 /// video keyframe, and audio when expected.
-fn verify(path: &Path, audio: bool) -> ffmpeg::MediaInfo {
+fn verify(path: &Path, audio: bool) -> MediaInfo {
     assert!(path.exists(), "{} was not produced", path.display());
-    let info = media::check_playback_ready(&ffmpeg_bin(), path, audio).unwrap_or_else(|e| panic!("{} is not playable: {e}", path.display()));
+    let info = media::check_playback_ready(path, audio).unwrap_or_else(|e| panic!("{} is not playable: {e}", path.display()));
     eprintln!("    file {}: {:.2}s {}x{} {}/{} {} bytes", path.file_name().unwrap().to_string_lossy(), info.duration.unwrap(), info.width, info.height, info.video_codec, info.audio_codec, std::fs::metadata(path).unwrap().len());
     info
 }
@@ -718,9 +719,9 @@ async fn stall_is_bridged_in_the_same_file() {
     let (seen, events) = collector();
     let mut cfg = config();
     cfg.resume_grace_sec = 15;
-    cfg.ffmpeg.startup_grace_sec = 2;
-    cfg.ffmpeg.suspect_stall_sec = 4;
-    cfg.ffmpeg.stall_same_time_sec = 30;
+    cfg.recorder.startup_grace_sec = 2;
+    cfg.recorder.suspect_stall_sec = 4;
+    cfg.recorder.stall_same_time_sec = 30;
     let outcome = sm_recorder::record(&cfg, request(&origin, "/live.m3u8", &out, events)).await;
     assert_eq!(outcome, RecordOutcome::Ended);
 
@@ -774,7 +775,7 @@ async fn source_drop_of_30s_resumes_into_the_same_file() {
     let d = info.duration.unwrap();
     assert!((38.5..=40.6).contains(&d), "duration {d}");
     assert_decodes_cleanly(&out);
-    assert!(!media::has_timestamp_issues(&ffmpeg_bin(), &out));
+    assert!(!media::has_timestamp_issues(&out));
     if let Some(gap) = max_video_gap(&out) {
         assert!(gap < 0.2, "hole of {gap:.2}s in the video");
     }
@@ -854,7 +855,7 @@ async fn reconnect_to_a_stream_with_restarted_timestamps_stays_monotonic() {
         } else {
             assert_decodes_cleanly(&out);
         }
-        assert!(!media::has_timestamp_issues(&ffmpeg_bin(), &out), "{dir}");
+        assert!(!media::has_timestamp_issues(&out), "{dir}");
         if let Some(gap) = max_video_gap(&out) {
             assert!(gap < 0.3, "{dir}: hole of {gap:.2}s in the video");
         }
@@ -982,36 +983,6 @@ async fn resolution_change_continues_in_a_part2_file_when_copying() {
     assert_decodes_cleanly(&second);
 }
 
-/// Same switch while transcoding: the new format is scaled to the first
-/// resolution and the show stays in ONE file.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn resolution_change_stays_in_one_file_when_transcoding() {
-    need_ffmpeg!();
-    let mut timeline = entries("land", 0..14);
-    timeline.extend(entries("port", 14..34));
-    let origin = origin(Scenario::new(500).with("/live.m3u8", timeline)).await;
-    let out = out_path("switch-enc.mkv");
-    let _ = std::fs::remove_file(sm_recorder::part_path(&out, 1));
-    let (seen, events) = collector();
-    let mut cfg = config();
-    cfg.encoding.encoder = EncoderType::X264;
-    cfg.encoding.preset = "ultrafast".into();
-    cfg.encoding.crf = 30;
-    let outcome = sm_recorder::record(&cfg, request(&origin, "/live.m3u8", &out, events)).await;
-    assert_eq!(outcome, RecordOutcome::Ended);
-    assert_eq!(files_of(&out), vec!["switch-enc.mkv"]);
-    let info = verify(&out, true);
-    assert_eq!((info.width, info.height), (640, 360));
-    let d = info.duration.unwrap();
-    assert!((32.5..=34.8).contains(&d), "duration {d}");
-    assert_decodes_cleanly(&out);
-    let seen = seen.lock().unwrap();
-    assert_eq!(seen.started, vec![out.clone()]);
-    assert_eq!(seen.resolutions, vec![(640, 360), (360, 640)], "Resolution reports the source stream");
-    assert!(seen.logs.iter().any(|l| l.contains("scaled to 640x360")), "{:?}", seen.logs);
-    assert!(seen.logs.iter().any(|l| l.contains("Joined 2 recording pieces")));
-}
-
 /// In-band camera switch: the stream we record keeps going, only the
 /// master playlist flips to portrait. After it disagrees for 8 s the
 /// recorder asks the site for the stream again and gets the portrait one,
@@ -1089,32 +1060,29 @@ async fn split_audio_is_merged() {
     }
 }
 
-/// MPEG-TS input, x264 transcode with a size limit, preview through the
-/// shared decoder.
+/// MPEG-TS input with a re-encode configured: recording never re-encodes
+/// (stream copy, with a warning) and previews come from the recorded
+/// stream.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn transcodes_mpegts_with_preview() {
+async fn reencode_setting_records_stream_copy_with_preview() {
     need_ffmpeg!();
     let origin = origin(Scenario::new(500).with("/live.m3u8", entries("ts", 0..16))).await;
     let out = out_path("transcode.mkv");
     let (seen, events) = collector();
     let mut cfg = config();
     cfg.encoding.encoder = EncoderType::X264;
-    cfg.encoding.preset = "ultrafast".into();
-    cfg.encoding.crf = 30;
     cfg.encoding.max_height = 240;
-    cfg.encoding.copy_audio = false;
-    cfg.encoding.audio_bitrate = 64;
     let outcome = sm_recorder::record(&cfg, request(&origin, "/live.m3u8", &out, events)).await;
     assert_eq!(outcome, RecordOutcome::Ended);
     let info = verify(&out, true);
     assert_eq!(info.video_codec, "h264");
-    assert_eq!(info.height, 240);
+    assert_eq!(info.height, 360, "stream copy keeps the source size");
     assert!((14.5..=16.6).contains(&info.duration.unwrap()), "{:?}", info.duration);
     assert_decodes_cleanly(&out);
     let seen = seen.lock().unwrap();
-    assert_eq!(seen.resolutions, vec![(640, 360)], "Resolution reports the source stream");
-    // full decode is available for free when transcoding: 2 fps
-    assert!((26..=33).contains(&seen.previews.len()), "{} previews", seen.previews.len());
+    assert_eq!(seen.resolutions, vec![(640, 360)]);
+    assert!(seen.logs.iter().any(|l| l.contains("Re-encoding while recording is not available")), "{:?}", seen.logs);
+    assert!(!seen.previews.is_empty(), "previews from the recorded stream");
     assert_valid_previews(&seen, 480);
 }
 
@@ -1205,8 +1173,8 @@ async fn contact_sheet_and_mkv_edits_on_a_recording() {
     // the same API the thumbnail tool uses, WebP this time
     let webp = out.with_extension("thumb.webp");
     let opts = sm_recorder::SheetOptions { width: 960, columns: 3, rows: 2, format: sm_recorder::SheetFormat::from_path(&webp), ..Default::default() };
-    let (ff, video, target) = (ffmpeg_bin(), out.clone(), webp.clone());
-    let info = tokio::task::spawn_blocking(move || sm_recorder::contact_sheet(&ff, &video, &target, &opts)).await.unwrap().unwrap();
+    let (video, target) = (out.clone(), webp.clone());
+    let info = tokio::task::spawn_blocking(move || sm_recorder::contact_sheet(&video, &target, &opts)).await.unwrap().unwrap();
     assert_eq!(info.tiles, 6);
     assert!(info.times.windows(2).all(|w| w[1] > w[0]), "tiles are chronological: {:?}", info.times);
     assert_eq!(image::open(&webp).unwrap().width(), info.width);
@@ -1214,12 +1182,12 @@ async fn contact_sheet_and_mkv_edits_on_a_recording() {
     // cover art, processed tag and VR metadata, all in place
     let jpeg = std::fs::read(&sheet).unwrap();
     let size_before = std::fs::metadata(&out).unwrap().len();
-    assert!(!media::has_cover_art(&ffmpeg_bin(), &out));
+    assert!(!media::has_cover_art(&out));
     sm_recorder::mkv_edit::set_cover_art(&out, &jpeg).unwrap();
     assert!(media::write_processed_tag(&out));
     media::inject_vr_spatial_metadata(&out).unwrap();
     assert!(media::has_processed_tag(&out));
-    assert!(media::has_cover_art(&ffmpeg_bin(), &out));
+    assert!(media::has_cover_art(&out));
     // FFmpeg agrees with every edit, and the media is untouched
     let after = verify(&out, true);
     assert_eq!(after.duration, before.duration);
@@ -1230,7 +1198,7 @@ async fn contact_sheet_and_mkv_edits_on_a_recording() {
     assert!(banner.contains("stereo_mode") && banner.contains("left_right"), "{banner}");
     assert!(banner.to_lowercase().contains("spherical") || banner.to_lowercase().contains("equirectangular"), "{banner}");
     assert_decodes_cleanly(&out);
-    assert!(!media::has_timestamp_issues(&ffmpeg_bin(), &out));
+    assert!(!media::has_timestamp_issues(&out));
     let grown = std::fs::metadata(&out).unwrap().len() - size_before;
     assert!(grown < jpeg.len() as u64 + 4096, "only the attachment was added ({grown} bytes)");
 }

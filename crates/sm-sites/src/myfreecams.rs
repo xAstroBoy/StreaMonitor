@@ -186,10 +186,9 @@ fn parse_lookup(json: &serde_json::Value) -> jx::JResult<Lookup> {
 }
 
 impl MyFreeCams {
-    /// FFmpeg fails TLS verification on edgevideo.myfreecams.com on some
-    /// machines, so the stream stays on the plugin's client.
-    pub const INFO: SiteInfo =
-        SiteInfo { allow_ffmpeg_network_fetch: false, ..site_info("MyFreeCams", "MFC", 0xFFFFFF) };
+    /// The stream is fetched with the plugin's client (edgevideo's TLS
+    /// fails verification with some other clients).
+    pub const INFO: SiteInfo = site_info("MyFreeCams", "MFC", 0xFFFFFF);
 
     pub fn new(username: &str, ctx: &SiteContext) -> Self {
         let timings = SiteTimings {

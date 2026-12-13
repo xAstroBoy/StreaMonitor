@@ -1,8 +1,8 @@
 //! Chaturbate — `get_edge_hls_url_ajax` (port of src/sites/chaturbate.cpp).
 //!
 //! The mmcdn edge fingerprints TLS: playlists and segments only load
-//! through the browser-impersonating client, so FFmpeg/external tools must
-//! not fetch them (`allow_ffmpeg_network_fetch = false`). LL-HLS master
+//! through the browser-impersonating client (the recorder always fetches
+//! with the plugin's client). LL-HLS master
 //! tokens are single-use, so orientation checks ask for a new master each
 //! time ([`Site::fresh_master_url`]).
 
@@ -96,7 +96,6 @@ fn with_player_headers(mut source: StreamSource) -> StreamSource {
 
 impl Chaturbate {
     pub const INFO: SiteInfo = SiteInfo {
-        allow_ffmpeg_network_fetch: false,
         master_url_is_single_use: true,
         ..site_info("Chaturbate", "CB", 0xD050D0)
     };

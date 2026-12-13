@@ -86,30 +86,24 @@ impl SiteOptions {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct FfmpegTuning {
-    pub live_last_segments: i32,
+/// Stall detection and restart tuning of the recorder. Keys of older
+/// clients that no longer mean anything are ignored when read.
+pub struct RecorderTuning {
+    /// The muxer may stall this long x6 (slow disk) before it is restarted.
     pub rw_timeout_sec: i32,
-    pub socket_timeout_sec: i32,
-    pub reconnect_delay_max: i32,
     pub max_restarts: i32,
+    /// Time to finish a file.
     pub graceful_quit_timeout_sec: i32,
     pub startup_grace_sec: i32,
     pub suspect_stall_sec: i32,
     pub stall_same_time_sec: i32,
     pub speed_low_threshold: f32,
     pub speed_low_sustain_sec: i32,
-    pub max_single_lag_sec: i32,
-    pub playlist_probe_interval_sec: i32,
-    pub probe_size: String,
-    pub analyze_duration: String,
 }
-impl Default for FfmpegTuning {
+impl Default for RecorderTuning {
     fn default() -> Self {
         Self {
-            live_last_segments: 3,
             rw_timeout_sec: 5,
-            socket_timeout_sec: 5,
-            reconnect_delay_max: 10,
             max_restarts: 15,
             graceful_quit_timeout_sec: 6,
             startup_grace_sec: 10,
@@ -117,10 +111,6 @@ impl Default for FfmpegTuning {
             stall_same_time_sec: 20,
             speed_low_threshold: 0.80,
             speed_low_sustain_sec: 25,
-            max_single_lag_sec: 12,
-            playlist_probe_interval_sec: 8,
-            probe_size: "4M".into(),
-            analyze_duration: "10000000".into(),
         }
     }
 }
@@ -167,16 +157,12 @@ pub struct AppConfig {
     #[serde(skip)]
     pub config_dir: PathBuf,
     pub downloads_dir: PathBuf,
-    pub ffmpeg_path: PathBuf,
     pub n_m3u8dl_path: PathBuf,
 
     pub container: ContainerFormat,
     /// Wanted video height (99999 = best).
     pub resolution: u32,
     pub resolution_pref: ResolutionPref,
-    /// Only settable through `STRMNTR_FFMPEG_READRATE`; never persisted.
-    #[serde(skip)]
-    pub ffmpeg_read_rate: bool,
     pub segment_time: i32,
     pub filename_format: String,
     pub folder_format: String,
@@ -252,11 +238,16 @@ pub struct AppConfig {
     pub thumbnail_width: u32,
     pub thumbnail_columns: u32,
     pub thumbnail_rows: u32,
+    /// Video decoder for previews and thumbnails: "cpu" (default), "gpu"
+    /// (NVIDIA NVDEC), or "auto" (GPU for the open live view when available,
+    /// CPU otherwise).
+    pub video_decoder: String,
 
     pub site_options: BTreeMap<String, SiteOptions>,
     pub site_vr_defaults: BTreeMap<String, VrConfig>,
     pub encoding: EncodingConfig,
-    pub ffmpeg: FfmpegTuning,
+    /// Not in `app_config.json`; set through the settings editors.
+    pub recorder: RecorderTuning,
 }
 
 impl Default for AppConfig {
@@ -264,12 +255,10 @@ impl Default for AppConfig {
         Self {
             config_dir: ".".into(),
             downloads_dir: "downloads".into(),
-            ffmpeg_path: "ffmpeg".into(),
             n_m3u8dl_path: "N_m3u8DL-RE".into(),
             container: ContainerFormat::Mkv,
             resolution: 99999,
             resolution_pref: ResolutionPref::Closest,
-            ffmpeg_read_rate: false,
             segment_time: 0,
             filename_format: "{model}_{site}_{datetime}".into(),
             folder_format: "{model} [{site}]".into(),
@@ -315,10 +304,11 @@ impl Default for AppConfig {
             thumbnail_width: 1280,
             thumbnail_columns: 4,
             thumbnail_rows: 4,
+            video_decoder: "cpu".into(),
             site_options: BTreeMap::new(),
             site_vr_defaults: BTreeMap::new(),
             encoding: EncodingConfig::default(),
-            ffmpeg: FfmpegTuning::default(),
+            recorder: RecorderTuning::default(),
         }
     }
 }
@@ -737,10 +727,6 @@ impl AppConfig {
         }
         self.container = parse_container(&get("STRMNTR_CONTAINER").unwrap_or_else(|| "mkv".into()));
         self.resolution = env_int(get("STRMNTR_RESOLUTION"), self.resolution.min(i32::MAX as u32) as i32).max(0) as u32;
-        self.ffmpeg_read_rate = env_bool(get("STRMNTR_FFMPEG_READRATE"), self.ffmpeg_read_rate);
-        if let Some(v) = get("STRMNTR_FFMPEG_PATH") {
-            self.ffmpeg_path = v.into();
-        }
         if let Some(v) = get("STRMNTR_N_M3U8DL_PATH") {
             self.n_m3u8dl_path = v.into();
         }
@@ -816,9 +802,6 @@ impl AppConfig {
         }
         if let Some(v) = j_u32(j, "resolution") {
             self.resolution = v;
-        }
-        if let Some(v) = j_str(j, "ffmpeg_path") {
-            self.ffmpeg_path = v.into();
         }
         if let Some(v) = j_str(j, "n_m3u8dl_path") {
             self.n_m3u8dl_path = v.into();
@@ -909,6 +892,9 @@ impl AppConfig {
         }
         if let Some(v) = j_u32(j, "thumbnail_columns") {
             self.thumbnail_columns = v;
+        }
+        if let Some(v) = j_str(j, "video_decoder") {
+            self.video_decoder = v;
         }
         if let Some(v) = j_u32(j, "thumbnail_rows") {
             self.thumbnail_rows = v;
@@ -1076,7 +1062,6 @@ impl AppConfig {
         j.insert("downloads_dir".into(), json!(path(&self.downloads_dir)));
         j.insert("container".into(), json!(container_str(self.container)));
         j.insert("resolution".into(), json!(self.resolution));
-        j.insert("ffmpeg_path".into(), json!(path(&self.ffmpeg_path)));
         j.insert("n_m3u8dl_path".into(), json!(path(&self.n_m3u8dl_path)));
         j.insert("user_agent".into(), json!(self.user_agent));
         j.insert("verify_ssl".into(), json!(self.verify_ssl));
@@ -1115,6 +1100,11 @@ impl AppConfig {
         j.insert("thumbnail_width".into(), json!(self.thumbnail_width));
         j.insert("thumbnail_columns".into(), json!(self.thumbnail_columns));
         j.insert("thumbnail_rows".into(), json!(self.thumbnail_rows));
+        // New setting: written only when not the default, so a default
+        // config stays byte-identical to what the C++ writer produced.
+        if !self.video_decoder.eq_ignore_ascii_case("cpu") && !self.video_decoder.is_empty() {
+            j.insert("video_decoder".into(), json!(self.video_decoder));
+        }
 
         // Empty maps are written as null, as nlohmann did
         // The pacing interval of a site is saved with its other options
@@ -1645,8 +1635,10 @@ mod tests {
         back.load_from_file(&path);
         assert_eq!(back, cfg);
 
-        // Byte for byte what the C++ writer produced
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), CPP_APP_CONFIG);
+        // Byte for byte what the C++ writer produced, minus the retired
+        // ffmpeg key (read and ignored, never written back)
+        let expected = CPP_APP_CONFIG.replace("  \"ffmpeg_path\": \"ffmpeg\",\n", "");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
 
         // A second save keeps the previous file as .bak
         cfg.save_to_file(&path).unwrap();
@@ -1679,6 +1671,7 @@ mod tests {
             "post_process_command",
             "log_dir",
             "notifications",
+            "video_decoder",
         ] {
             assert!(j.get(key).is_none(), "{key} must not be written by default");
         }
@@ -1690,6 +1683,7 @@ mod tests {
         cfg.completed_dir = "done".into();
         cfg.post_process_command = "tool \"{file}\" {site}".into();
         cfg.log_dir = "logs".into();
+        cfg.video_decoder = "gpu".into();
         cfg.site_min_request_interval_ms.insert("CB".into(), 1500);
         cfg.site_options.insert("SC".into(), SiteOptions { enabled: false, quality: 720, ..Default::default() });
         cfg.site_min_request_interval_ms.insert("SC".into(), 250);
@@ -1701,6 +1695,7 @@ mod tests {
         assert_eq!(j["site_options"]["CB"], json!({"enabled": true, "quality": 0, "min_request_interval_ms": 1500}));
         assert_eq!(j["site_options"]["SC"], json!({"enabled": false, "quality": 720, "min_request_interval_ms": 250}));
         assert_eq!(j["notifications"][0]["events"], json!(["record_start"]));
+        assert_eq!(j["video_decoder"], json!("gpu"));
 
         let mut back = AppConfig::default();
         back.apply_file_json(&j);
@@ -1823,7 +1818,7 @@ mod tests {
         let j = AppConfig::default().to_file_json();
         assert!(j["site_options"].is_null() && j["site_vr_defaults"].is_null());
         assert!(j.get("stripchat_cookies").is_none());
-        assert!(j.get("resolution_pref").is_none() && j.get("ffmpeg").is_none());
+        assert!(j.get("resolution_pref").is_none() && j.get("recorder").is_none());
     }
 
     #[test]

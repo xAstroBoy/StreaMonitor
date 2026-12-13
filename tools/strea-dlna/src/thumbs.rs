@@ -1,5 +1,6 @@
-//! Thumbnails: embedded MKV cover, sidecar image, or an ffmpeg frame grab
-//! (cached on disk), resolved lazily when a client asks for `/thumb/{id}`.
+//! Thumbnails: embedded MKV cover, sidecar image, or a frame decoded
+//! in-process by sm-decode (cached on disk), resolved lazily when a client
+//! asks for `/thumb/{id}`.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -22,7 +23,7 @@ pub type Image = Arc<Vec<u8>>;
 
 pub struct Thumbs {
     cache: DashMap<String, (i64, Option<Image>)>,
-    /// Concurrent ffmpeg frame grabs.
+    /// Concurrent frame grabs.
     gate: (Mutex<usize>, Condvar),
     dir: PathBuf,
 }
@@ -109,46 +110,14 @@ impl Thumbs {
         Some(bytes)
     }
 
-    /// One frame of `input` at `seek` seconds as JPEG (uncached; at most two
-    /// ffmpeg processes run at a time).
+    /// One frame of the file `input` at `seek` seconds as a 600 px wide JPEG
+    /// (uncached; decoded in-process, at most two at a time). The first
+    /// non-black keyframe at or after `seek` is used.
     pub fn grab(&self, input: &str, seek: i32) -> Option<Vec<u8>> {
-        use std::io::Read;
-        use std::process::{Command, Stdio};
-
         let _permit = self.acquire(Duration::from_secs(30))?;
-        let mut cmd = Command::new("ffmpeg");
-        cmd.args(["-nostdin", "-hide_banner", "-loglevel", "error"]);
-        if seek > 0 {
-            cmd.arg("-ss").arg(seek.to_string());
-        }
-        cmd.arg("-i").arg(input);
-        cmd.args(["-frames:v", "1", "-vf", "scale=600:-2", "-q:v", "4", "-f", "mjpeg", "pipe:1"]);
-        cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-        }
-        let mut child = cmd.spawn().ok()?;
-        let mut stdout = child.stdout.take()?;
-        let reader = std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = stdout.read_to_end(&mut buf);
-            buf
-        });
-        let deadline = Instant::now() + Duration::from_secs(25);
-        loop {
-            match child.try_wait() {
-                Ok(Some(_)) => break,
-                Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(25)),
-                _ => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-            }
-        }
-        let bytes = reader.join().ok()?;
+        let quality = sm_decode::encode::quality_from_qscale(4);
+        // Unsupported codecs and unreadable files simply have no frame thumbnail.
+        let bytes = sm_decode::thumbnail_jpeg(Path::new(input), seek.max(0) as f64, 600, quality).ok()?;
         bytes.starts_with(&[0xFF, 0xD8]).then_some(bytes)
     }
 
@@ -192,6 +161,16 @@ fn sidecar(path: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `SM_DECODE_SAMPLE=<video>`: a frame thumbnail decoded in-process,
+    /// no external tool on PATH needed.
+    #[test]
+    fn grabs_a_frame_in_process() {
+        let Ok(video) = std::env::var("SM_DECODE_SAMPLE") else { return };
+        let t = Thumbs::default();
+        let jpeg = t.grab(&video, 30).expect("frame thumbnail");
+        assert!(jpeg.starts_with(&[0xFF, 0xD8]) && jpeg.ends_with(&[0xFF, 0xD9]) && jpeg.len() > 2000, "JPEG of {} bytes", jpeg.len());
+    }
 
     #[test]
     fn seek_positions() {

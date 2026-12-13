@@ -158,7 +158,6 @@ fn folder_name(format: &str, username: &str, site_slug: &str) -> String {
 /// What the handlers need from the manager, taken once per request.
 struct Ctx {
     downloads: PathBuf,
-    ffmpeg: PathBuf,
     folder_format: String,
     bots: Vec<BotState>,
 }
@@ -166,7 +165,7 @@ struct Ctx {
 impl Ctx {
     fn new(st: &AppState) -> Self {
         let cfg = st.ctl.config();
-        Self { downloads: absolute(&cfg.downloads_dir), ffmpeg: cfg.ffmpeg_path, folder_format: cfg.folder_format, bots: st.ctl.snapshot().bots }
+        Self { downloads: absolute(&cfg.downloads_dir), folder_format: cfg.folder_format, bots: st.ctl.snapshot().bots }
     }
 
     /// downloads/, and every "unprocessed*" folder next to or inside it
@@ -435,17 +434,13 @@ pub async fn move_folder(State(st): State<AppState>, body: Option<Js<MoveBody>>)
             Ok(d) => d,
             Err(r) => return r,
         };
-        // the last existing unprocessed* root wins, else ../unprocessed
-        let unprocessed = ctx
-            .roots()
-            .into_iter()
-            .filter(|(k, _)| *k == "unprocessed")
-            .map(|(_, p)| p)
-            .last()
-            .unwrap_or_else(|| ctx.downloads.parent().unwrap_or(&ctx.downloads).join("unprocessed"));
-        if let Err(e) = std::fs::create_dir_all(&unprocessed) {
-            return fail(StatusCode::INTERNAL_SERVER_ERROR, format!("Move failed: {e}"));
-        }
+        // the newest batch (../unprocessed), or a new one when that batch
+        // already has this folder: two moves are never mixed
+        let base = ctx.downloads.parent().unwrap_or(&ctx.downloads).to_path_buf();
+        let unprocessed = match sm_core::batch::batch_for_model(&base, &b.folder) {
+            Ok(p) => p,
+            Err(e) => return fail(StatusCode::CONFLICT, format!("Move failed: {e}")),
+        };
         let dest = unprocessed.join(&b.folder);
         if same_path(&dest, &src) {
             return bad("Already in unprocessed");
@@ -555,32 +550,28 @@ pub async fn merge(State(st): State<AppState>, body: Option<Js<MergeBody>>) -> R
 
     let names = inputs.iter().filter_map(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).collect();
     let job = st.jobs.add("merge", b.folder.clone(), out_name.clone(), names);
-    let (jobs, id, ffmpeg, delete_sources) = (st.jobs.clone(), job.id.clone(), ctx.ffmpeg.clone(), b.delete_sources);
+    let (jobs, id, delete_sources) = (st.jobs.clone(), job.id.clone(), b.delete_sources);
     tokio::spawn(async move {
         jobs.set(&id, "running", format!("Merging {} files", inputs.len()), None);
-        let list = dir.join(format!(".merge-{id}.txt"));
-        let text: String = inputs.iter().map(|p| format!("file '{}'\n", p.to_string_lossy().replace('\'', "'\\''"))).collect();
-        if let Err(e) = tokio::fs::write(&list, text).await {
-            jobs.set(&id, "failed", format!("Could not write the file list: {e}"), None);
-            return;
-        }
-        let args: Vec<String> = ["-hide_banner", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0", "-i"]
-            .iter()
-            .map(|s| s.to_string())
-            .chain([list.to_string_lossy().into_owned()])
-            .chain(["-c", "copy", "-fflags", "+genpts", "-map", "0"].iter().map(|s| s.to_string()))
-            .chain([out_path.to_string_lossy().into_owned()])
-            .collect();
-        let (code, tail) = run_capture(&ffmpeg, &args).await;
-        let _ = tokio::fs::remove_file(&list).await;
+        // native stream-copy join: one timeline, gaps closed
+        let (ins, out) = (inputs.clone(), out_path.clone());
+        let res = tokio::task::spawn_blocking(move || sm_media::remux_files(&ins, &out, &sm_media::FileOptions::default())).await;
+        let res = res.unwrap_or_else(|e| Err(sm_media::RemuxError::Unsupported(format!("merge task failed: {e}"))));
         let size = tokio::fs::metadata(&out_path).await.map(|m| m.len()).unwrap_or(0);
-        if code != 0 || size == 0 {
-            let _ = tokio::fs::remove_file(&out_path).await;
-            let msg = if code == -1 { format!("Could not start ffmpeg ({})", ffmpeg.display()) } else { format!("ffmpeg exited with code {code}") };
-            tracing::warn!("Web merge {id} failed: {tail}");
-            jobs.set(&id, "failed", msg, Some(tail));
-            return;
-        }
+        let report = match res {
+            Ok(r) if size > 0 => r,
+            other => {
+                let _ = tokio::fs::remove_file(&out_path).await;
+                let msg = match other {
+                    Err(e) => format!("Merge failed: {e}"),
+                    Ok(_) => "Merge failed: the output is empty".to_string(),
+                };
+                tracing::warn!("Web merge {id} failed: {msg}");
+                jobs.set(&id, "failed", msg, None);
+                return;
+            }
+        };
+        let tail = format!("{} packets, {} section(s){}", report.packets, report.epochs, if report.warnings.total() == 0 { String::new() } else { format!("; repairs: {}", report.warnings.summary()) });
         if let Some(j) = jobs.map.lock().get_mut(&id) {
             j.output_bytes = size;
         }

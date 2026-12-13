@@ -43,9 +43,6 @@ pub struct SiteInfo {
     pub slug: &'static str,
     /// Accent colour for the UI, as 0xRRGGBB.
     pub color: u32,
-    /// Sites that only accept our browser-impersonating client must not let
-    /// FFmpeg fetch the network itself.
-    pub allow_ffmpeg_network_fetch: bool,
     pub prefer_external_recorder: bool,
     pub master_url_is_single_use: bool,
     pub is_vr: bool,

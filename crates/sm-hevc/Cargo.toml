@@ -1,0 +1,16 @@
+[package]
+name = "sm-hevc"
+version.workspace = true
+edition.workspace = true
+license = "LGPL-2.1-or-later"
+description = "Pure-Rust HEVC (H.265) Main / Main 10 decoder, ported from FFmpeg's libavcodec HEVC decoder"
+
+[dependencies]
+rayon = { version = "1", optional = true }
+
+[dev-dependencies]
+md-5 = "0.10"
+
+[features]
+default = []
+parallel = ["dep:rayon"]

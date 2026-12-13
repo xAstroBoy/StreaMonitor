@@ -14,6 +14,9 @@ tracing.workspace = true
 parking_lot.workspace = true
 url.workspace = true
 image.workspace = true
+# In-process decoding: live view, thumbnails, contact sheets, probing.
+sm-media = { path = "../sm-media" }
+sm-decode = { path = "../sm-decode" }
 # Default segment fetcher: the browser-impersonating client (CDNs reject
 # other TLS fingerprints).
 sm-net.workspace = true

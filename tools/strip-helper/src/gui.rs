@@ -23,6 +23,8 @@ const COL_ORANGE: Color32 = Color32::from_rgb(242, 140, 38);
 const COL_BG: Color32 = Color32::from_rgb(15, 15, 20);
 const COL_BG_PANEL: Color32 = Color32::from_rgb(26, 26, 31);
 const COL_BTN: Color32 = Color32::from_rgb(46, 46, 56);
+const GPU_LABEL: &str = "GPU  (NVENC / QSV / AMF)";
+const CPU_LABEL: &str = "CPU  (OpenH264 / Media Foundation)";
 const COL_BTN_GREEN: Color32 = Color32::from_rgb(38, 115, 38);
 const COL_BTN_RED: Color32 = Color32::from_rgb(140, 31, 31);
 
@@ -254,14 +256,14 @@ impl App {
             ui.checkbox(&mut self.settings.repair_pts, "PTS fix")
                 .on_hover_text("Repair broken PTS in .ts files (slower).\nUncheck to skip for faster processing.");
 
-            // CPU / CUDA toggle
+            // CPU / GPU toggle
             let cuda = self.settings.use_cuda;
-            let btn = egui::Button::new(if cuda { " CUDA " } else { " CPU " })
+            let btn = egui::Button::new(if cuda { " GPU " } else { " CPU " })
                 .fill(if cuda { Color32::from_rgb(38, 128, 38) } else { COL_BTN });
             let resp = ui.add(btn).on_hover_text(format!(
                 "Encoder: {}\nClick to switch to {}.",
-                if cuda { "CUDA (NVENC GPU)" } else { "CPU (libx264/x265)" },
-                if cuda { "CPU" } else { "CUDA" }
+                if cuda { GPU_LABEL } else { CPU_LABEL },
+                if cuda { "CPU" } else { "GPU" }
             ));
             if resp.clicked() {
                 self.settings.use_cuda = !cuda;
@@ -494,24 +496,21 @@ impl App {
              Stream-copy operations (normal concat/remux) are always lossless and unaffected.",
         );
         let before = self.settings.use_cuda;
-        ui.radio_value(&mut self.settings.use_cuda, false, "CPU  (libx264 / libx265)").on_hover_text(
-            "Use software encoding (CPU).\nUniversally compatible, no driver needed.\nSlower but always works.",
+        ui.radio_value(&mut self.settings.use_cuda, false, CPU_LABEL).on_hover_text(
+            "Use software encoding (CPU).\nNo GPU or driver needed.\nSlower but always works.",
         );
-        ui.radio_value(&mut self.settings.use_cuda, true, "CUDA  (NVENC h264/hevc/av1)").on_hover_text(
-            "Use NVIDIA GPU hardware encoding.\nMuch faster, requires an NVIDIA GPU.\nFalls back to CPU if GPU fails.",
+        ui.radio_value(&mut self.settings.use_cuda, true, GPU_LABEL).on_hover_text(
+            "Use hardware encoding: NVIDIA NVENC (with NVDEC decode), then Intel / AMD\nencoders through Media Foundation.\nFalls back to CPU if the GPU fails.",
         );
         if before != self.settings.use_cuda {
             self.engine.cuda.store(self.settings.use_cuda, Ordering::SeqCst);
         }
         ui.label(
-            RichText::new(format!(
-                "Current: {}",
-                if self.settings.use_cuda { "CUDA (NVENC GPU)" } else { "CPU (libx264/x265)" }
-            ))
-            .color(COL_TEXT_DIM),
+            RichText::new(format!("Current: {}", if self.settings.use_cuda { GPU_LABEL } else { CPU_LABEL }))
+                .color(COL_TEXT_DIM),
         );
         ui.label(
-            RichText::new("Tip: You can also toggle this with the CPU/CUDA button in the top bar.").color(COL_TEXT_DIM),
+            RichText::new("Tip: You can also toggle this with the CPU/GPU button in the top bar.").color(COL_TEXT_DIM),
         );
         ui.add_space(6.0);
         ui.label(RichText::new("Concat Strategy").color(COL_ACCENT));
@@ -552,8 +551,6 @@ impl App {
         for (k, v) in [
             ("Settings file:", self.paths.settings_path.to_string_lossy().into_owned()),
             ("To Process:", self.paths.to_process.to_string_lossy().into_owned()),
-            ("FFmpeg:", self.paths.ffmpeg.clone()),
-            ("FFprobe:", self.paths.ffprobe.clone()),
         ] {
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(k).color(COL_TEXT_DIM));
@@ -665,7 +662,6 @@ impl App {
             "Download directory (used as default folder)",
             "Config file path for symlink metadata",
             "Thumbnail settings (if present)",
-            "FFmpeg path overrides (if present)",
         ] {
             ui.label(format!("• {l}"));
         }

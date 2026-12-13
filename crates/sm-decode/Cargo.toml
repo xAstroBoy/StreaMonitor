@@ -1,0 +1,47 @@
+[package]
+name = "sm-decode"
+version.workspace = true
+edition.workspace = true
+# LGPL: links sm-hevc (an FFmpeg port) by default. See LICENSE and NOTICE.
+license = "LGPL-2.1-or-later"
+description = "In-process video decoding for StreaMonitor: thumbnails, contact sheets, live preview frames and media probing without ffmpeg.exe"
+
+[features]
+default = ["sm-hevc"]
+# Pure-Rust HEVC decoder ported from FFmpeg (crates/sm-hevc, LGPL-2.1-or-later).
+# Takes precedence over `hevc` when both are enabled.
+sm-hevc = ["dep:sm-hevc"]
+# Alternative pure-Rust HEVC decoder (nanocodec, BSD-3-Clause). Without either
+# HEVC files have no CPU decoder (NVDEC only).
+hevc = ["dep:nanocodec-hevc", "dep:nanocodec-common"]
+# ffmpeg reference grabs, for the PSNR `compare` example only.
+ffmpeg-reference = ["dep:serde_json"]
+
+[[example]]
+name = "compare"
+required-features = ["ffmpeg-reference"]
+
+[dependencies]
+sm-media = { path = "../sm-media" }
+bytes.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+serde_json = { workspace = true, optional = true }
+image.workspace = true
+# Cisco OpenH264 (BSD-2-Clause), compiled from bundled source into the binary.
+openh264 = { version = "0.9", default-features = false, features = ["source"] }
+openh264-sys2 = { version = "0.9", default-features = false, features = ["source"] }
+sm-hevc = { path = "../sm-hevc", optional = true }
+nanocodec-hevc = { version = "0.13", optional = true }
+nanocodec-common = { version = "0.13", optional = true }
+fast_image_resize = "6"
+# NVDEC: nvcuvid / nvcuda opened at run time (nothing linked).
+libloading = "0.8"
+# Fast JPEG (AVX2) for 30 fps live frames.
+jpeg-encoder = { version = "0.7", features = ["simd"] }
+# Live-view audio: pure-Rust AAC (MPL-2.0).
+symphonia-core = "0.6"
+symphonia-codec-aac = "0.6"
+
+[dev-dependencies]
+tempfile = "3"

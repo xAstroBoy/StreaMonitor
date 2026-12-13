@@ -16,7 +16,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        ffmpeg ca-certificates tzdata \
+        ca-certificates tzdata \
     && rm -rf /var/lib/apt/lists/* \
     && useradd -m -u 1000 sm
 COPY --from=build /usr/local/bin/streamonitor /usr/local/bin/streamonitor

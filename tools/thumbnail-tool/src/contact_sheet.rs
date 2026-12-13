@@ -13,8 +13,8 @@
 //! Until then this module does not depend on `sm-recorder`.
 //!
 //! Port of the C++ `generateContactSheet` with quality improvements:
-//! * frames are decoded by an `ffmpeg` child process and scaled with the
-//!   Lanczos filter (the original used bicubic swscale)
+//! * frames are decoded in-process by `sm-decode` and scaled
+//!   with the Lanczos filter (the original used bicubic swscale)
 //! * black / flat frames and near-duplicates of the previous tile are
 //!   skipped: each tile tries a few candidate timestamps around its slot and
 //!   keeps the first good frame (or the best-scoring one)
@@ -31,9 +31,7 @@
 use crate::font::{char_width, truncate_text, Canvas};
 use crate::media::{self, MediaInfo};
 use anyhow::{anyhow, bail, Context, Result};
-use std::io::Read;
 use std::path::Path;
-use std::process::Stdio;
 
 /// Layout / quality settings. Field defaults match the C++ `ThumbnailConfig`.
 #[derive(Debug, Clone, PartialEq)]
@@ -392,36 +390,13 @@ pub fn jpeg_quality_from_qscale(q: i32) -> u8 {
 
 // ── Frame extraction ────────────────────────────────────────────────
 
-/// Decode the frame at `time` seconds, Lanczos-scaled to `w` x `h`, as
-/// packed RGB24.
-fn grab_frame(video: &Path, stream_index: usize, time: f64, w: i32, h: i32) -> Result<Vec<u8>> {
-    let want = w as usize * h as usize * 3;
-    let mut child = media::command(media::ffmpeg_bin())
-        .args(["-v", "error", "-nostdin", "-ss"])
-        .arg(format!("{time:.3}"))
-        .arg("-i")
-        .arg(video)
-        .arg("-map")
-        .arg(format!("0:{stream_index}"))
-        .args(["-frames:v", "1", "-an", "-sn", "-dn", "-vf"])
-        .arg(format!(
-            "scale={w}:{h}:flags=lanczos+accurate_rnd+full_chroma_int,setsar=1"
-        ))
-        .args(["-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .context("failed to start ffmpeg (is FFmpeg installed and on PATH?)")?;
-    let mut buf = Vec::with_capacity(want);
-    if let Some(mut out) = child.stdout.take() {
-        let _ = out.read_to_end(&mut buf);
-    }
-    let _ = child.wait();
-    if buf.len() < want {
-        bail!("no frame decoded at {}", format_time(time));
-    }
-    buf.truncate(want);
-    Ok(buf)
+/// Decode the frame at `time` seconds (frame-accurate, in-process),
+/// Lanczos-scaled to `w` x `h`, as packed RGB24.
+fn grab_frame(grabber: &mut sm_decode::FrameGrabber, time: f64, w: i32, h: i32) -> Result<Vec<u8>> {
+    let frame = grabber
+        .grab_rgb(time, w.max(1) as u32, h.max(1) as u32, sm_decode::Accuracy::Exact)
+        .map_err(|e| anyhow!("no frame decoded at {}: {e}", format_time(time)))?;
+    Ok(frame.rgb)
 }
 
 // ── Public API ──────────────────────────────────────────────────────
@@ -452,6 +427,7 @@ pub fn contact_sheet(
     if total_frames <= 0 {
         bail!("invalid grid ({}x{})", cfg.columns, cfg.rows);
     }
+    let mut grabber = sm_decode::FrameGrabber::open(video).map_err(|e| anyhow!("cannot decode {}: {e}", video.display()))?;
 
     // 4-5. Layout + composite image
     let l = compute_layout(cfg, src_w, src_h);
@@ -490,7 +466,7 @@ pub fn contact_sheet(
                 }
                 retry_budget -= 1;
             }
-            let Ok(rgb) = grab_frame(video, vstream.index, t, l.thumb_w, l.thumb_h) else {
+            let Ok(rgb) = grab_frame(&mut grabber, t, l.thumb_w, l.thumb_h) else {
                 continue;
             };
             let stats = analyze_frame(&rgb, l.thumb_w as usize, l.thumb_h as usize);
@@ -545,7 +521,7 @@ pub fn contact_sheet(
             if cancel() {
                 bail!("cancelled by user");
             }
-            let Ok(rgb) = grab_frame(video, vstream.index, t, l.thumb_w, l.thumb_h) else {
+            let Ok(rgb) = grab_frame(&mut grabber, t, l.thumb_w, l.thumb_h) else {
                 continue;
             };
             let stats = analyze_frame(&rgb, l.thumb_w as usize, l.thumb_h as usize);

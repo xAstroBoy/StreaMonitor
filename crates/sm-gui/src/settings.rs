@@ -19,7 +19,7 @@ pub enum Tab {
     General,
     Recording,
     Encoding,
-    Ffmpeg,
+    Recorder,
     Network,
     Web,
     Sites,
@@ -30,7 +30,7 @@ pub const TABS: [(Tab, &str); 9] = [
     (Tab::General, "General"),
     (Tab::Recording, "Recording"),
     (Tab::Encoding, "Encoding"),
-    (Tab::Ffmpeg, "FFmpeg"),
+    (Tab::Recorder, "Recorder"),
     (Tab::Network, "Network"),
     (Tab::Web, "Web server"),
     (Tab::Sites, "Sites"),
@@ -41,7 +41,6 @@ pub const TABS: [(Tab, &str); 9] = [
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PathField {
     Downloads,
-    Ffmpeg,
     NM3u8,
     WebStatic,
     Completed,
@@ -156,7 +155,6 @@ pub fn show(ui: &mut Ui, st: &mut SettingsState, sites: &[SiteSummary], rt: &tok
     if let Some((field, p)) = st.picked.lock().take() {
         match field {
             PathField::Downloads => st.draft.downloads_dir = p,
-            PathField::Ffmpeg => st.draft.ffmpeg_path = p,
             PathField::NM3u8 => st.draft.n_m3u8dl_path = p,
             PathField::WebStatic => st.draft.web_static_dir = p,
             PathField::Completed => st.draft.completed_dir = p,
@@ -184,7 +182,7 @@ pub fn show(ui: &mut Ui, st: &mut SettingsState, sites: &[SiteSummary], rt: &tok
             Tab::Recording => recording(ui, st, rt),
             Tab::Notifications => notifications(ui, st),
             Tab::Encoding => encoding(ui, st),
-            Tab::Ffmpeg => ffmpeg(ui, st),
+            Tab::Recorder => recorder_tuning(ui, st),
             Tab::Network => network(ui, st),
             Tab::Web => web(ui, st, rt),
             Tab::Sites => sites_tab(ui, st, sites),
@@ -225,9 +223,6 @@ fn general(ui: &mut Ui, st: &mut SettingsState, rt: &tokio::runtime::Handle) {
     grid("g_paths").show(ui, |ui| {
         row(ui, "Downloads folder", "Where recordings are written");
         path_edit(ui, &picked, rt, PathField::Downloads, &mut c.downloads_dir, true);
-        ui.end_row();
-        row(ui, "FFmpeg", "Path to the ffmpeg executable");
-        path_edit(ui, &picked, rt, PathField::Ffmpeg, &mut c.ffmpeg_path, false);
         ui.end_row();
         row(ui, "N_m3u8DL-RE", "Path to the N_m3u8DL-RE executable");
         path_edit(ui, &picked, rt, PathField::NM3u8, &mut c.n_m3u8dl_path, false);
@@ -340,7 +335,7 @@ fn recording(ui: &mut Ui, st: &mut SettingsState, rt: &tokio::runtime::Handle) {
         row(ui, "Chunk duration", "Used when splitting by duration");
         ui.add(drag(&mut c.chunk_duration_min).range(1..=100_000).suffix(" min"));
         ui.end_row();
-        row(ui, "Segment time", "ffmpeg segment length in seconds, 0 = off");
+        row(ui, "Segment time", "Segment length in seconds, 0 = off");
         ui.add(drag(&mut c.segment_time).range(0..=86_400).suffix(" s"));
         ui.end_row();
         row(
@@ -386,6 +381,22 @@ fn recording(ui: &mut Ui, st: &mut SettingsState, rt: &tokio::runtime::Handle) {
         row(ui, "Sheet rows", "");
         ui.add(drag(&mut c.thumbnail_rows).range(1..=20));
         ui.end_row();
+        row(ui, "Video decoder", "cpu (default); gpu: NVIDIA NVDEC; auto: GPU for the open live view when available, CPU otherwise");
+        let mut dec = match c.video_decoder.to_ascii_lowercase().as_str() {
+            "gpu" => "gpu",
+            "auto" => "auto",
+            _ => "cpu",
+        };
+        let before = dec;
+        egui::ComboBox::from_id_salt("video_decoder").selected_text(dec).width(120.0).show_ui(ui, |ui| {
+            for d in ["cpu", "gpu", "auto"] {
+                ui.selectable_value(&mut dec, d, d);
+            }
+        });
+        if dec != before {
+            c.video_decoder = dec.to_owned();
+        }
+        ui.end_row();
     });
 }
 
@@ -393,7 +404,7 @@ fn encoding(ui: &mut Ui, st: &mut SettingsState) {
     let e = &mut st.draft.encoding;
     theme::section(ui, "Video");
     grid("e_video").show(ui, |ui| {
-        row(ui, "Encoder", "Copy keeps the original stream and costs no CPU");
+        row(ui, "Encoder", "For re-encoding tools. Recording is always a stream copy (no CPU cost).");
         enum_combo(ui, "encoder", &mut e.encoder, &[
             (EncoderType::Copy, "Copy (no re-encode)"),
             (EncoderType::X265, "x265 (HEVC, CPU)"),
@@ -441,8 +452,8 @@ fn encoding(ui: &mut Ui, st: &mut SettingsState) {
     });
 }
 
-fn ffmpeg(ui: &mut Ui, st: &mut SettingsState) {
-    let f = &mut st.draft.ffmpeg;
+fn recorder_tuning(ui: &mut Ui, st: &mut SettingsState) {
+    let f = &mut st.draft.recorder;
     theme::section(ui, "Stream handling");
     ui.label(theme::dim("Stall detection and restart tuning. The defaults suit most connections.").small());
     grid("f_tune").show(ui, |ui| {
@@ -453,12 +464,9 @@ fn ffmpeg(ui: &mut Ui, st: &mut SettingsState) {
                 ui.end_row();
             };
         }
-        int!("Live start segments", "Start this many segments from the live edge", f.live_last_segments, 1..=100, "");
-        int!("Read/write timeout", "", f.rw_timeout_sec, 1..=600, " s");
-        int!("Socket timeout", "", f.socket_timeout_sec, 1..=600, " s");
-        int!("Max reconnect delay", "", f.reconnect_delay_max, 0..=600, " s");
+        int!("Write timeout", "The muxer may stall this long x6 (slow disk) before it is restarted", f.rw_timeout_sec, 1..=600, " s");
         int!("Max restarts", "Per recording before giving up", f.max_restarts, 0..=1000, "");
-        int!("Graceful quit timeout", "", f.graceful_quit_timeout_sec, 0..=600, " s");
+        int!("Close timeout", "Time to finish a file", f.graceful_quit_timeout_sec, 0..=600, " s");
         int!("Startup grace", "No stall checks during this time", f.startup_grace_sec, 0..=600, " s");
         int!("Suspect stall after", "", f.suspect_stall_sec, 1..=3600, " s");
         int!("Stall when time frozen", "", f.stall_same_time_sec, 1..=3600, " s");
@@ -466,20 +474,9 @@ fn ffmpeg(ui: &mut Ui, st: &mut SettingsState) {
         ui.add(drag(&mut f.speed_low_threshold).range(0.0..=1.0).speed(0.01));
         ui.end_row();
         int!("Low speed sustain", "", f.speed_low_sustain_sec, 1..=3600, " s");
-        int!("Max single lag", "", f.max_single_lag_sec, 1..=3600, " s");
-        int!("Playlist probe interval", "", f.playlist_probe_interval_sec, 1..=3600, " s");
-        row(ui, "Probe size", "ffmpeg -probesize");
-        text(ui, &mut f.probe_size, 140.0);
-        ui.end_row();
-        row(ui, "Analyze duration", "ffmpeg -analyzeduration (microseconds)");
-        text(ui, &mut f.analyze_duration, 140.0);
-        ui.end_row();
     });
-    if ui.button("Reset FFmpeg tuning").clicked() {
+    if ui.button("Reset recorder tuning").clicked() {
         *f = Default::default();
-    }
-    if st.draft.ffmpeg_read_rate {
-        ui.label(theme::dim("Input read-rate limiting is on (set by STRMNTR_FFMPEG_READRATE; not a saved setting).").small());
     }
 }
 
@@ -491,12 +488,10 @@ fn every_field_has_a_widget(c: AppConfig) {
     let AppConfig {
         config_dir: _,      // General (read-only)
         downloads_dir: _,   // General
-        ffmpeg_path: _,     // General
         n_m3u8dl_path: _,   // General
         container: _,       // Recording
         resolution: _,      // Recording
         resolution_pref: _, // Recording
-        ffmpeg_read_rate: _, // FFmpeg (read-only, env only)
         segment_time: _,    // Recording
         filename_format: _, // Recording
         folder_format: _,   // Recording
@@ -537,7 +532,7 @@ fn every_field_has_a_widget(c: AppConfig) {
         site_options,       // Sites
         site_vr_defaults,   // Sites
         encoding,           // Encoding
-        ffmpeg,             // FFmpeg
+        recorder,           // Recorder
         site_min_request_interval_ms: _, // Sites
         startup_stagger_ms: _, // Network
         max_concurrent_recordings: _, // Recording
@@ -546,6 +541,7 @@ fn every_field_has_a_widget(c: AppConfig) {
         post_process_command: _, // Recording
         log_dir: _,         // General
         mouflon_keys_url: _, // General
+        video_decoder: _,   // Recording
     } = c;
     for ProxyEntry { url: _, proxy_type: _, rolling: _, enabled: _, name: _ } in proxies {}
     for sm_core::config::NotifyHook { enabled: _, url: _, command: _, events: _ } in notifications {}
@@ -562,11 +558,8 @@ fn every_field_has_a_widget(c: AppConfig) {
         max_height: _,
         threads: _,
     } = encoding;
-    let sm_core::config::FfmpegTuning {
-        live_last_segments: _,
+    let sm_core::config::RecorderTuning {
         rw_timeout_sec: _,
-        socket_timeout_sec: _,
-        reconnect_delay_max: _,
         max_restarts: _,
         graceful_quit_timeout_sec: _,
         startup_grace_sec: _,
@@ -574,11 +567,7 @@ fn every_field_has_a_widget(c: AppConfig) {
         stall_same_time_sec: _,
         speed_low_threshold: _,
         speed_low_sustain_sec: _,
-        max_single_lag_sec: _,
-        playlist_probe_interval_sec: _,
-        probe_size: _,
-        analyze_duration: _,
-    } = ffmpeg;
+    } = recorder;
 }
 
 const PROXY_TYPES: [(ProxyType, &str); 7] = [

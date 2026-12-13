@@ -1,20 +1,16 @@
 //! Post-merge steps run on the final `0.mkv`: contact-sheet thumbnail,
 //! cover-art embedding, VR stereo metadata and the `THUMBNAILED=done` tag.
 //!
-//! The C++ tool used the main project's libav-based `thumbnail_generator`
-//! with in-place EBML edits. Here frames are grabbed (Lanczos-scaled, raw
-//! RGB) and the final JPEG is encoded by `ffmpeg`; the sheet itself — header
-//! bar, grid, per-tile timestamps — is composed in-process with the same
-//! layout and bitmap font as the original. Cover + VR + tag are applied in
-//! one stream-copy remux, then the equirectangular Projection element is
-//! patched in place (FFmpeg cannot add it in a stream copy).
-//!
-//! NOTE: `sm-recorder` is slated to expose `contact_sheet(...)`; when it
-//! lands, [`generate_contact_sheet`] is the single function to delegate.
+//! Frames are grabbed and scaled by `sm-decode`, the sheet (header bar,
+//! grid, per-tile timestamps) is composed in process with the original's
+//! layout and bitmap font, and the JPEG is encoded by `sm-decode`. Cover,
+//! VR stereo/projection metadata and the tag are applied by one Matroska
+//! rewrite in [`crate::mkv_patch`], which copies every cluster verbatim.
 
 use crate::config::{file_name, file_size};
-use crate::ffmpeg::{Ff, PResult, PipeError};
 use crate::font::{char_width, truncate_text, Canvas};
+use crate::media::{Ctx, PResult};
+use sm_decode::{Accuracy, FrameGrabber};
 use std::fs;
 use std::path::Path;
 
@@ -177,26 +173,10 @@ pub fn sheet_timestamps(duration: f64, frames: usize, skip_start: f64) -> Vec<f6
         .collect()
 }
 
-fn sv(items: &[&str]) -> Vec<String> {
-    items.iter().map(|s| s.to_string()).collect()
-}
-
-/// Grab one frame at `t` seconds as raw RGB24, Lanczos-scaled to the tile.
-pub fn frame_grab_cmd(ffmpeg: &str, video: &str, t: f64, w: i32, h: i32, out: &str) -> Vec<String> {
-    let mut c = sv(&[ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-ss"]);
-    c.push(format!("{t:.3}"));
-    c.extend(sv(&["-i", video, "-map", "0:V:0", "-frames:v", "1", "-an", "-sn", "-vf"]));
-    c.push(format!("scale={w}:{h}:flags=lanczos"));
-    c.extend(sv(&["-pix_fmt", "rgb24", "-f", "rawvideo", out]));
-    c
-}
-
-/// Encode the composed RGB24 canvas as the sheet JPEG.
-pub fn encode_sheet_cmd(ffmpeg: &str, raw: &str, w: i32, h: i32, quality: i32, out: &str) -> Vec<String> {
-    let mut c = sv(&[ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-f", "rawvideo", "-pixel_format", "rgb24"]);
-    c.extend(sv(&["-video_size", &format!("{w}x{h}"), "-i", raw, "-frames:v", "1"]));
-    c.extend(sv(&["-pix_fmt", "yuvj420p", "-q:v", &quality.clamp(1, 31).to_string(), "-f", "mjpeg", out]));
-    c
+/// The sheet's MJPEG qscale (1 = best) as a JPEG quality (1 and 2 both map
+/// to the best setting).
+pub fn jpeg_quality(qscale: i32) -> u8 {
+    sm_decode::encode::quality_from_qscale(qscale.clamp(1, 31) as u32)
 }
 
 /// Blit one tile and draw its timestamp strip. `rgb` is None when the frame
@@ -235,88 +215,62 @@ pub fn draw_header(canvas: &mut Canvas, lay: &SheetLayout, text: &str) {
 
 /// Build a contact sheet JPEG for `video`. Returns Ok(true) on success.
 pub fn generate_contact_sheet(
-    ff: &Ff,
+    ctx: &Ctx,
     video: &Path,
     output: &Path,
     cfg: &ThumbnailConfig,
     log: &dyn Fn(&str),
 ) -> PResult<bool> {
     let folder = video.parent().unwrap_or(Path::new("."));
-    let duration = ff.best_duration(video, folder);
-    if ff.stop_requested() {
-        return Err(PipeError::Stop);
-    }
+    let duration = ctx.best_duration(video, folder);
+    ctx.check()?;
     let times = sheet_timestamps(duration, cfg.total_frames(), cfg.skip_start_sec);
     if times.is_empty() {
         log("no duration — skipping contact sheet");
         return Ok(false);
     }
-    let sig = ff.probe_signature(video, folder);
+    let sig = ctx.probe_signature(video, folder);
     let Some(lay) = sheet_layout(cfg, sig.v_w, sig.v_h) else {
         log("invalid video dimensions — skipping contact sheet");
         return Ok(false);
     };
-    let tmp_dir = folder.join(format!(".thumbtmp_{}_{:?}", std::process::id(), std::thread::current().id()).replace(['(', ')'], ""));
-    let _ = fs::remove_dir_all(&tmp_dir);
-    fs::create_dir_all(&tmp_dir)?;
-
-    let result = (|| -> PResult<bool> {
-        let video_s = video.to_string_lossy();
-        let mut canvas = Canvas::new(lay.total_w, lay.total_h);
-        let frame_bytes = lay.thumb_w as usize * lay.thumb_h as usize * 3;
-        let raw = tmp_dir.join("frame.rgb");
-        let mut grabbed = 0usize;
-        for (i, t) in times.iter().enumerate() {
-            let _ = fs::remove_file(&raw);
-            let c = frame_grab_cmd(&ff.ffmpeg, &video_s, *t, lay.thumb_w, lay.thumb_h, &raw.to_string_lossy());
-            let px = match ff.run_ffmpeg(&c, folder, "thumbnail frame", None, 0, None) {
-                Ok(()) => fs::read(&raw).ok().filter(|b| b.len() >= frame_bytes),
-                Err(PipeError::Stop) => return Err(PipeError::Stop),
-                Err(_) => None,
-            };
-            if px.is_some() {
-                grabbed += 1;
-            }
-            draw_tile(&mut canvas, &lay, cfg, i, px.as_deref(), *t);
-        }
-        if grabbed == 0 {
-            log("no frames could be extracted");
-            return Ok(false);
-        }
-        draw_header(
-            &mut canvas,
-            &lay,
-            &header_text(&file_name(video), duration, sig.v_w, sig.v_h, file_size(video)),
-        );
-        let sheet_raw = tmp_dir.join("sheet.rgb");
-        fs::write(&sheet_raw, &canvas.data)?;
-        let c = encode_sheet_cmd(
-            &ff.ffmpeg,
-            &sheet_raw.to_string_lossy(),
-            lay.total_w,
-            lay.total_h,
-            cfg.quality,
-            &output.to_string_lossy(),
-        );
-        ff.run_ffmpeg(&c, folder, "thumbnail encode", None, 0, None)?;
-        log(&format!(
-            "contact sheet {}x{} ({grabbed} frames) -> {}",
-            cfg.columns,
-            cfg.rows,
-            file_name(output)
-        ));
-        Ok(file_size(output) > 0)
-    })();
-    let _ = fs::remove_dir_all(&tmp_dir);
-    match result {
-        Err(PipeError::Stop) => Err(PipeError::Stop),
-        Err(_) if ff.stop_requested() => Err(PipeError::Stop),
+    let mut grabber = match FrameGrabber::open(video) {
+        Ok(g) => g,
         Err(e) => {
             log(&format!("contact sheet failed: {e}"));
-            Ok(false)
+            return Ok(false);
         }
-        ok => ok,
+    };
+    let mut canvas = Canvas::new(lay.total_w, lay.total_h);
+    let frame_bytes = lay.thumb_w as usize * lay.thumb_h as usize * 3;
+    let mut grabbed = 0usize;
+    for (i, t) in times.iter().enumerate() {
+        ctx.check()?;
+        let px = grabber
+            .grab_rgb(*t, lay.thumb_w as u32, lay.thumb_h as u32, Accuracy::Exact)
+            .ok()
+            .map(|f| f.rgb)
+            .filter(|b| b.len() >= frame_bytes);
+        if px.is_some() {
+            grabbed += 1;
+        }
+        draw_tile(&mut canvas, &lay, cfg, i, px.as_deref(), *t);
     }
+    if grabbed == 0 {
+        log("no frames could be extracted");
+        return Ok(false);
+    }
+    draw_header(&mut canvas, &lay, &header_text(&file_name(video), duration, sig.v_w, sig.v_h, file_size(video)));
+    let jpeg = match sm_decode::encode::jpeg_rgb(&canvas.data, lay.total_w as u32, lay.total_h as u32, jpeg_quality(cfg.quality)) {
+        Ok(j) => j,
+        Err(e) => {
+            log(&format!("contact sheet failed: {e}"));
+            return Ok(false);
+        }
+    };
+    fs::write(output, &jpeg)?;
+    log(&format!("contact sheet {}x{} ({grabbed} frames) -> {}", cfg.columns, cfg.rows, file_name(output)));
+    Ok(file_size(output) > 0)
 }
 
 /// What the finalising remux should apply.
@@ -330,79 +284,45 @@ pub struct FinalizeOpts {
     pub processed_tag: bool,
 }
 
-/// Single stream-copy pass adding cover art, VR stereo mode and the
-/// processed tag. Paths are names relative to the working folder.
-pub fn finalize_cmd(ffmpeg: &str, src: &str, dst: &str, o: &FinalizeOpts) -> Vec<String> {
-    let mut c = sv(&[ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-i"]);
-    c.push(format!("./{src}"));
-    match &o.cover {
-        Some(cover) => {
-            // Replace any existing cover: map real video only (V), drop old
-            // attachments, then attach the new image.
-            c.push("-attach".into());
-            c.push(format!("./{cover}"));
-            c.extend(sv(&["-map", "0:V", "-map", "0:a?", "-map", "0:s?"]));
-        }
-        None => c.extend(sv(&["-map", "0"])),
-    }
-    c.extend(sv(&["-c", "copy", "-map_metadata", "0"]));
-    if o.cover.is_some() {
-        c.extend(sv(&[
-            "-metadata:s:t", "mimetype=image/jpeg", "-metadata:s:t", "filename=cover.jpg",
-            "-metadata:s:t", "title=cover",
-        ]));
-    }
-    if o.vr {
-        c.extend(sv(&["-metadata:s:v:0", "stereo_mode=left_right"]));
-        // Spare bytes in the TrackEntry, swapped for the Projection element
-        // by `mkv_patch::set_equirect_projection` after the remux.
-        c.push("-metadata:s:v:0".into());
-        c.push(format!("title={}", crate::mkv_patch::PAD_TITLE));
-    }
-    if o.processed_tag {
-        c.extend(sv(&["-metadata", "THUMBNAILED=done"]));
-    }
-    c.extend(sv(&["-f", "matroska"]));
-    c.push(format!("./{dst}"));
-    c
-}
-
-/// Apply [`FinalizeOpts`] to `folder/name` by remuxing to a temp file and
-/// swapping it in. The original is kept whenever anything looks wrong.
-pub fn finalize_mkv(ff: &Ff, folder: &Path, name: &str, o: &FinalizeOpts, log: &dyn Fn(&str)) -> PResult<bool> {
+/// Apply [`FinalizeOpts`] to `folder/name` by rewriting it to a temp file
+/// and swapping it in. The original is kept whenever anything looks wrong.
+pub fn finalize_mkv(ctx: &Ctx, folder: &Path, name: &str, o: &FinalizeOpts, log: &dyn Fn(&str)) -> PResult<bool> {
     const STAGE: &str = ".stage.mkv";
     let src = folder.join(name);
     let stage = folder.join(STAGE);
     let _ = fs::remove_file(&stage);
     let src_size = file_size(&src);
-    let c = finalize_cmd(&ff.ffmpeg, name, STAGE, o);
-    match ff.run_ffmpeg(&c, folder, "finalize metadata", None, 0, None) {
+    let cover = match &o.cover {
+        Some(c) => match fs::read(folder.join(c)) {
+            Ok(data) => Some(data),
+            Err(e) => {
+                log(&format!("cover {c} unreadable ({e}); file left as is"));
+                return Ok(false);
+            }
+        },
+        None => None,
+    };
+    let edit = crate::mkv_patch::Finalize {
+        cover: cover.as_deref(),
+        vr: o.vr,
+        tag: o.processed_tag.then_some(("THUMBNAILED", "done")),
+    };
+    match crate::mkv_patch::rewrite(&src, &stage, &edit, ctx.stop_flag()) {
         Ok(()) => {}
-        Err(PipeError::Stop) => {
-            let _ = fs::remove_file(&stage);
-            return Err(PipeError::Stop);
-        }
         Err(e) => {
             let _ = fs::remove_file(&stage);
-            log(&format!("metadata remux failed, file left as is: {e}"));
+            ctx.check()?;
+            log(&format!("metadata rewrite failed, file left as is: {e}"));
             return Ok(false);
         }
     }
     let out_size = file_size(&stage);
     if out_size <= 0 || (src_size > 0 && (out_size as f64) < src_size as f64 * 0.90) {
         let _ = fs::remove_file(&stage);
-        log("metadata remux produced a short file — keeping original");
+        log("metadata rewrite produced a short file — keeping original");
         return Ok(false);
     }
-    let mut projection = false;
-    if o.vr {
-        use crate::mkv_patch::{set_equirect_projection, PatchOutcome};
-        match set_equirect_projection(&stage) {
-            Ok(PatchOutcome::Patched | PatchOutcome::AlreadyPresent) => projection = true,
-            Ok(other) => log(&format!("VR projection not written ({other:?}); stereo mode only")),
-            Err(e) => log(&format!("VR projection not written ({e}); stereo mode only")),
-        }
-    }
+    let projection = o.vr;
     if let Err(e) = fs::rename(&stage, &src) {
         let _ = fs::remove_file(&stage);
         log(&format!("could not replace {name}: {e}"));
@@ -559,46 +479,61 @@ mod tests {
     }
 
     #[test]
-    fn sheet_commands() {
-        let g = frame_grab_cmd("ffmpeg", "0.mkv", 12.3456, 315, 177, "frame.rgb").join(" ");
-        assert_eq!(
-            g,
-            "ffmpeg -y -hide_banner -loglevel error -ss 12.346 -i 0.mkv -map 0:V:0 -frames:v 1 -an -sn -vf scale=315:177:flags=lanczos -pix_fmt rgb24 -f rawvideo frame.rgb"
-        );
-        let t = encode_sheet_cmd("ffmpeg", "sheet.rgb", 1280, 808, 1, "0.thumb.jpg").join(" ");
-        assert_eq!(
-            t,
-            "ffmpeg -y -hide_banner -loglevel error -f rawvideo -pixel_format rgb24 -video_size 1280x808 -i sheet.rgb -frames:v 1 -pix_fmt yuvj420p -q:v 1 -f mjpeg 0.thumb.jpg"
-        );
+    fn jpeg_quality_mapping() {
+        assert_eq!(jpeg_quality(1), 95);
+        assert_eq!(jpeg_quality(2), 95);
+        assert!(jpeg_quality(10) < jpeg_quality(3));
+        assert_eq!(jpeg_quality(99), jpeg_quality(31));
     }
 
     #[test]
-    fn finalize_command_variants() {
-        let full = finalize_cmd(
-            "ffmpeg",
-            "0.mkv",
-            ".stage.mkv",
-            &FinalizeOpts { cover: Some("0.thumb.jpg".into()), vr: true, processed_tag: true },
-        )
-        .join(" ");
-        assert_eq!(
-            full,
-            format!(
-                "ffmpeg -y -hide_banner -loglevel error -i ./0.mkv -attach ./0.thumb.jpg -map 0:V -map 0:a? -map 0:s? -c copy -map_metadata 0 -metadata:s:t mimetype=image/jpeg -metadata:s:t filename=cover.jpg -metadata:s:t title=cover -metadata:s:v:0 stereo_mode=left_right -metadata:s:v:0 title={} -metadata THUMBNAILED=done -f matroska ./.stage.mkv",
-                crate::mkv_patch::PAD_TITLE
-            )
-        );
-        let tag_only = finalize_cmd(
-            "ffmpeg",
-            "0.mkv",
-            ".stage.mkv",
-            &FinalizeOpts { cover: None, vr: false, processed_tag: true },
-        )
-        .join(" ");
-        assert_eq!(
-            tag_only,
-            "ffmpeg -y -hide_banner -loglevel error -i ./0.mkv -map 0 -c copy -map_metadata 0 -metadata THUMBNAILED=done -f matroska ./.stage.mkv"
-        );
+    fn contact_sheet_and_finalize_natively() {
+        let d = crate::testmedia::dir("post");
+        let video = d.join("0.mkv");
+        crate::testmedia::write_mkv(&video, 4.0, 25, true);
+        let before = sm_decode::probe(&video).unwrap();
+        let ctx = Ctx::new();
+        let cfg = ThumbnailConfig { width: 200, columns: 2, rows: 2, ..Default::default() };
+        let logs = std::sync::Mutex::new(Vec::<String>::new());
+        let log = |m: &str| logs.lock().unwrap().push(m.to_string());
+        let thumb = d.join("0.thumb.jpg");
+        assert!(generate_contact_sheet(&ctx, &video, &thumb, &cfg, &log).unwrap());
+        let jpg = fs::read(&thumb).unwrap();
+        assert_eq!(&jpg[..2], &[0xFF, 0xD8]);
+
+        let o = FinalizeOpts { cover: Some("0.thumb.jpg".into()), vr: true, processed_tag: true };
+        assert!(finalize_mkv(&ctx, &d, "0.mkv", &o, &log).unwrap());
+        let after = sm_decode::probe(&video).unwrap();
+        assert!((after.duration.unwrap_or(0.0) - before.duration.unwrap_or(-1.0)).abs() < 0.05);
+        assert!(after.tags.iter().any(|(k, v)| k == "THUMBNAILED" && v == "done"), "{:?}", after.tags);
+        let v = after.streams.iter().find(|s| s.codec_type == "video" && !s.attached_pic).unwrap();
+        assert!(v.stereo3d && v.spherical);
+        assert!(after.streams.iter().any(|s| s.attached_pic));
+        // Every packet survived the rewrite.
+        let count = |p: &Path| {
+            let mut r = crate::media::open_reader(p).unwrap();
+            let mut n = 0;
+            while crate::media::next_packet(r.as_mut()).is_some() {
+                n += 1;
+            }
+            n
+        };
+        let copy = d.join("ref.mkv");
+        crate::testmedia::write_mkv(&copy, 4.0, 25, true);
+        assert_eq!(count(&video), count(&copy));
+
+        // Finalising again replaces the cover instead of stacking a second.
+        assert!(finalize_mkv(&ctx, &d, "0.mkv", &o, &log).unwrap());
+        let bytes = fs::read(&video).unwrap();
+        assert_eq!(bytes.windows(9).filter(|w| *w == b"cover.jpg").count(), 1);
+
+        // A damaged file is left untouched.
+        let bad = d.join("bad.mkv");
+        fs::write(&bad, b"\x1A\x45\xDF\xA3garbage").unwrap();
+        assert!(!finalize_mkv(&ctx, &d, "bad.mkv", &FinalizeOpts { processed_tag: true, ..Default::default() }, &log).unwrap());
+        assert_eq!(fs::read(&bad).unwrap(), b"\x1A\x45\xDF\xA3garbage");
+        assert!(!generate_contact_sheet(&ctx, &bad, &d.join("bad.jpg"), &cfg, &log).unwrap());
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]

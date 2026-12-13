@@ -2,21 +2,30 @@
 //!
 //! Rust port of `tools/StripHelper` (C++ / Dear ImGui / libav). Same CLI
 //! flags, same `settings.json` next to the executable, same Explorer
-//! context-menu registry entries. FFmpeg work is done through `ffmpeg` /
-//! `ffprobe` child processes.
+//! context-menu registry entries. All media work runs in process: demux and
+//! mux through `sm-media`, decode through `sm-decode`, encode through NVENC,
+//! Media Foundation or OpenH264 (see `enc`), with no external tools.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod audio;
+mod avout;
 mod cli;
-mod cmd;
 mod config;
+mod enc;
 mod engine;
-mod ffmpeg;
+mod filters;
 mod font;
+mod media;
+#[cfg(test)]
+mod testmedia;
 mod gui;
 mod mkv_patch;
 mod pipeline;
+mod plan;
 mod post;
+mod remux;
 mod shell;
+mod transcode;
 mod symlink;
 mod validate;
 

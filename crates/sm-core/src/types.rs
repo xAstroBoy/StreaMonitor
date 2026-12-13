@@ -304,13 +304,12 @@ pub enum EncoderType {
     NvencH264,
 }
 impl EncoderType {
-    pub fn ffmpeg_name(self) -> Option<&'static str> {
+    /// Video codec the encoder produces (`None`: stream copy).
+    pub fn codec_name(self) -> Option<&'static str> {
         match self {
             Self::Copy => None,
-            Self::X265 => Some("libx265"),
-            Self::X264 => Some("libx264"),
-            Self::NvencHevc => Some("hevc_nvenc"),
-            Self::NvencH264 => Some("h264_nvenc"),
+            Self::X265 | Self::NvencHevc => Some("hevc"),
+            Self::X264 | Self::NvencH264 => Some("h264"),
         }
     }
 }

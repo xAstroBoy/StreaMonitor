@@ -2,7 +2,9 @@
 name = "strip-helper"
 version.workspace = true
 edition.workspace = true
-description = "StripHelper - remux & merge pipeline for StreaMonitor recordings"
+description = "StripHelper - native remux & merge pipeline for StreaMonitor recordings"
+# Contains LGPL-2.1+ ported code; see NOTICE.
+license = "LGPL-2.1-or-later"
 
 [[bin]]
 name = "StripHelper"
@@ -11,9 +13,31 @@ path = "src/main.rs"
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
+bytes.workspace = true
 eframe = "0.34"
 rfd = "0.15"
+# Demux / mux / timestamp repair and decoding: the workspace's own crates.
+sm-media = { path = "../../crates/sm-media" }
+sm-decode = { path = "../../crates/sm-decode" }
+# Software H.264 encoder (Cisco OpenH264, same build as sm-decode's decoder).
+openh264 = { version = "0.9", default-features = false, features = ["source"] }
+fast_image_resize = "6"
+# Audio: pure-Rust AAC decode, resampling and AAC-LC encode.
+symphonia-core = "0.6"
+symphonia-codec-aac = "0.6"
+rubato = "5"
+oxideav-aac = "0.2"
+# NVENC / NVDEC / CUDA are loaded at run time; nothing is linked.
+libloading = "0.8"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.52"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console"] }
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Ole",
+    "Win32_System_Variant",
+] }

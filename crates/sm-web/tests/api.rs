@@ -315,9 +315,10 @@ async fn read_routes_keep_the_old_shapes() {
     for k in ["webEnabled", "debug", "enablePreviewCapture", "stripchatCookiesSet"] {
         assert!(v[k].is_boolean(), "config.{k}");
     }
-    assert!(v["ffmpegTuning"]["maxRestarts"].is_number() && v["encoding"]["crf"].is_number() && v["siteOptions"].is_object());
+    assert!(v["encoding"]["crf"].is_number() && v["siteOptions"].is_object());
     // and the app_config.json keys for the new settings page
-    assert!(v["downloads_dir"].is_string() && v["ffmpeg"]["max_restarts"].is_number() && v["web_port"].is_number());
+    assert!(v["downloads_dir"].is_string() && v["recorder"]["max_restarts"].is_number() && v["web_port"].is_number());
+    assert!(v.get("ffmpegTuning").is_none() && v.get("ffmpeg").is_none(), "old names are only read");
     // the password never leaves the server
     assert_eq!(v["web_password"], "");
     assert_eq!(v["web_password_set"], true);
@@ -325,7 +326,7 @@ async fn read_routes_keep_the_old_shapes() {
     // the settings editor asks for the app_config.json keys alone
     let (_, v) = s.get("/api/config?native=1").await;
     assert!(v["downloads_dir"].is_string() && v["web_password_set"] == true);
-    assert!(v.get("downloadsDir").is_none() && v.get("ffmpegTuning").is_none() && v.get("proxyCount").is_none());
+    assert!(v.get("downloadsDir").is_none() && v.get("siteOptions").is_none() && v.get("proxyCount").is_none());
 
     let (st, v) = s.get("/api/groups").await;
     assert_eq!(st, 200);
@@ -508,11 +509,11 @@ async fn group_actions() {
 async fn settings_import_and_shutdown() {
     let s = start().await;
 
-    // app_config.json keys, partial
+    // app_config.json keys, partial ("ffmpeg": the old name of "recorder", still read)
     let (st, v) = s.send(Method::PUT, "/api/config", Some(json!({ "resolution": 720, "ffmpeg": { "max_restarts": 3 }, "site_options": { "CB": { "enabled": false, "quality": 480 } } }))).await;
     assert_eq!((st, v["success"].as_bool()), (StatusCode::OK, Some(true)), "{v}");
     let c = s.ctl.config();
-    assert_eq!((c.resolution, c.ffmpeg.max_restarts, c.ffmpeg.rw_timeout_sec), (720, 3, 5));
+    assert_eq!((c.resolution, c.recorder.max_restarts, c.recorder.rw_timeout_sec), (720, 3, 5));
     assert!(!c.site_options["CB"].enabled && c.site_options["CB"].quality == 480);
     assert_eq!(c.web_password, "admin", "an absent password stays");
     assert_eq!(c.config_dir, s.dir.path().join("cfg"), "config_dir is not a setting");
@@ -535,7 +536,7 @@ async fn settings_import_and_shutdown() {
     assert_eq!((c.resolution, c.debug, c.http_timeout_sec, c.user_agent.as_str()), (1080, true, 12, "UA/1"));
     assert_eq!(c.container, sm_core::ContainerFormat::Mp4);
     assert_eq!((c.chunk_size_mb, c.recording_mode), (50, 2), "clamped like the C++ server");
-    assert_eq!((c.ffmpeg.max_restarts, c.encoding.crf), (4, 20));
+    assert_eq!((c.recorder.max_restarts, c.encoding.crf), (4, 20));
     assert_eq!(c.encoding.encoder, sm_core::EncoderType::X264);
     assert_eq!(c.proxies.len(), 2);
     assert_eq!((c.proxies[0].url.as_str(), c.proxies[0].enabled, c.proxies[1].enabled, c.proxies[1].name.as_str()), ("http://one:1", true, false, "two"));
@@ -991,7 +992,8 @@ async fn recording_files() {
     assert!(v["error"].as_str().unwrap().contains("at least two"));
     assert_eq!(s.get("/api/files/jobs/nope").await.0, 404);
 
-    // a merge job runs and reports (ffmpeg is "missing" here, so it fails cleanly)
+    // a merge job runs and reports (the files are not real video, so it fails cleanly);
+    // the retired "ffmpeg_path" key of older clients is still accepted and ignored
     write("orphan", "y.mkv", 2000);
     assert_eq!(s.send(Method::PUT, "/api/config", Some(json!({ "ffmpeg_path": "no-such-ffmpeg-binary" }))).await.0, 200);
     let (st, v) = s.post("/api/files/merge", json!({ "root": root, "folder": "orphan", "files": ["x.mkv", "y.mkv"], "output": "joined" })).await;
@@ -1008,7 +1010,7 @@ async fn recording_files() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert_eq!(last["state"], "failed", "{last}");
-    assert!(last["message"].as_str().unwrap().contains("Could not start ffmpeg"), "{last}");
+    assert!(last["message"].as_str().unwrap().contains("Merge failed"), "{last}");
     assert!(last["finishedAt"].as_i64().unwrap() > 0);
     assert!(!dl.join("orphan").join("joined.mkv").exists(), "no half-written output");
     assert!(std::fs::read_dir(dl.join("orphan")).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().starts_with(".merge-")), "list file removed");

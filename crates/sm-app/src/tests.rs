@@ -30,7 +30,6 @@ const FAKE: SiteInfo = SiteInfo {
     name: "Fake",
     slug: "FK",
     color: 0x112233,
-    allow_ffmpeg_network_fetch: true,
     prefer_external_recorder: false,
     master_url_is_single_use: false,
     is_vr: false,
@@ -1515,12 +1514,17 @@ async fn move_to_unprocessed_leaves_the_running_recording() {
     assert!(all.message.contains("ghost [XX]: moved (orphan)"), "{}", all.message);
     assert_eq!(std::fs::read(unprocessed.join(name_of(&folder_b)).join("a.mkv")).unwrap(), b"b");
     assert_eq!(std::fs::read(unprocessed.join("ghost [XX]").join("Mobile").join("x.mkv")).unwrap(), b"ghost");
+    // "Move all" opened a new batch: the earlier move is now `unprocessed 2`
+    let older = r.dir.join("unprocessed 2").join(name_of(&folder_a));
+    assert_eq!(std::fs::read(older.join("old.mkv")).unwrap(), b"old");
+    assert!(!unprocessed.join(name_of(&folder_a)).exists());
     assert!(!folder_b.exists() && !downloads.join("ghost [XX]").exists() && !downloads.join("empty").exists());
     assert!(folder_a.join("1.mkv").is_file(), "still being recorded");
     assert_eq!(r.recorder.cancelled.load(Ordering::SeqCst), 0);
 
     let ctl = r.manager.control();
     assert_eq!(ctl.move_to_unprocessed(None, None).await.unwrap(), "No files to move");
+    assert!(!r.dir.join("unprocessed 3").exists(), "no batch is opened when nothing moves");
 
     // Once the recording is over its file moves like any other
     ctl.stop_bot("mv_a", "FK").await.unwrap();

@@ -18,8 +18,9 @@ Grab a build from the [Releases](https://github.com/xAstroBoy/StreaMonitor/relea
 | Linux | `StreaMonitor-Linux-x64.tar.gz` | headless `streamonitor` (console + web dashboard) |
 | Docker | `ghcr.io/xastroboy/streamonitor` | headless, see below |
 
-**FFmpeg is required.** Put `ffmpeg.exe` and `ffprobe.exe` next to
-`StreaMonitor.exe` (or anywhere on `PATH`, or set `ffmpeg_path` in the settings).
+**No FFmpeg needed.** StreaMonitor records, joins and repairs recordings and
+makes previews in-process (pure Rust demuxers and Matroska/MP4/MPEG-TS
+muxers). An `ffmpeg_path` left in an older `app_config.json` is ignored.
 
 ## Running
 
@@ -100,7 +101,8 @@ The web dashboard (Svelte) is prebuilt into `crates/sm-web/ui`. To change it:
 | `sm-core` | shared types, settings, site/recorder/control contracts |
 | `sm-net` | HTTP client (browser impersonation), proxy pool, HLS parser, Mouflon |
 | `sm-sites` | one plugin per site |
-| `sm-recorder` | HLS recorder (FFmpeg muxer), previews, contact sheets |
+| `sm-media` | TS/fMP4/MKV demuxers, timestamp repair, MKV/MP4/TS muxers, file join |
+| `sm-recorder` | HLS recorder (native muxer), previews, contact sheets |
 | `sm-app` | bot loop, manager, groups, notifications, CLI |
 | `sm-web` | web server and dashboard |
 | `sm-gui` | desktop app (egui) |

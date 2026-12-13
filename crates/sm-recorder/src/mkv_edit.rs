@@ -600,6 +600,22 @@ pub fn set_cover_art(path: &Path, jpeg: &[u8]) -> io::Result<()> {
     mkv.store(ID_ATTACHMENTS, old, &att)
 }
 
+/// Copy the Attachments (cover art) and Tags of `src` into `dst`,
+/// replacing what `dst` has of them. Both must be Matroska files.
+pub fn copy_attachments_and_tags(src: &Path, dst: &Path) -> io::Result<()> {
+    let mut s = Mkv::open(src, false)?;
+    let mut d = Mkv::open(dst, true)?;
+    for id in [ID_ATTACHMENTS, ID_TAGS] {
+        let (found, node) = s.load(id)?;
+        if found.is_none() || node.children.is_empty() {
+            continue;
+        }
+        let (old, _) = d.load(id)?;
+        d.store(id, old, &node)?;
+    }
+    Ok(())
+}
+
 /// True when the file carries an image attachment.
 pub fn has_cover_art(path: &Path) -> io::Result<bool> {
     let mut mkv = Mkv::open(path, false)?;

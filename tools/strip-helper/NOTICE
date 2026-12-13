@@ -1,0 +1,57 @@
+StripHelper
+===========
+
+StripHelper is distributed under the GNU Lesser General Public License,
+version 2.1 or (at your option) any later version. The full text is in
+LICENSE. The rest of the StreaMonitor workspace keeps its own license.
+
+StripHelper does no media work through external programs. It contains
+logic ported from FFmpeg (https://ffmpeg.org), which is licensed under the
+LGPL-2.1-or-later. Only LGPL parts of FFmpeg were used; nothing comes from
+its GPL-only components (libpostproc, the GPL filters, or the x264/x265
+wrappers). Each file with ported logic names its FFmpeg source in its header:
+
+  src/enc/nvenc.rs   libavcodec/nvenc.c, nvenc_h264.c, nvenc_hevc.c
+                     (preset/tuning, rate control and GOP setup, the
+                     encoder option defaults)
+  src/filters.rs     libavfilter/vf_fps.c (CFR duplicate/drop, rounding
+                     "near"), libavfilter/scale_eval.c and vf_scale.c
+                     (fit-within dimensions), libavfilter/vf_pad.c
+                     (centred padding), libswscale (full to limited
+                     range conversion)
+  src/audio.rs       libswresample/swresample.c (timestamp following with
+                     hard compensation, as used by aresample=async) and its
+                     default downmix matrix
+
+FFmpeg is copyright (c) the FFmpeg developers. See
+https://ffmpeg.org/legal.html.
+
+Third-party components linked into StripHelper
+----------------------------------------------
+
+  NVIDIA Video Codec SDK interfaces (nvEncodeAPI.h, cuviddec.h, nvcuvid.h):
+    the structure layouts and constants in src/enc/nvenc.rs, src/enc/cuda.rs
+    and src/enc/nvdec.rs follow these headers, which NVIDIA publishes under
+    the MIT license. The NVIDIA driver libraries are loaded at run time and
+    are not distributed.
+
+  OpenH264 (the `openh264` crate, which builds Cisco's source):
+    BSD-2-Clause. Copyright (c) 2013, Cisco Systems.
+
+  oxideav-aac (pure-Rust AAC-LC encoder): MIT.
+
+  symphonia (AAC decoding): MPL-2.0.
+
+  rubato (sample-rate conversion): MIT OR Apache-2.0.
+
+  fast_image_resize (scaling): MIT OR Apache-2.0.
+
+  windows (Media Foundation bindings, Windows only): MIT OR Apache-2.0.
+
+  libloading: ISC.
+
+  sm-media and sm-decode (StreaMonitor workspace crates): see their own
+  manifests.
+
+The license texts of the Rust crates ship with their sources in the cargo
+registry; `cargo about` or `cargo license` lists them for a release.

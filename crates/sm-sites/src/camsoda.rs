@@ -16,10 +16,9 @@ pub struct CamSoda {
 }
 
 impl CamSoda {
-    /// The CDN answers 403 to FFmpeg's TLS handshake and to Range
-    /// requests, so only the plugin's client may fetch the stream.
-    pub const INFO: SiteInfo =
-        SiteInfo { allow_ffmpeg_network_fetch: false, ..site_info("CamSoda", "CS", 0x3B78FF) };
+    /// The CDN answers 403 to non-browser TLS handshakes and to Range
+    /// requests; the stream is fetched with the plugin's client.
+    pub const INFO: SiteInfo = site_info("CamSoda", "CS", 0x3B78FF);
 
     pub fn new(username: &str, ctx: &SiteContext) -> Self {
         Self {

@@ -424,7 +424,7 @@ pub fn video_item_xml(v: &VideoItem) -> String {
     // The recording's own date (so SKYBOX shows a real date, not blank/grey).
     didl.push_str(&format!("<dc:date>{}</dc:date>", v.date.format("%Y-%m-%dT%H:%M:%S")));
     // Always advertise a thumbnail URL; /thumb resolves it lazily (embedded cover,
-    // sidecar, movie poster, or an ffmpeg frame).
+    // sidecar, movie poster, or a decoded frame).
     // ?r= bumps when poster logic changes, so SKYBOX drops thumbnails it cached from older (wrong) lookups.
     let thumb = esc(&format!("{}/thumb/{}?r=2", v.base_url, v.id));
     didl.push_str(&format!(r#"<upnp:albumArtURI dlna:profileID="JPEG_TN">{thumb}</upnp:albumArtURI>"#));

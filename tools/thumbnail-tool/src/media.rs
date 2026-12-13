@@ -1,24 +1,26 @@
 //! Video container operations — the Rust counterpart of the C++
 //! `utils/thumbnail_generator` (non-contact-sheet half) and `utils/mkv_edit`.
 //!
-//! The original linked libavformat and patched EBML in place. This port
-//! drives `ffprobe` / `ffmpeg` child processes instead:
+//! The original linked libavformat and patched EBML in place. This port:
 //!
-//! * probing (cover art, THUMBNAILED tag, duration, streams) -> one `ffprobe` call
-//! * timestamp check -> `ffprobe` over the first 5000 packets
-//! * remux / timestamp repair -> `ffmpeg -c copy` to a temp file, validated
-//!   and swapped in with a rollback copy (same safety rules as the original)
-//! * cover art / VR stereo mode / THUMBNAILED tag -> all requested edits are
-//!   batched into ONE pass: in place via `mkvpropedit` when it is installed,
-//!   otherwise a single stream-copy remux with `ffmpeg`.
+//! * probing (cover art, THUMBNAILED tag, duration, streams) -> `sm-decode`,
+//!   in-process (no ffprobe)
+//! * timestamp check -> `sm-decode` packet scan over the first 5000 packets
+//! * remux / timestamp repair -> sm-media stream copy to a temp file,
+//!   validated and swapped in with a rollback copy (`sm_recorder::media`)
+//! * cover art / VR stereo mode / THUMBNAILED tag -> EBML edits in place
+//!   (`sm_recorder::mkv_edit`)
+//!
+//! No external tool (ffmpeg, ffprobe, mkvpropedit) is used.
 
-use anyhow::{anyhow, Context, Result};
+#[cfg(test)]
+use anyhow::Context;
+use anyhow::{anyhow, Result};
+#[cfg(test)]
 use serde_json::Value;
 use std::collections::HashMap;
-use std::ffi::OsStr;
-use std::io::{BufRead, BufReader, Read};
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 pub type Log<'a> = &'a dyn Fn(&str);
 pub type Cancel<'a> = &'a dyn Fn() -> bool;
@@ -26,79 +28,6 @@ pub type Progress<'a> = &'a dyn Fn(i64);
 
 pub const PROCESSED_TAG: &str = "THUMBNAILED";
 pub const PROCESSED_VALUE: &str = "done";
-
-// ── Tool discovery / process helpers ────────────────────────────────
-
-fn find_tool(name: &str, env_var: &str) -> PathBuf {
-    if let Some(p) = std::env::var_os(env_var) {
-        if !p.is_empty() {
-            return PathBuf::from(p);
-        }
-    }
-    let file = if cfg!(windows) {
-        format!("{name}.exe")
-    } else {
-        name.to_string()
-    };
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let cand = dir.join(&file);
-            if cand.is_file() {
-                return cand;
-            }
-        }
-    }
-    PathBuf::from(name)
-}
-
-pub fn ffmpeg_bin() -> PathBuf {
-    find_tool("ffmpeg", "FFMPEG_PATH")
-}
-
-pub fn ffprobe_bin() -> PathBuf {
-    find_tool("ffprobe", "FFPROBE_PATH")
-}
-
-/// `mkvpropedit` if it can be found (env, next to the exe, PATH, or the
-/// default MKVToolNix install dir). Result is cached.
-pub fn mkvpropedit_bin() -> Option<PathBuf> {
-    static CACHE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
-    CACHE
-        .get_or_init(|| {
-            let mut cands = vec![find_tool("mkvpropedit", "MKVPROPEDIT_PATH")];
-            if cfg!(windows) {
-                cands.push(PathBuf::from(
-                    "C:\\Program Files\\MKVToolNix\\mkvpropedit.exe",
-                ));
-            }
-            cands.into_iter().find(|c| {
-                command(c)
-                    .arg("--version")
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status()
-                    .map(|s| s.success())
-                    .unwrap_or(false)
-            })
-        })
-        .clone()
-}
-
-/// A `Command` that never pops up a console window and has no stdin.
-pub fn command(bin: impl AsRef<OsStr>) -> Command {
-    let mut c = Command::new(bin);
-    c.stdin(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-    c
-}
-
-fn last_line(s: &str) -> &str {
-    s.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim()
-}
 
 // ── Probing ─────────────────────────────────────────────────────────
 
@@ -129,7 +58,11 @@ pub struct MediaInfo {
     pub streams: Vec<StreamInfo>,
 }
 
+// ffprobe JSON parsing: probing is in-process now; tests still build
+// `MediaInfo` fixtures from ffprobe-style JSON.
+
 /// Parse "30000/1001" / "25/1" / "29.97" into frames per second.
+#[cfg(test)]
 pub fn parse_rate(s: &str) -> f64 {
     if let Some((n, d)) = s.split_once('/') {
         let n: f64 = n.trim().parse().unwrap_or(0.0);
@@ -144,6 +77,7 @@ pub fn parse_rate(s: &str) -> f64 {
     }
 }
 
+#[cfg(test)]
 fn num_field(v: &Value, key: &str) -> f64 {
     match v.get(key) {
         Some(Value::String(s)) => s.parse().unwrap_or(0.0),
@@ -152,6 +86,7 @@ fn num_field(v: &Value, key: &str) -> f64 {
     }
 }
 
+#[cfg(test)]
 fn tags_of(v: &Value) -> HashMap<String, String> {
     let mut out = HashMap::new();
     if let Some(obj) = v.get("tags").and_then(|t| t.as_object()) {
@@ -164,6 +99,7 @@ fn tags_of(v: &Value) -> HashMap<String, String> {
     out
 }
 
+#[cfg(test)]
 impl MediaInfo {
     /// Parse `ffprobe -print_format json -show_format -show_streams` output.
     pub fn parse_json(text: &str) -> Result<Self> {
@@ -224,7 +160,9 @@ impl MediaInfo {
         }
         Ok(info)
     }
+}
 
+impl MediaInfo {
     /// First real (non cover-art) video stream.
     pub fn video(&self) -> Option<&StreamInfo> {
         self.streams
@@ -260,21 +198,41 @@ impl MediaInfo {
     }
 }
 
-pub fn probe(path: &Path) -> Result<MediaInfo> {
-    let out = command(ffprobe_bin())
-        .args(["-v", "error", "-print_format", "json", "-show_format", "-show_streams"])
-        .arg(path)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .context("failed to run ffprobe (is FFmpeg installed and on PATH?)")?;
-    if !out.status.success() {
-        return Err(anyhow!(
-            "ffprobe failed: {}",
-            last_line(&String::from_utf8_lossy(&out.stderr))
-        ));
+impl MediaInfo {
+    /// From the in-process probe (same stream numbering and fields ffprobe
+    /// gave; tag keys lower-cased).
+    pub fn from_probe(p: &sm_decode::MediaProbe) -> Self {
+        let lower = |tags: &[(String, String)]| tags.iter().map(|(k, v)| (k.to_lowercase(), v.clone())).collect::<HashMap<_, _>>();
+        MediaInfo {
+            format_name: p.format_name.clone(),
+            duration: p.duration.filter(|d| d.is_finite() && *d > 0.0).unwrap_or(0.0),
+            size: p.size,
+            bit_rate: p.bit_rate,
+            tags: lower(&p.tags),
+            streams: p
+                .streams
+                .iter()
+                .map(|s| StreamInfo {
+                    index: s.index,
+                    codec_type: s.codec_type.clone(),
+                    codec_name: s.codec_name.clone(),
+                    width: s.width as i32,
+                    height: s.height as i32,
+                    fps: s.fps,
+                    attached_pic: s.attached_pic,
+                    tags: lower(&s.tags),
+                    has_stereo3d: s.stereo3d,
+                    has_spherical: s.spherical,
+                })
+                .collect(),
+        }
     }
-    MediaInfo::parse_json(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Probe a file in-process (no ffprobe).
+pub fn probe(path: &Path) -> Result<MediaInfo> {
+    let p = sm_decode::probe(path).map_err(|e| anyhow!("cannot read {}: {e}", path.display()))?;
+    Ok(MediaInfo::from_probe(&p))
 }
 
 /// Check the first 4 bytes for the EBML magic — true only for real Matroska.
@@ -342,39 +300,12 @@ pub struct DtsJump {
     pub gap_sec: f64,
 }
 
-/// Scan `ffprobe -show_entries packet=stream_index,dts_time -of csv=p=0`
-/// output for a backward DTS step or a forward gap of more than 10 s
-/// within one stream (same rule as the original `hasTimestampIssues`).
-pub fn find_dts_jump(csv: &str, max_packets: usize) -> Option<DtsJump> {
-    let mut last: HashMap<usize, f64> = HashMap::new();
-    let mut count = 0usize;
-    for line in csv.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let mut parts = line.split(',');
-        let si = parts.next().and_then(|s| s.trim().parse::<usize>().ok());
-        let dts = parts.next().and_then(|s| s.trim().parse::<f64>().ok());
-        if let (Some(si), Some(dts)) = (si, dts) {
-            if let Some(&prev) = last.get(&si) {
-                let diff = dts - prev;
-                if diff < 0.0 || diff > 10.0 {
-                    return Some(DtsJump {
-                        packet: count,
-                        stream: si,
-                        gap_sec: diff,
-                    });
-                }
-            }
-            last.insert(si, dts);
-        }
-        count += 1;
-        if count >= max_packets {
-            break;
-        }
-    }
-    None
+/// A step backwards or a forward gap of more than 10 s within one stream
+/// over the scanned packets (the original `hasTimestampIssues` rule).
+/// Times are presentation times, so B-frame reordering of up to 0.5 s is
+/// allowed.
+pub fn find_dts_jump(packets: &[sm_decode::scan::PacketEntry]) -> Option<DtsJump> {
+    sm_decode::scan::find_jump(packets, 10.0, 0.5).map(|j| DtsJump { packet: j.packet, stream: j.stream, gap_sec: j.gap })
 }
 
 /// Quick check for missing finalization/index data and timestamp
@@ -391,26 +322,11 @@ pub fn has_timestamp_issues(path: &Path, log: Log) -> bool {
         log("timestamps: container duration/index is missing (recording was not finalized)");
         return true;
     }
-    let out = command(ffprobe_bin())
-        .args([
-            "-v",
-            "error",
-            "-read_intervals",
-            "%+#5000",
-            "-show_entries",
-            "packet=stream_index,dts_time",
-            "-of",
-            "csv=p=0",
-        ])
-        .arg(path)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output();
-    let Ok(out) = out else {
+    let Ok(packets) = sm_decode::scan::packets(path, 5000, None) else {
         log("timestamps: stream information cannot be read");
         return true;
     };
-    match find_dts_jump(&String::from_utf8_lossy(&out.stdout), 5000) {
+    match find_dts_jump(&packets) {
         Some(j) => {
             log(&format!(
                 "timestamps: DTS jump at pkt {} (stream {}, gap {}s)",
@@ -420,85 +336,6 @@ pub fn has_timestamp_issues(path: &Path, log: Log) -> bool {
         }
         None => false,
     }
-}
-
-/// Validate what strict file/DLNA players need: readable container, finite
-/// duration, a video track with a keyframe near the start and (optionally)
-/// an audio track.
-pub fn is_media_playback_ready(path: &Path, require_audio: bool, log: Log) -> bool {
-    let info = match probe(path) {
-        Ok(i) => i,
-        Err(_) => {
-            log("validation: container cannot be opened");
-            return false;
-        }
-    };
-    let video = info
-        .streams
-        .iter()
-        .find(|s| s.codec_type == "video" && !s.attached_pic);
-    let finite = info.duration > 0.0;
-    let audio_ok = !require_audio || info.audio().is_some();
-    if !finite {
-        log("validation: container duration/index is missing");
-    }
-    if video.is_none() {
-        log("validation: no playable video track was found");
-    }
-    if !audio_ok {
-        log("validation: required audio track is missing");
-    }
-    let Some(video) = video else { return false };
-    if !finite || !audio_ok {
-        return false;
-    }
-
-    let out = command(ffprobe_bin())
-        .args(["-v", "error", "-select_streams"])
-        .arg(video.index.to_string())
-        .args([
-            "-read_intervals",
-            "%+#300",
-            "-show_entries",
-            "packet=size,flags",
-            "-of",
-            "csv=p=0",
-        ])
-        .arg(path)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output();
-    let text = out
-        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-        .unwrap_or_default();
-    let (packet, keyframe) = scan_packets_for_keyframe(&text);
-    if !packet {
-        log("validation: video track contains no readable packets");
-    } else if !keyframe {
-        log("validation: no video keyframe was found near the start");
-    }
-    packet && keyframe
-}
-
-/// Returns (any non-empty packet, any keyframe) for `packet=size,flags` CSV.
-pub fn scan_packets_for_keyframe(csv: &str) -> (bool, bool) {
-    let mut packet = false;
-    let mut key = false;
-    for line in csv.lines() {
-        let mut parts = line.trim().split(',');
-        let size = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-        let flags = parts.next().unwrap_or("");
-        if size > 0 {
-            packet = true;
-            if flags.contains('K') {
-                key = true;
-            }
-        }
-        if packet && key {
-            break;
-        }
-    }
-    (packet, key)
 }
 
 // ── Remuxing ────────────────────────────────────────────────────────
@@ -515,190 +352,27 @@ pub fn remux_temp_path(video: &Path) -> PathBuf {
         .join(format!("{stem}~remuxed.mkv"))
 }
 
-/// Matroska muxer options for broad DLNA compatibility: small clusters and
-/// front-of-file space reserved for Cues so strict players can seek.
-fn matroska_output_args() -> Vec<&'static str> {
-    vec![
-        "-avoid_negative_ts",
-        "make_zero",
-        "-max_interleave_delta",
-        "5000000",
-        "-cluster_size_limit",
-        "5242880",
-        "-cluster_time_limit",
-        "5000",
-        "-reserve_index_space",
-        "1048576",
-        "-f",
-        "matroska",
-    ]
-}
-
-/// Run an ffmpeg stream-copy job. `args` are everything between the global
-/// flags and the output path. Reports `total_size` through `progress` and
-/// kills the child when `cancel` turns true.
-fn run_ffmpeg(args: &[String], output: &Path, log: Log, cancel: Cancel, progress: Progress) -> bool {
-    let mut cmd = command(ffmpeg_bin());
-    cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-nostats", "-progress", "pipe:1"])
-        .args(args)
-        .arg(output)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            log(&format!("remux: failed to start ffmpeg: {e}"));
-            return false;
-        }
-    };
-    let stderr = child.stderr.take();
-    let err_thread = std::thread::spawn(move || {
-        let mut s = String::new();
-        if let Some(mut e) = stderr {
-            let _ = e.read_to_string(&mut s);
-        }
-        s
-    });
-    let mut cancelled = false;
-    if let Some(stdout) = child.stdout.take() {
-        for line in BufReader::new(stdout).lines() {
-            let Ok(line) = line else { break };
-            if let Some(v) = line.strip_prefix("total_size=") {
-                if let Ok(n) = v.trim().parse::<i64>() {
-                    progress(n);
-                }
-            }
-            if cancel() {
-                cancelled = true;
-                let _ = child.kill();
-                break;
-            }
-        }
-    }
-    let status = child.wait();
-    let err_text = err_thread.join().unwrap_or_default();
-    if cancelled {
+/// Stream-copy remux of a `.mkv` path to a clean, real Matroska file with
+/// regenerated timestamps, replacing it in place (in-process through
+/// sm-media; validated before it replaces the original, attachments and
+/// tags kept). `cancel` / `progress` are polled only between steps: the
+/// remux itself is one call.
+pub fn remux_to_real_mkv(path: &Path, log: Log, cancel: Cancel, progress: Progress) -> bool {
+    if cancel() {
         log("remux: cancelled by user");
         return false;
     }
-    match status {
-        Ok(s) if s.success() => true,
-        _ => {
-            let msg = last_line(&err_text);
-            if msg.is_empty() {
-                log("remux: write error, aborting");
-            } else {
-                log(&format!("remux: ffmpeg failed: {msg}"));
-            }
+    match sm_recorder::media::fix_timestamps(path) {
+        Ok(()) => {
+            progress(std::fs::metadata(path).map(|m| m.len() as i64).unwrap_or(0));
+            log(&format!("remux: converted to real Matroska: {}", path.display()));
+            true
+        }
+        Err(e) => {
+            log(&format!("remux: {e}; keeping original file"));
             false
         }
     }
-}
-
-/// Size / magic sanity check of a freshly written temp file.
-/// Returns an error description when the output must be rejected.
-pub fn check_remux_output(tmp_size: u64, orig_size: u64, is_matroska: bool) -> Result<(), String> {
-    if tmp_size == 0 || (orig_size > 0 && tmp_size < orig_size / 4) {
-        return Err(format!(
-            "output corrupt/too small ({tmp_size} vs {orig_size} bytes)"
-        ));
-    }
-    if !is_matroska {
-        return Err("output is not valid Matroska".to_string());
-    }
-    Ok(())
-}
-
-/// Replace `original` with `tmp` using a same-volume rollback file, so a
-/// failed second rename can never lose the recording.
-fn replace_with_rollback(tmp: &Path, original: &Path, log: Log) -> bool {
-    let rollback_name = |suffix: u32| -> PathBuf {
-        let mut s = original.as_os_str().to_os_string();
-        s.push(".pre-remux");
-        if suffix > 0 {
-            s.push(format!(".{suffix}"));
-        }
-        PathBuf::from(s)
-    };
-    let mut rollback = rollback_name(0);
-    let mut suffix = 1;
-    while rollback.exists() {
-        rollback = rollback_name(suffix);
-        suffix += 1;
-    }
-
-    if let Err(e) = std::fs::rename(original, &rollback) {
-        log(&format!("remux: failed to preserve original: {e}"));
-        let _ = std::fs::remove_file(tmp);
-        return false;
-    }
-    if let Err(e) = std::fs::rename(tmp, original) {
-        match std::fs::rename(&rollback, original) {
-            Ok(()) => log(&format!(
-                "remux: replacement failed, original was restored: {e}"
-            )),
-            Err(_) => log(&format!(
-                "remux: replacement failed and rollback could not be restored: {e}; rollback remains at {}",
-                rollback.display()
-            )),
-        }
-        let _ = std::fs::remove_file(tmp);
-        return false;
-    }
-    if std::fs::remove_file(&rollback).is_err() {
-        log(&format!(
-            "remux: repaired file is active; could not remove rollback copy: {}",
-            rollback.display()
-        ));
-    }
-    true
-}
-
-/// Validate `tmp` (size, EBML magic, playback readiness) then swap it in
-/// place of `original`.
-fn validate_and_replace(tmp: &Path, original: &Path, log: Log) -> bool {
-    let tmp_sz = std::fs::metadata(tmp).map(|m| m.len()).unwrap_or(0);
-    let orig_sz = std::fs::metadata(original).map(|m| m.len()).unwrap_or(0);
-    if let Err(e) = check_remux_output(tmp_sz, orig_sz, is_real_matroska(tmp)) {
-        let _ = std::fs::remove_file(tmp);
-        log(&format!("remux: {e}, keeping original"));
-        return false;
-    }
-    if !is_media_playback_ready(tmp, false, log) {
-        let _ = std::fs::remove_file(tmp);
-        log("remux: repaired output failed playback validation, keeping original");
-        return false;
-    }
-    replace_with_rollback(tmp, original, log)
-}
-
-fn s(v: &str) -> String {
-    v.to_string()
-}
-
-/// Stream-copy remux of a `.mkv` path to a clean, real Matroska file,
-/// replacing it in place. Keeps video, audio, subtitles, attachments,
-/// global/stream metadata and chapters.
-pub fn remux_to_real_mkv(path: &Path, log: Log, cancel: Cancel, progress: Progress) -> bool {
-    let tmp = remux_temp_path(path);
-    let mut args = vec![s("-i"), path.to_string_lossy().into_owned()];
-    for m in ["0:v?", "0:a?", "0:s?", "0:t?"] {
-        args.push(s("-map"));
-        args.push(s(m));
-    }
-    args.extend(["-c", "copy", "-map_metadata", "0", "-map_chapters", "0"].map(s));
-    args.extend(matroska_output_args().into_iter().map(s));
-
-    if !run_ffmpeg(&args, &tmp, log, cancel, progress) {
-        let _ = std::fs::remove_file(&tmp);
-        log("remux: failed, keeping original file");
-        return false;
-    }
-    if !validate_and_replace(&tmp, path, log) {
-        return false;
-    }
-    log(&format!("remux: converted to real Matroska: {}", path.display()));
-    true
 }
 
 /// Fix timestamps by remuxing in place (stream copy, normalises DTS/PTS).
@@ -736,39 +410,23 @@ pub fn ensure_real_mkv(
     if mkv.exists() && is_real_matroska(&mkv) {
         return Some(mkv);
     }
+    if cancel() {
+        log("remux: cancelled by user");
+        return None;
+    }
     log(&format!("thumbnail: remuxing .{ext} to MKV (stream copy)..."));
-
-    let tmp = remux_temp_path(&mkv);
-    let mut args = vec![s("-i"), video.to_string_lossy().into_owned()];
-    for m in ["0:v?", "0:a?", "0:s?"] {
-        args.push(s("-map"));
-        args.push(s(m));
+    // In-process (sm-media); the source file is left untouched.
+    match sm_recorder::media::ensure_real_mkv(video) {
+        Ok(out) => {
+            progress(std::fs::metadata(&out).map(|m| m.len() as i64).unwrap_or(0));
+            log(&format!("remux: created {} (stream copy)", out.display()));
+            Some(out)
+        }
+        Err(e) => {
+            log(&format!("remux: {e}"));
+            None
+        }
     }
-    args.extend(["-c", "copy"].map(s));
-    args.extend(matroska_output_args().into_iter().map(s));
-
-    if !run_ffmpeg(&args, &tmp, log, cancel, progress) {
-        let _ = std::fs::remove_file(&tmp);
-        log("remux: failed");
-        return None;
-    }
-    let tmp_sz = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
-    let orig_sz = std::fs::metadata(video).map(|m| m.len()).unwrap_or(0);
-    if let Err(e) = check_remux_output(tmp_sz, orig_sz, is_real_matroska(&tmp)) {
-        let _ = std::fs::remove_file(&tmp);
-        log(&format!("remux: {e}, aborting"));
-        return None;
-    }
-    if mkv.exists() {
-        let _ = std::fs::remove_file(&mkv);
-    }
-    if let Err(e) = std::fs::rename(&tmp, &mkv) {
-        log(&format!("remux: rename failed: {e}"));
-        let _ = std::fs::remove_file(&tmp);
-        return None;
-    }
-    log(&format!("remux: created {} (stream copy)", mkv.display()));
-    Some(mkv)
 }
 
 // ── MKV metadata edits (cover art, VR, processed tag) ───────────────
@@ -814,203 +472,15 @@ pub fn vr_meta_present(info: &MediaInfo) -> bool {
         .unwrap_or(false)
 }
 
-/// Build the ffmpeg arguments (between global flags and output path) that
-/// apply `edits` to `mkv` in one stream-copy pass. Pure — unit tested.
-pub fn build_edit_args(mkv: &Path, info: &MediaInfo, edits: &MkvEdits) -> Vec<String> {
-    let mut args = vec![s("-i"), mkv.to_string_lossy().into_owned()];
-    // "V" = video without attached pictures: drops the old cover when a new
-    // one is attached. "v" keeps existing cover pictures.
-    let video_map = if edits.cover.is_some() { "0:V?" } else { "0:v?" };
-    for m in [video_map, "0:a?", "0:s?", "0:t?"] {
-        args.push(s("-map"));
-        args.push(s(m));
-    }
-    args.extend(["-c", "copy", "-map_metadata", "0", "-map_chapters", "0"].map(s));
-
-    if let Some(cover) = &edits.cover {
-        // The attached file becomes the last attachment stream of the output.
-        let n = info
-            .streams
-            .iter()
-            .filter(|st| st.codec_type == "attachment")
-            .count();
-        args.push(s("-attach"));
-        args.push(cover.to_string_lossy().into_owned());
-        for kv in ["mimetype=image/jpeg", "filename=cover.jpg", "title=cover"] {
-            args.push(format!("-metadata:s:t:{n}"));
-            args.push(s(kv));
-        }
-    } else if edits.fix_cover_meta {
-        // Position of the cover among the output's video streams.
-        let mut vpos = 0usize;
-        for st in info.streams.iter().filter(|st| st.codec_type == "video") {
-            if st.attached_pic {
-                let name = if st.codec_name == "png" { "cover.png" } else { "cover.jpg" };
-                args.push(format!("-metadata:s:v:{vpos}"));
-                args.push(format!("filename={name}"));
-                args.push(format!("-metadata:s:v:{vpos}"));
-                args.push(s("title=cover"));
-                break;
-            }
-            vpos += 1;
-        }
-    }
-    if edits.vr180_sbs {
-        // The main video keeps output position 0 only if no cover picture
-        // precedes it; address it by its position among video streams.
-        let mut vpos = 0usize;
-        for st in info.streams.iter().filter(|st| st.codec_type == "video") {
-            if !st.attached_pic {
-                break;
-            }
-            if edits.cover.is_none() {
-                vpos += 1;
-            }
-        }
-        args.push(format!("-metadata:s:v:{vpos}"));
-        args.push(s("stereo_mode=left_right"));
-    }
-    if edits.processed_tag {
-        args.push(s("-metadata"));
-        args.push(format!("{PROCESSED_TAG}={PROCESSED_VALUE}"));
-    }
-    args.extend(matroska_output_args().into_iter().map(s));
-    args
-}
-
-fn xml_escape(v: &str) -> String {
-    v.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-}
-
-/// Global-tags XML for `mkvpropedit --tags global:` — existing global tags
-/// are carried over (mkvpropedit replaces the whole set) and
-/// `THUMBNAILED=done` is added/updated.
-pub fn build_global_tags_xml(existing: &HashMap<String, String>) -> String {
-    let mut pairs: Vec<(String, String)> = existing
-        .iter()
-        // These come from the Segment Info element, not from Tags.
-        .filter(|(k, _)| !matches!(k.as_str(), "title" | "encoder" | "creation_time"))
-        .filter(|(k, _)| k.as_str() != PROCESSED_TAG.to_lowercase())
-        .map(|(k, v)| (k.to_uppercase(), v.clone()))
-        .collect();
-    pairs.sort();
-    pairs.push((PROCESSED_TAG.to_string(), PROCESSED_VALUE.to_string()));
-    let mut xml = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Tags>\n  <Tag>\n");
-    for (k, v) in pairs {
-        xml.push_str(&format!(
-            "    <Simple>\n      <Name>{}</Name>\n      <String>{}</String>\n    </Simple>\n",
-            xml_escape(&k),
-            xml_escape(&v)
-        ));
-    }
-    xml.push_str("  </Tag>\n</Tags>\n");
-    xml
-}
-
-/// In-place edit through mkvpropedit (instant even on huge files).
-fn apply_edits_mkvpropedit(
-    tool: &Path,
-    mkv: &Path,
-    info: &MediaInfo,
-    edits: &MkvEdits,
-    log: Log,
-) -> bool {
-    let mut cmd = command(tool);
-    cmd.arg(mkv);
-    let mut tag_file: Option<PathBuf> = None;
-
-    if let Some(cover) = &edits.cover {
-        if let Some(old) = info.cover_stream() {
-            let mime = if old.codec_name == "png" { "image/png" } else { "image/jpeg" };
-            cmd.arg("--delete-attachment").arg(format!("mime-type:{mime}"));
-        }
-        cmd.args([
-            "--attachment-name",
-            "cover.jpg",
-            "--attachment-mime-type",
-            "image/jpeg",
-            "--attachment-description",
-            "cover",
-            "--add-attachment",
-        ])
-        .arg(cover);
-    } else if edits.fix_cover_meta {
-        if let Some(old) = info.cover_stream() {
-            let (name, mime) = if old.codec_name == "png" {
-                ("cover.png", "image/png")
-            } else {
-                ("cover.jpg", "image/jpeg")
-            };
-            cmd.args(["--attachment-name", name, "--attachment-description", "cover"])
-                .arg("--update-attachment")
-                .arg(format!("mime-type:{mime}"));
-        }
-    }
-    if edits.vr180_sbs {
-        cmd.args([
-            "--edit",
-            "track:v1",
-            "--set",
-            "stereo-mode=1",
-            "--set",
-            "projection-type=1",
-            "--set",
-            "projection-pose-yaw=0",
-            "--set",
-            "projection-pose-pitch=0",
-            "--set",
-            "projection-pose-roll=0",
-        ]);
-    }
-    if edits.processed_tag {
-        let mut name = mkv.as_os_str().to_os_string();
-        name.push(".tags.xml");
-        let path = PathBuf::from(name);
-        if std::fs::write(&path, build_global_tags_xml(&info.tags)).is_err() {
-            log("tag: could not write temporary tag file");
-            return false;
-        }
-        cmd.arg("--tags").arg({
-            let mut a = std::ffi::OsString::from("global:");
-            a.push(&path);
-            a
-        });
-        tag_file = Some(path);
-    }
-
-    let out = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).output();
-    if let Some(t) = tag_file {
-        let _ = std::fs::remove_file(t);
-    }
-    match out {
-        // mkvpropedit: 0 = ok, 1 = warnings, 2 = error
-        Ok(o) if o.status.code().map(|c| c <= 1).unwrap_or(false) => true,
-        Ok(o) => {
-            log(&format!(
-                "mkvpropedit failed: {}",
-                last_line(&String::from_utf8_lossy(&o.stdout))
-            ));
-            false
-        }
-        Err(e) => {
-            log(&format!("mkvpropedit could not be started: {e}"));
-            false
-        }
-    }
-}
-
-/// Apply `edits` to a real Matroska file. Uses mkvpropedit (in place) when
-/// available, otherwise one ffmpeg stream-copy remux that is validated and
-/// swapped in with a rollback copy.
+/// Apply `edits` to a real Matroska file, in place (EBML edits through
+/// `sm_recorder::mkv_edit`: no remux, no external tool, instant even on
+/// huge files).
 pub fn apply_mkv_edits(
     mkv: &Path,
     edits: &MkvEdits,
     log: Log,
     cancel: Cancel,
-    progress: Progress,
+    _progress: Progress,
 ) -> bool {
     if edits.is_empty() {
         return true;
@@ -1026,31 +496,44 @@ pub fn apply_mkv_edits(
             return false;
         }
     }
-    let info = match probe(mkv) {
-        Ok(i) => i,
-        Err(e) => {
-            log(&format!("edit: {e}"));
-            return false;
-        }
-    };
-
-    if let Some(tool) = mkvpropedit_bin() {
-        if apply_edits_mkvpropedit(&tool, mkv, &info, edits, log) {
-            return true;
-        }
-        log("edit: in-place edit failed, falling back to ffmpeg remux");
-    }
-
-    if edits.vr180_sbs {
-        log("vr: mkvpropedit not found - writing StereoMode only (install MKVToolNix for the Projection element)");
-    }
-    let tmp = remux_temp_path(mkv);
-    let args = build_edit_args(mkv, &info, edits);
-    if !run_ffmpeg(&args, &tmp, log, cancel, progress) {
-        let _ = std::fs::remove_file(&tmp);
+    use sm_recorder::mkv_edit;
+    if cancel() {
+        log("edit: cancelled by user");
         return false;
     }
-    validate_and_replace(&tmp, mkv, log)
+    let mut ok = true;
+    if let Some(cover) = &edits.cover {
+        let result = std::fs::read(cover).and_then(|jpeg| mkv_edit::set_cover_art(mkv, &jpeg));
+        if let Err(e) = result {
+            log(&format!("thumbnail: embedding the cover failed: {e}"));
+            ok = false;
+        }
+    } else if edits.fix_cover_meta {
+        if let Err(e) = mkv_edit::fix_cover_meta(mkv) {
+            log(&format!("thumbnail: fixing the cover attachment failed: {e}"));
+            ok = false;
+        }
+    }
+    if edits.vr180_sbs {
+        match mkv_edit::set_vr180_sbs(mkv) {
+            Ok(true) => {}
+            Ok(false) => {
+                log("vr: no video track found");
+                ok = false;
+            }
+            Err(e) => {
+                log(&format!("vr: writing stereo metadata failed: {e}"));
+                ok = false;
+            }
+        }
+    }
+    if edits.processed_tag {
+        if let Err(e) = mkv_edit::write_tag(mkv, PROCESSED_TAG, PROCESSED_VALUE) {
+            log(&format!("tag: writing {PROCESSED_TAG} failed: {e}"));
+            ok = false;
+        }
+    }
+    ok
 }
 
 #[cfg(test)]
@@ -1131,122 +614,32 @@ mod tests {
         assert!(!is_vr_from_path(""));
     }
 
+    fn pk(stream: usize, time: f64, size: usize, keyframe: bool) -> sm_decode::scan::PacketEntry {
+        sm_decode::scan::PacketEntry { stream, time, size, keyframe }
+    }
+
     #[test]
     fn dts_jump_detection() {
-        let ok = "0,0.000\n1,0.000\n0,0.033\n1,0.023\n2,N/A\n0,0.066\n";
-        assert_eq!(find_dts_jump(ok, 5000), None);
+        let ok = [pk(0, 0.0, 1, true), pk(1, 0.0, 1, true), pk(0, 0.1, 1, false), pk(0, 0.033, 1, false), pk(1, 0.023, 1, false), pk(0, 0.066, 1, false)];
+        assert_eq!(find_dts_jump(&ok), None);
 
-        let backward = "0,1.0\n0,2.0\n0,1.5\n";
-        let j = find_dts_jump(backward, 5000).unwrap();
+        let backward = [pk(0, 1.0, 1, true), pk(0, 2.0, 1, false), pk(0, 1.0, 1, false)];
+        let j = find_dts_jump(&backward).unwrap();
         assert_eq!((j.packet, j.stream), (2, 0));
         assert!(j.gap_sec < 0.0);
 
-        let gap = "0,1.0\n1,1.0\n0,1.5\n1,12.5\n";
-        let j = find_dts_jump(gap, 5000).unwrap();
+        let gap = [pk(0, 1.0, 1, true), pk(1, 1.0, 1, true), pk(0, 1.5, 1, false), pk(1, 12.5, 1, false)];
+        let j = find_dts_jump(&gap).unwrap();
         assert_eq!((j.packet, j.stream), (3, 1));
 
-        // Jump beyond the packet limit is not seen.
-        assert_eq!(find_dts_jump(backward, 2), None);
         // Different streams never compare against each other.
-        assert_eq!(find_dts_jump("0,100.0\n1,0.0\n0,100.1\n", 5000), None);
-    }
-
-    #[test]
-    fn keyframe_scan() {
-        assert_eq!(scan_packets_for_keyframe("16450,K__\n6373,___\n"), (true, true));
-        assert_eq!(scan_packets_for_keyframe("6373,___\n100,___\n"), (true, false));
-        assert_eq!(scan_packets_for_keyframe("0,K__\n"), (false, false));
-        assert_eq!(scan_packets_for_keyframe(""), (false, false));
-    }
-
-    #[test]
-    fn remux_output_checks() {
-        assert!(check_remux_output(0, 100, true).is_err());
-        assert!(check_remux_output(20, 100, true).is_err());
-        assert!(check_remux_output(25, 100, true).is_ok());
-        assert!(check_remux_output(90, 100, false).is_err());
-        assert!(check_remux_output(90, 0, true).is_ok());
+        assert_eq!(find_dts_jump(&[pk(0, 100.0, 1, true), pk(1, 0.0, 1, true), pk(0, 100.1, 1, false)]), None);
     }
 
     #[test]
     fn temp_path_naming() {
         let p = remux_temp_path(Path::new("dir/video.mkv"));
         assert_eq!(p, Path::new("dir").join("video~remuxed.mkv"));
-    }
-
-    fn pos(args: &[String], needle: &str) -> Option<usize> {
-        args.iter().position(|a| a == needle)
-    }
-
-    #[test]
-    fn edit_args_new_cover_drops_old_pictures() {
-        let info = MediaInfo::parse_json(SAMPLE).unwrap();
-        let edits = MkvEdits {
-            cover: Some(PathBuf::from("c.jpg")),
-            processed_tag: true,
-            vr180_sbs: true,
-            ..Default::default()
-        };
-        let a = build_edit_args(Path::new("in.mkv"), &info, &edits);
-        assert!(pos(&a, "0:V?").is_some());
-        assert!(pos(&a, "0:v?").is_none());
-        let at = pos(&a, "-attach").unwrap();
-        assert_eq!(a[at + 1], "c.jpg");
-        // No pre-existing non-picture attachments -> new one is t:0
-        assert!(pos(&a, "-metadata:s:t:0").is_some());
-        assert!(pos(&a, "filename=cover.jpg").is_some());
-        assert!(pos(&a, "THUMBNAILED=done").is_some());
-        let st = pos(&a, "stereo_mode=left_right").unwrap();
-        assert_eq!(a[st - 1], "-metadata:s:v:0");
-        assert_eq!(a.last().unwrap(), "matroska");
-    }
-
-    #[test]
-    fn edit_args_attachment_index_counts_existing_attachments() {
-        let mut info = MediaInfo::parse_json(SAMPLE).unwrap();
-        info.streams.push(StreamInfo {
-            index: 3,
-            codec_type: "attachment".into(),
-            codec_name: "ttf".into(),
-            ..Default::default()
-        });
-        let edits = MkvEdits {
-            cover: Some(PathBuf::from("c.jpg")),
-            ..Default::default()
-        };
-        let a = build_edit_args(Path::new("in.mkv"), &info, &edits);
-        assert!(pos(&a, "-metadata:s:t:1").is_some());
-        assert!(pos(&a, "-metadata:s:t:0").is_none());
-    }
-
-    #[test]
-    fn edit_args_fix_meta_targets_cover_stream() {
-        let info = MediaInfo::parse_json(SAMPLE).unwrap();
-        let edits = MkvEdits {
-            fix_cover_meta: true,
-            ..Default::default()
-        };
-        let a = build_edit_args(Path::new("in.mkv"), &info, &edits);
-        assert!(pos(&a, "0:v?").is_some());
-        // cover is the 2nd video-type stream
-        let f = pos(&a, "filename=cover.jpg").unwrap();
-        assert_eq!(a[f - 1], "-metadata:s:v:1");
-        assert!(pos(&a, "-attach").is_none());
-    }
-
-    #[test]
-    fn tags_xml_preserves_existing_and_escapes() {
-        let mut t = HashMap::new();
-        t.insert("artist".to_string(), "A & B <x>".to_string());
-        t.insert("encoder".to_string(), "Lavf".to_string());
-        t.insert("thumbnailed".to_string(), "old".to_string());
-        let xml = build_global_tags_xml(&t);
-        assert!(xml.contains("<Name>ARTIST</Name>"));
-        assert!(xml.contains("A &amp; B &lt;x&gt;"));
-        assert!(!xml.contains("ENCODER"));
-        assert_eq!(xml.matches("<Name>THUMBNAILED</Name>").count(), 1);
-        assert!(xml.contains("<String>done</String>"));
-        assert!(!xml.contains("<String>old</String>"));
     }
 
     #[test]

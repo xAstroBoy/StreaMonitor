@@ -140,7 +140,7 @@ mod tests {
         assert!(has_site("SCVR") && has_site("DreamCamVR") && !has_site("nope"));
         assert_eq!(find("chaturbate").map(|e| e.info.slug), Some("CB"));
         let cb = find("CB").expect("CB");
-        assert!(!cb.info.allow_ffmpeg_network_fetch && cb.info.master_url_is_single_use);
+        assert!(cb.info.master_url_is_single_use);
         assert!(find("SCVR").expect("SCVR").info.is_vr);
     }
 

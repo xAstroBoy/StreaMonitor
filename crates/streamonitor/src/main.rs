@@ -74,6 +74,20 @@ fn run_gui(rt: &tokio::runtime::Runtime, args: &[String]) -> i32 {
     }
     let ctl: Arc<dyn Control> = manager.control();
 
+    // Windows logoff/shutdown: a GUI process gets no console signal, so
+    // catch the session-end message and finalise the recordings first.
+    #[cfg(windows)]
+    {
+        let (ctl, manager, rt) = (ctl.clone(), manager.clone(), rt.handle().clone());
+        session_end::watch(Box::new(move || {
+            tracing::warn!("Windows session is ending, finalising recordings");
+            rt.block_on(async {
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(25), ctl.shutdown()).await;
+            });
+            manager.save_config();
+        }));
+    }
+
     // Web dashboard alongside the window.
     let web_stop = CancellationToken::new();
     let web_task = {
@@ -199,6 +213,98 @@ fn attach_console() {
         if AttachConsole(ATTACH_PARENT_PROCESS) == 0 {
             AllocConsole();
         }
+    }
+}
+
+/// Hidden top-level window that receives WM_QUERYENDSESSION/WM_ENDSESSION
+/// (message-only windows don't get them) and runs the shutdown hook before
+/// Windows ends the process.
+#[cfg(all(windows, feature = "gui"))]
+mod session_end {
+    use std::sync::OnceLock;
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::System::Shutdown::{ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, RegisterClassW, TranslateMessage, MSG,
+        WM_ENDSESSION, WM_QUERYENDSESSION, WNDCLASSW, WS_OVERLAPPED,
+    };
+
+    type Hook = Box<dyn Fn() + Send + Sync>;
+    static HOOK: OnceLock<Hook> = OnceLock::new();
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(Some(0)).collect()
+    }
+
+    unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        match msg {
+            WM_QUERYENDSESSION => {
+                // Ask Windows for time; the reason shows on the "apps are
+                // preventing shutdown" screen while recordings close.
+                let reason = wide("Finishing recordings");
+                ShutdownBlockReasonCreate(hwnd, reason.as_ptr());
+                1
+            }
+            WM_ENDSESSION => {
+                if wp != 0 {
+                    if let Some(hook) = HOOK.get() {
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(hook));
+                    }
+                }
+                ShutdownBlockReasonDestroy(hwnd);
+                0
+            }
+            _ => DefWindowProcW(hwnd, msg, wp, lp),
+        }
+    }
+
+    pub fn watch(hook: Hook) {
+        if HOOK.set(hook).is_err() {
+            return;
+        }
+        let _ = std::thread::Builder::new().name("session-end".into()).spawn(|| unsafe {
+            let inst = GetModuleHandleW(std::ptr::null());
+            let class = wide("StreaMonitorSessionEnd");
+            let wc = WNDCLASSW {
+                style: 0,
+                lpfnWndProc: Some(wndproc),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: inst,
+                hIcon: std::ptr::null_mut(),
+                hCursor: std::ptr::null_mut(),
+                hbrBackground: std::ptr::null_mut(),
+                lpszMenuName: std::ptr::null(),
+                lpszClassName: class.as_ptr(),
+            };
+            if RegisterClassW(&wc) == 0 {
+                return;
+            }
+            let title = wide("StreaMonitor");
+            let hwnd = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                title.as_ptr(),
+                WS_OVERLAPPED,
+                0,
+                0,
+                0,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                inst,
+                std::ptr::null(),
+            );
+            if hwnd.is_null() {
+                return;
+            }
+            let mut msg: MSG = std::mem::zeroed();
+            while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        });
     }
 }
 

@@ -22,12 +22,18 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
-/// Packets and last timestamp of one stream type, through ffprobe.
-fn stream_stats(path: &std::path::Path, kind: &str) -> Option<(usize, f64)> {
-    let out = Command::new("ffprobe").args(["-v", "error", "-select_streams", &format!("{kind}:0"), "-show_entries", "packet=pts_time", "-of", "csv=p=0"]).arg(path).output().ok()?;
-    let times: Vec<f64> = String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.trim().trim_end_matches(',').parse().ok()).collect();
-    let last = times.iter().cloned().fold(f64::MIN, f64::max);
-    (!times.is_empty()).then_some((times.len(), last))
+/// Packets and last timestamp of one stream type (read with sm-media).
+fn stream_stats(path: &std::path::Path, kind: sm_media::TrackKind) -> Option<(usize, f64)> {
+    let mut r = sm_media::open_file(path).ok()?;
+    let t = r.tracks().iter().find(|t| t.kind == kind)?.clone();
+    let (mut n, mut last) = (0usize, f64::MIN);
+    while let Ok(Some(p)) = r.next_packet() {
+        if p.track == t.id {
+            n += 1;
+            last = last.max((p.pts + p.duration.unwrap_or(0)) as f64 / t.timescale.max(1) as f64);
+        }
+    }
+    (n > 0).then_some((n, last))
 }
 
 /// CPU time a process has used so far, in seconds.
@@ -206,7 +212,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let result = (|| -> anyhow::Result<()> {
-        let info = media::check_playback_ready(&cfg.ffmpeg_path, &output, false).map_err(|e| anyhow::anyhow!("not playable: {e}"))?;
+        let info = media::check_playback_ready(&output, false).map_err(|e| anyhow::anyhow!("not playable: {e}"))?;
         println!(
             "file: {:.2}s {}x{} {} / {} {} bytes",
             info.duration.unwrap_or(0.0),
@@ -216,13 +222,11 @@ async fn main() -> anyhow::Result<()> {
             if info.audio_codec.is_empty() { "no audio" } else { &info.audio_codec },
             std::fs::metadata(&output)?.len()
         );
-        let (v, a) = (stream_stats(&output, "v"), stream_stats(&output, "a"));
+        let (v, a) = (stream_stats(&output, sm_media::TrackKind::Video), stream_stats(&output, sm_media::TrackKind::Audio));
         if let (Some((vn, vt)), Some((an, at))) = (v, a) {
-            println!("video: {vn} packets, last at {vt:.3}s; audio: {an} packets, last at {at:.3}s; A/V end difference {:.3}s", vt - at);
+            println!("video: {vn} packets, ends at {vt:.3}s; audio: {an} packets, ends at {at:.3}s; A/V end difference {:.3}s", vt - at);
         }
-        let decode = Command::new(&cfg.ffmpeg_path).args(["-v", "error", "-i"]).arg(&output).args(["-f", "null", "-"]).output()?;
-        let errors = String::from_utf8_lossy(&decode.stderr).lines().count();
-        println!("full decode: {} ({errors} error lines), timestamp issues: {}", if decode.status.success() { "ok" } else { "FAILED" }, media::has_timestamp_issues(&cfg.ffmpeg_path, &output));
+        println!("timestamp issues: {}", media::has_timestamp_issues(&output));
         Ok(())
     })();
     if keep {

@@ -268,7 +268,7 @@ impl Engine {
 
     /// A current picture of a recording in progress: StreaMonitor's latest
     /// preview frame when it has one, else a frame grabbed near the end of the
-    /// file. Blocking (network / ffmpeg): call from a worker thread.
+    /// file. Blocking (network / decoding): call from a worker thread.
     pub fn live_preview(&self, path: &str) -> Option<Vec<u8>> {
         if let Some(rec) = self.recording_info(path) {
             let cfg = self.cfg.read().streamonitor.clone();

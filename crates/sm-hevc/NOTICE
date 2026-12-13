@@ -1,0 +1,31 @@
+sm-hevc - HEVC (H.265) decoder in safe Rust
+
+This crate is a derivative work of the HEVC decoder in FFmpeg's libavcodec
+(libavcodec/hevc/: hevcdec.c, cabac.c, ps.c, refs.c, mvs.c, filter.c,
+pred.c, pred_template.c, dsp.c, dsp_template.c, data.c and the shared
+h26x DSP templates), ported to Rust. It is distributed under the GNU Lesser
+General Public License, version 2.1 or (at your option) any later version.
+The full license text is in the LICENSE file.
+
+FFmpeg is Copyright (c) the FFmpeg developers. The FFmpeg HEVC decoder
+source files carry these copyright notices:
+
+  Copyright (C) 2012 - 2013 Guillaume Martres
+  Copyright (C) 2012 - 2013 Mickael Raulet
+  Copyright (C) 2012 - 2013 Gildas Cocherel
+  Copyright (C) 2012 - 2013 Wassim Hamidouche
+  Copyright (C) 2013 - 2014 Pierre-Edouard Lepere
+  Copyright (C) 2013 Anand Meher Kotra
+  Copyright (C) 2013 Seppo Tomperi
+  Copyright (C) 2013 Vittorio Giovara
+  Copyright (C) 2013 Wassim Hamidouche
+
+The full list of FFmpeg contributors is in the FFmpeg Git history at
+https://git.ffmpeg.org/ffmpeg. The port follows FFmpeg commit
+1f7a9bc76aa0b0a1672feb3a341442352d9742e0.
+
+Each Rust source file names, in its header comment, the FFmpeg files it was
+ported from. Modifications: translation to Rust, picture-level in-loop
+filtering instead of FFmpeg's per-CTB lagged filtering, sample planes stored
+as u16, error concealment and decoder API adapted to the StreaMonitor
+workspace.

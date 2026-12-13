@@ -1,35 +1,44 @@
 //! Post-recording media utilities (port of the non-contact-sheet half of
 //! src/utils/thumbnail_generator.cpp): validation, remuxing to a real
 //! Matroska file, cover art, VR metadata and the "processed" tag.
+//! Everything is in-process: sm-media reads and writes the containers,
+//! sm-decode checks that frames decode.
 //!
 //! Everything here is blocking; call it from `spawn_blocking` in async code.
 
-use crate::ffmpeg::{self, MediaInfo};
 use crate::mkv_edit;
+use crate::session::MediaInfo;
+use sm_media::{OutputFormat, TrackKind};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 
 pub use crate::mkv_edit::is_matroska as is_real_matroska;
 
-fn strings(items: &[&str]) -> Vec<String> {
-    items.iter().map(|s| s.to_string()).collect()
+/// Probe a file in-process.
+pub fn probe(video: &Path) -> Result<MediaInfo, String> {
+    crate::thumbnail::media_info(video).map_err(|e| e.to_string())
 }
 
-/// `ffprobe` next to the configured ffmpeg, else from PATH.
-fn ffprobe_path(ffmpeg: &Path) -> PathBuf {
-    let name = if cfg!(windows) { "ffprobe.exe" } else { "ffprobe" };
-    match ffmpeg.parent().map(|d| d.join(name)) {
-        Some(p) if p.is_file() => p,
-        _ => PathBuf::from("ffprobe"),
+/// Packets of the first `max` from the start of `video`.
+fn first_packets(video: &Path, max: usize) -> Result<(Vec<sm_media::TrackInfo>, Vec<sm_media::Packet>), String> {
+    let mut r = sm_media::open_file(video).map_err(|e| format!("container cannot be read: {e}"))?;
+    let tracks = r.tracks().to_vec();
+    let mut packets = Vec::new();
+    while packets.len() < max {
+        match r.next_packet() {
+            Ok(Some(p)) => packets.push(p),
+            Ok(None) => break,
+            Err(e) => return Err(format!("read error: {e}")),
+        }
     }
+    Ok((tracks, packets))
 }
 
 /// What strict file/DLNA players need: a readable container, a finite
 /// duration, a video track with a decodable keyframe and, when requested,
 /// a readable audio track. Also the gate every remuxed file must pass
 /// before it may replace its source.
-pub fn check_playback_ready(ffmpeg: &Path, video: &Path, require_audio: bool) -> Result<MediaInfo, String> {
-    let info = ffmpeg::probe(ffmpeg, video).map_err(|_| "container cannot be opened".to_string())?;
+pub fn check_playback_ready(video: &Path, require_audio: bool) -> Result<MediaInfo, String> {
+    let info = probe(video).map_err(|_| "container cannot be opened".to_string())?;
     if info.duration.is_none() {
         return Err("container duration/index is missing".into());
     }
@@ -41,63 +50,75 @@ pub fn check_playback_ready(ffmpeg: &Path, video: &Path, require_audio: bool) ->
     }
     // A declared track is not enough: partial files can probe fine and
     // still hold no decodable keyframe or audio payload.
-    let mut args = strings(&["-v", "error", "-i"]);
-    args.push(video.to_string_lossy().into_owned());
-    args.extend(strings(&["-map", "0:v:0", "-frames:v", "1"]));
-    if require_audio {
-        args.extend(strings(&["-map", "0:a:0", "-frames:a", "1"]));
+    let (tracks, packets) = first_packets(video, 3000)?;
+    let vt = tracks.iter().find(|t| t.kind == TrackKind::Video).ok_or("no playable video track was found")?;
+    if sm_decode::first_good_frame(vt, packets.iter().cloned(), packets.len()).is_none() {
+        return Err("no decodable frame near the start".into());
     }
-    args.extend(strings(&["-f", "null", "-"]));
-    let (ok, err) = ffmpeg::run_blocking(ffmpeg, &args);
-    if !ok {
-        return Err(format!("no decodable frame near the start ({err})"));
+    if require_audio {
+        let at = tracks.iter().find(|t| t.kind == TrackKind::Audio).ok_or("required audio track is missing")?;
+        let mut dec = sm_decode::audio::AudioDecoder48k::for_track(at).ok_or("audio codec cannot be decoded")?;
+        if !packets.iter().filter(|p| p.track == at.id).take(50).any(|p| !dec.decode(p).is_empty()) {
+            return Err("no decodable audio near the start".into());
+        }
     }
     Ok(info)
 }
 
-pub fn is_media_playback_ready(ffmpeg: &Path, video: &Path, require_audio: bool) -> bool {
-    check_playback_ready(ffmpeg, video, require_audio).is_ok()
+pub fn is_media_playback_ready(video: &Path, require_audio: bool) -> bool {
+    check_playback_ready(video, require_audio).is_ok()
 }
 
-/// Missing finalization (no duration/index) or DTS discontinuities
+/// Missing finalization (no duration/index) or timestamp discontinuities
 /// (backward jump or a gap over 10 s) within the first 5000 packets.
-/// The packet check needs ffprobe; without it only finalization is checked.
-pub fn has_timestamp_issues(ffmpeg: &Path, video: &Path) -> bool {
-    match ffmpeg::probe(ffmpeg, video) {
+pub fn has_timestamp_issues(video: &Path) -> bool {
+    match probe(video) {
         Ok(info) if info.duration.is_some() => {}
         _ => return true,
     }
-    let out = std::process::Command::new(ffprobe_path(ffmpeg))
-        .args(["-v", "error", "-read_intervals", "%+#5000", "-show_entries", "packet=stream_index,dts_time", "-of", "csv=p=0"])
-        .arg(video)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output();
-    let Ok(out) = out else { return false };
-    dts_discontinuity(&String::from_utf8_lossy(&out.stdout))
+    let Ok((tracks, packets)) = first_packets(video, 5000) else { return true };
+    // Matroska stores presentation times only: reordered video frames step
+    // back a little; real damage steps back further.
+    let reorder = if mkv_edit::is_matroska(video) { 1.0 } else { 0.0 };
+    let points = packets.iter().filter_map(|p| {
+        let i = tracks.iter().position(|t| t.id == p.track)?;
+        let t = &tracks[i];
+        let ts = if reorder > 0.0 { p.pts } else { p.dts };
+        Some((i, ts as f64 / t.timescale.max(1) as f64, t.kind == TrackKind::Video))
+    });
+    timestamp_jump(points, reorder)
 }
 
-/// `stream_index,dts_time` lines -> true on a backward step or a gap > 10 s.
-pub fn dts_discontinuity(csv: &str) -> bool {
+/// `(track, seconds, video)` in file order -> true on a backward step
+/// (beyond `reorder` seconds for video) or a gap over 10 s.
+fn timestamp_jump(points: impl Iterator<Item = (usize, f64, bool)>, reorder: f64) -> bool {
     let mut last: Vec<Option<f64>> = Vec::new();
-    for line in csv.lines() {
-        let mut f = line.trim().split(',');
-        let (Some(idx), Some(dts)) = (f.next().and_then(|v| v.parse::<usize>().ok()), f.next().and_then(|v| v.parse::<f64>().ok())) else { continue };
+    for (idx, t, video) in points {
         if idx >= 64 {
             continue;
         }
         if last.len() <= idx {
             last.resize(idx + 1, None);
         }
+        let tolerance = if video { reorder } else { 0.0 };
         if let Some(prev) = last[idx] {
-            let diff = dts - prev;
-            if diff < 0.0 || diff > 10.0 {
+            let diff = t - prev;
+            if diff < -tolerance || diff > 10.0 {
                 return true;
             }
         }
-        last[idx] = Some(dts);
+        last[idx] = Some(last[idx].map_or(t, |p| p.max(t)));
     }
     false
+}
+
+/// `stream_index,dts_time` lines -> true on a backward step or a gap > 10 s.
+pub fn dts_discontinuity(csv: &str) -> bool {
+    let points = csv.lines().filter_map(|line| {
+        let mut f = line.trim().split(',');
+        Some((f.next()?.parse::<usize>().ok()?, f.next()?.parse::<f64>().ok()?, false))
+    });
+    timestamp_jump(points, 0.0)
 }
 
 /// Move `temporary` over `destination`, keeping the old file until the
@@ -126,19 +147,22 @@ pub fn promote_verified_file(temporary: &Path, destination: &Path) -> std::io::R
 }
 
 /// Stream-copy remux into a clean Matroska file with regenerated,
-/// monotonic timestamps. The result is validated before it replaces
-/// `dest`; on failure nothing is changed.
-fn remux_to_mkv(ffmpeg: &Path, src: &Path, dest: &Path) -> Result<(), String> {
+/// monotonic timestamps; cover art and tags of a Matroska source are kept.
+/// The result is validated before it replaces `dest`; on failure nothing
+/// is changed.
+fn remux_to_mkv(src: &Path, dest: &Path) -> Result<(), String> {
     let tmp = dest.with_extension("remux.tmp.mkv");
     let _ = std::fs::remove_file(&tmp);
-    let had_audio = ffmpeg::probe(ffmpeg, src).map(|i| i.has_audio).unwrap_or(false);
-    let mut args = strings(&["-hide_banner", "-loglevel", "error", "-fflags", "+genpts+igndts", "-i"]);
-    args.push(src.to_string_lossy().into_owned());
-    args.extend(strings(&["-map", "0:v?", "-map", "0:a?", "-map", "0:t?", "-map_metadata", "0", "-c", "copy"]));
-    args.extend(strings(&["-avoid_negative_ts", "make_zero", "-max_interleave_delta", "5000000", "-reserve_index_space", "1048576", "-f", "matroska", "-y"]));
-    args.push(tmp.to_string_lossy().into_owned());
-    let (ok, err) = ffmpeg::run_blocking(ffmpeg, &args);
-    let verified = if ok { check_playback_ready(ffmpeg, &tmp, had_audio).map(|_| ()) } else { Err(err) };
+    let had_audio = probe(src).map(|i| i.has_audio).unwrap_or(false);
+    let mut opts = sm_media::FileOptions { format: Some(OutputFormat::Matroska), ..Default::default() };
+    opts.mkv.writing_app = format!("StreaMonitor {}", env!("CARGO_PKG_VERSION"));
+    let done = sm_media::remux_files(&[src.to_path_buf()], &tmp, &opts).map_err(|e| e.to_string());
+    if done.is_ok() && mkv_edit::is_matroska(src) {
+        if let Err(e) = mkv_edit::copy_attachments_and_tags(src, &tmp) {
+            tracing::warn!(target: "sm_recorder", "remux of {}: attachments/tags not copied: {e}", src.display());
+        }
+    }
+    let verified = done.and_then(|_| check_playback_ready(&tmp, had_audio).map(|_| ()));
     if let Err(e) = verified {
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("remux failed validation: {e}"));
@@ -150,24 +174,24 @@ fn remux_to_mkv(ffmpeg: &Path, src: &Path, dest: &Path) -> Result<(), String> {
 }
 
 /// Fix timestamp discontinuities / missing index by remuxing in place.
-pub fn fix_timestamps(ffmpeg: &Path, video: &Path) -> Result<(), String> {
-    remux_to_mkv(ffmpeg, video, video)
+pub fn fix_timestamps(video: &Path) -> Result<(), String> {
+    remux_to_mkv(video, video)
 }
 
 /// Make sure `video` is a real Matroska file:
 /// - `.mkv` with an EBML header: returned as is;
 /// - `.mkv` that is something else inside: remuxed in place;
 /// - any other extension: a `.mkv` is created alongside (original kept).
-pub fn ensure_real_mkv(ffmpeg: &Path, video: &Path) -> Result<PathBuf, String> {
+pub fn ensure_real_mkv(video: &Path) -> Result<PathBuf, String> {
     let is_mkv_name = video.extension().is_some_and(|e| e.eq_ignore_ascii_case("mkv"));
     if is_mkv_name {
         if !mkv_edit::is_matroska(video) {
-            remux_to_mkv(ffmpeg, video, video)?;
+            remux_to_mkv(video, video)?;
         }
         return Ok(video.to_path_buf());
     }
     let dest = video.with_extension("mkv");
-    remux_to_mkv(ffmpeg, video, &dest)?;
+    remux_to_mkv(video, &dest)?;
     Ok(dest)
 }
 
@@ -189,21 +213,21 @@ pub fn is_vr_from_path(video: &Path) -> bool {
     norm.contains("/vr/")
 }
 
-pub fn has_cover_art(ffmpeg: &Path, video: &Path) -> bool {
+pub fn has_cover_art(video: &Path) -> bool {
     if mkv_edit::is_matroska(video) {
         if let Ok(v) = mkv_edit::has_cover_art(video) {
             return v;
         }
     }
-    ffmpeg::probe(ffmpeg, video).map(|i| i.has_cover).unwrap_or(false)
+    probe(video).map(|i| i.has_cover).unwrap_or(false)
 }
 
 /// Embed a JPEG as cover art, in place, and add VR 180 SBS metadata when
 /// the path says the recording is VR. Non-Matroska input is remuxed to
 /// `.mkv` first. Returns the Matroska file that now carries the cover.
-pub fn embed_thumbnail_in_mkv(ffmpeg: &Path, video: &Path, jpeg: &Path) -> Result<PathBuf, String> {
+pub fn embed_thumbnail_in_mkv(video: &Path, jpeg: &Path) -> Result<PathBuf, String> {
     let data = std::fs::read(jpeg).map_err(|e| format!("cannot read {}: {e}", jpeg.display()))?;
-    let mkv = ensure_real_mkv(ffmpeg, video)?;
+    let mkv = ensure_real_mkv(video)?;
     mkv_edit::set_cover_art(&mkv, &data).map_err(|e| format!("cover art: {e}"))?;
     if is_vr_from_path(&mkv) {
         inject_vr_spatial_metadata(&mkv)?;
@@ -256,5 +280,9 @@ mod tests {
         assert!(dts_discontinuity("0,1.0\n0,0.5\n"), "backward step");
         assert!(dts_discontinuity("0,1.0\n1,1.0\n0,12.5\n"), "gap over 10 s");
         assert!(!dts_discontinuity("0,N/A\ngarbage\n"));
+        // reordered video presentation times are not a discontinuity
+        let reordered = [(0usize, 0.0, true), (0, 0.1, true), (0, 0.033, true), (0, 0.066, true), (0, 0.2, true)];
+        assert!(!timestamp_jump(reordered.into_iter(), 1.0));
+        assert!(timestamp_jump(reordered.into_iter(), 0.0));
     }
 }

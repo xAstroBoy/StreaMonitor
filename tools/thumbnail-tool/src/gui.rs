@@ -175,9 +175,6 @@ impl GuiApp {
     ) -> Self {
         setup_style(&cc.egui_ctx);
         engine.add_log("[INFO] ThumbnailTool ready — set root directory and click Scan");
-        if media_tools_missing() {
-            engine.add_log("[WARNING] ffmpeg/ffprobe not found — install FFmpeg and add it to PATH (or place it next to this executable)");
-        }
         let app = Self {
             engine,
             root_dir: cfg.root_dir.clone(),
@@ -1065,20 +1062,6 @@ impl GuiApp {
             self.load_config();
         }
     }
-}
-
-fn media_tools_missing() -> bool {
-    use crate::media::{command, ffmpeg_bin, ffprobe_bin};
-    use std::process::Stdio;
-    [ffmpeg_bin(), ffprobe_bin()].iter().any(|bin| {
-        command(bin)
-            .arg("-version")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| !s.success())
-            .unwrap_or(true)
-    })
 }
 
 impl eframe::App for GuiApp {

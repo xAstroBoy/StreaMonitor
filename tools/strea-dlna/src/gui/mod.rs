@@ -525,7 +525,7 @@ impl App {
                 }
             });
         }
-        // thumbnail worker: preview pictures of recordings (HTTP or ffmpeg)
+        // thumbnail worker: preview pictures of recordings (HTTP or a decoded frame)
         let (thumb_tx, thumb_rx) = mpsc::channel();
         {
             let (current, shared, stop, ctx) = (current.clone(), shared.clone(), stop.clone(), cc.egui_ctx.clone());

@@ -65,6 +65,7 @@ pub fn bot_menu(model: &Model, selection: &HashSet<String>, bot: &BotState) -> V
             entry(format!("Resync {n} models"), many(&Action::Resync)),
             entry("Use proxy", many(&|r| Action::SetProxy(r, true))).sep(),
             entry("Use direct connection", many(&|r| Action::SetProxy(r, false))),
+            entry(format!("Move {n} models to unprocessed"), many(&|r| Action::MoveUnprocessed(Some(r)))).sep(),
             entry("Create cross-register group…", Action::CreateGroupDialog(refs.clone())).sep(),
             entry(format!("Remove {n} models…"), Action::AskRemove(refs.clone())).sep().danger(),
         ];

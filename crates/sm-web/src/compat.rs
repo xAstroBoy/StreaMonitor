@@ -100,9 +100,12 @@ fn camel_to_snake(s: &str) -> String {
 const SPECIAL: &[(&str, &str)] = &[
     ("wantedResolution", "resolution"),
     ("chunkSizeMB", "chunk_size_mb"),
-    ("ffmpegTuning", "ffmpeg"),
     ("stripchatCookiesSet", "stripchat_cookies_set"),
 ];
+
+/// Names older clients send that are only read, never written back: the
+/// recorder tuning object was called after the tool it used to drive.
+const READ_ONLY_ALIASES: &[(&str, &str)] = &[("ffmpegTuning", "recorder"), ("ffmpeg", "recorder")];
 
 const ENCODERS: &[&str] = &["copy", "x265", "x264", "nvenc_hevc", "nvenc_h264"];
 
@@ -116,10 +119,6 @@ pub fn add_legacy_config_keys(cfg: &mut Map<String, Value>) {
             None => None,
         };
     }
-    if let Some(Value::Object(ff)) = cfg.get("ffmpeg") {
-        let tuning: Map<String, Value> = ff.iter().map(|(k, v)| (snake_to_camel(k), v.clone())).collect();
-        extra.insert("ffmpegTuning".into(), Value::Object(tuning));
-    }
     let count = cfg.get("proxies").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0);
     extra.insert("proxyCount".into(), json!(count));
     for (k, v) in extra {
@@ -132,13 +131,13 @@ pub fn add_legacy_config_keys(cfg: &mut Map<String, Value>) {
 pub fn normalize_config_patch(patch: Map<String, Value>) -> Map<String, Value> {
     let mut out = Map::new();
     for (k, mut v) in patch {
-        let key = match SPECIAL.iter().find(|(old, _)| *old == k) {
+        let key = match SPECIAL.iter().chain(READ_ONLY_ALIASES).find(|(old, _)| *old == k) {
             Some((_, new)) => new.to_string(),
             None if k.chars().any(|c| c.is_ascii_uppercase()) => camel_to_snake(&k),
             None => k,
         };
         match key.as_str() {
-            "ffmpeg" => {
+            "recorder" => {
                 if let Value::Object(o) = v {
                     v = Value::Object(o.into_iter().map(|(k, v)| (camel_to_snake(&k), v)).collect());
                 }
@@ -178,7 +177,9 @@ mod tests {
         let n = normalize_config_patch(p.as_object().unwrap().clone());
         assert_eq!(n["resolution"], 720);
         assert_eq!(n["chunk_size_mb"], 100);
-        assert_eq!(n["ffmpeg"]["max_restarts"], 3);
+        assert_eq!(n["recorder"]["max_restarts"], 3);
+        let n = normalize_config_patch(json!({ "ffmpeg": { "rw_timeout_sec": 4 } }).as_object().unwrap().clone());
+        assert_eq!(n["recorder"]["rw_timeout_sec"], 4);
         assert_eq!(n["encoding"]["encoder"], "x265");
         assert_eq!(n["proxies"][0]["url"], "http://a");
         assert_eq!(n["downloads_dir"], "x");

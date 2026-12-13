@@ -1,10 +1,10 @@
 //! Native HLS recorder (port of src/downloaders/hls_recorder.cpp).
 //!
 //! Design: segments are fetched here (site headers, playlist rewrite hook)
-//! and piped into an `ffmpeg` child that remuxes or transcodes. A second
-//! FFmpeg output produces the live preview frames.
+//! and handed to an in-process muxer ([`crate::session`], sm-media stream
+//! copy). The same bytes are decoded for the preview frames.
 //!
-//! One show, one file. The muxer (FFmpeg child + its stdin) outlives the
+//! One show, one file. The muxer outlives the
 //! source: when the playlist disappears, errors out, ends or stops
 //! delivering, the file stays open while a fresh stream is requested from
 //! the site plugin with a backoff, for up to `AppConfig::resume_grace_sec`.
@@ -15,17 +15,17 @@
 //! says why:
 //! - the configured size/duration limit was reached (`RecordOutcome::Chunk`,
 //!   the caller opens the next file);
-//! - stream copy and the stream changed codec parameters or resolution:
-//!   the recording continues in `name_part2.ext` (`Started` is emitted
-//!   for it). When transcoding, the new format is scaled to the first
-//!   resolution and stays in the same file.
+//! - the stream changed codec, or parameters the file cannot carry: the
+//!   recording continues in `name_part2.ext` (`Started` is emitted for
+//!   it). Resolution changes with in-band parameter sets stay in the file.
 //!
-//! When the muxer itself has to be restarted (FFmpeg died or froze) the
-//! file is written in *pieces* (`name.piece02.ext`) that are joined by
-//! stream copy at the end.
+//! When the muxer itself has to be restarted (it failed or the disk
+//! stalled) a Matroska file is continued in place (resume-append); other
+//! containers are written in *pieces* (`name.piece02.ext`) that are joined
+//! by stream copy at the end.
 
 use crate::feeder::{self, Continuity, FeedEnd, Feeder, FeederConfig, StartError};
-use crate::ffmpeg::{self, Input, Plan, PreviewOptions, Session};
+use crate::session::{Plan, PreviewOptions, Session};
 use crate::live::LiveTier;
 use crate::http::{Fetcher, NetFetcher, SiteFetcher};
 use crate::logic::{is_portrait, reconnect_delay, restart_backoff, ChunkPolicy, OrientationWatch, SpeedTracker, Stall, StallDetector};
@@ -33,7 +33,7 @@ use bytes::Bytes;
 use sm_core::config::{AppConfig, ResolutionSelect};
 use sm_core::recorder::{RecordOutcome, RecordRequest, RecorderEvent};
 use sm_core::site::{SitePlugin, StreamSource};
-use sm_core::{EncoderType, RecordingStats, VrConfig};
+use sm_core::{ContainerFormat, EncoderType, RecordingStats};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -57,11 +57,11 @@ pub struct RecorderOptions {
     /// (browser-impersonating `sm-net` client) going out through
     /// `SitePlugin::proxy_url()`.
     pub fetcher: Option<Arc<dyn Fetcher>>,
-    /// Live audio for the stream view. Adds a PCM output to FFmpeg; the
-    /// stream must have an audio track.
+    /// Live audio for the stream view (decoded from the recorded stream;
+    /// it must have an audio track).
     pub audio: Option<AudioSink>,
     /// Keep `name.pieceNN.ext` files instead of joining them when the
-    /// muxer had to be restarted.
+    /// muxer had to be restarted (containers that cannot be continued).
     pub keep_parts: bool,
     /// Settings of the on-demand smooth live view (`RecordRequest::live`).
     /// `None`: defaults.
@@ -143,9 +143,6 @@ struct Shared<'a> {
     chunk: ChunkPolicy,
     started: Instant,
     log: LogFn,
-    direct: bool,
-    transcode: bool,
-    http: Arc<dyn Fetcher>,
     connector: Connector,
     /// How long the file is kept open without a source.
     grace: Duration,
@@ -171,6 +168,10 @@ pub fn part_path(output: &Path, index: usize) -> PathBuf {
     let stem = output.file_stem().and_then(|s| s.to_str()).unwrap_or("recording");
     let ext = output.extension().and_then(|s| s.to_str()).unwrap_or("mkv");
     output.with_file_name(format!("{stem}_part{}.{ext}", index + 1))
+}
+
+fn container_for_path(cfg: &AppConfig, file: &Path) -> ContainerFormat {
+    crate::session::container_for(file, cfg.container)
 }
 
 /// Temporary piece `index` of one output file (muxer restarts); piece 0
@@ -210,39 +211,10 @@ async fn sleep_or_cancel(req: &RecordRequest, d: Duration) {
     }
 }
 
-/// Accept FFmpeg's PCM connection and forward samples to the sink.
-async fn audio_listener(sink: AudioSink) -> Option<(String, JoinHandle<()>)> {
-    use tokio::io::AsyncReadExt;
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.ok()?;
-    let port = listener.local_addr().ok()?.port();
-    let task = tokio::spawn(async move {
-        let Ok(Ok((mut sock, _))) = tokio::time::timeout(Duration::from_secs(120), listener.accept()).await else { return };
-        let mut buf = vec![0u8; 16 * 1024];
-        let mut pending: Vec<u8> = Vec::new();
-        let mut samples: Vec<f32> = Vec::new();
-        while let Ok(n) = sock.read(&mut buf).await {
-            if n == 0 {
-                break;
-            }
-            pending.extend_from_slice(&buf[..n]);
-            // whole stereo frames only (8 bytes)
-            let usable = pending.len() / 8 * 8;
-            samples.clear();
-            samples.extend(pending[..usable].chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])));
-            pending.drain(..usable);
-            if !samples.is_empty() {
-                sink(&samples);
-            }
-        }
-    });
-    Some((format!("tcp://127.0.0.1:{port}"), task))
-}
-
 struct PartResult {
     end: PartEnd,
     /// Media time written to this part.
     media_us: i64,
-    ran: Duration,
 }
 
 /// The source stopped: open (or continue) an outage. `false` when the
@@ -269,7 +241,7 @@ fn lose_source(sh: &Shared<'_>, outage: &mut Option<Outage>, why: &str, immediat
     }
 }
 
-/// Feed one FFmpeg session until something ends it, then close the file.
+/// Feed one muxer session until something ends it, then close the file.
 /// Source interruptions are bridged here: the session stays open while
 /// the source is reconnected.
 #[allow(clippy::too_many_arguments)]
@@ -289,9 +261,9 @@ async fn run_part(
     let part_started = Instant::now();
     let mut stall = StallDetector::new(part_started);
     let mut speed = SpeedTracker::new(Duration::from_secs(30));
-    let write_timeout = Duration::from_secs(cfg.ffmpeg.rw_timeout_sec.max(1) as u64 * 6);
+    let write_timeout = Duration::from_secs(cfg.recorder.rw_timeout_sec.max(1) as u64 * 6);
     // A reconnected source that delivers nothing for this long is dropped.
-    let silent_limit = Duration::from_secs(cfg.ffmpeg.suspect_stall_sec.clamp(5, 15) as u64);
+    let silent_limit = Duration::from_secs(cfg.recorder.suspect_stall_sec.clamp(5, 15) as u64);
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut media_us = 0i64;
@@ -317,8 +289,11 @@ async fn run_part(
                         _ = sh.req.cancel.cancelled() => break PartEnd::Cancelled,
                     };
                     if !ok {
+                        if let Some(why) = session.split_reason() {
+                            break PartEnd::NewPart { why };
+                        }
                         let summary = session.progress.lock().error_summary();
-                        break PartEnd::Restart { why: format!("ffmpeg stopped accepting data: {summary}") };
+                        break PartEnd::Restart { why: format!("the muxer stopped accepting data: {summary}") };
                     }
                     // Same bytes for the live view, when someone watches.
                     live.chunk(&bytes).await;
@@ -367,16 +342,11 @@ async fn run_part(
             _ = tick.tick() => {
                 let now = Instant::now();
                 live.upkeep().await;
-                if let Some(status) = session.exited() {
-                    let summary = session.progress.lock().error_summary();
-                    if sh.direct {
-                        // FFmpeg read the URL itself: ask whether the playlist is still there.
-                        let probe = sh.http.get(&source.media_url, &source.headers, Duration::from_secs(8)).await;
-                        if !probe.ok() || !probe.text().contains("#EXTM3U") {
-                            break PartEnd::StreamEnded;
-                        }
+                if let Some(summary) = session.exited() {
+                    if let Some(why) = session.split_reason() {
+                        break PartEnd::NewPart { why };
                     }
-                    break PartEnd::Restart { why: format!("ffmpeg exited ({status}): {summary}") };
+                    break PartEnd::Restart { why: format!("the muxer stopped: {summary}") };
                 }
                 let (out_us, total_size, input_dims) = {
                     let p = session.progress.lock();
@@ -387,13 +357,10 @@ async fn run_part(
                 let file_bytes = on_disk.max(total_size);
                 speed.sample(now, file_bytes, out_us);
                 if outage.is_none() {
-                    if sh.direct {
-                        stall.on_feed(now);
-                    }
-                    stall.on_progress(now, out_us, speed.realtime_ratio(), &cfg.ffmpeg);
+                    stall.on_progress(now, out_us, speed.realtime_ratio(), &cfg.recorder);
                 }
 
-                // Actual resolution, as FFmpeg sees it in the bitstream.
+                // Actual resolution, as found in the bitstream.
                 if let Some(d) = input_dims {
                     if *dims != Some(d) {
                         *dims = Some(d);
@@ -459,10 +426,10 @@ async fn run_part(
                         continue;
                     }
                 }
-                match stall.check(now, &cfg.ffmpeg) {
+                match stall.check(now, &cfg.recorder) {
                     None => {}
                     // The source dried up: the muxer is fine, keep it.
-                    Some(kind) if !sh.direct && (kind == Stall::NoData || (kind == Stall::LowSpeed && !sh.transcode)) => {
+                    Some(kind) if kind == Stall::NoData || kind == Stall::LowSpeed => {
                         stats.stalls_detected += 1;
                         if let Some(f) = feeder.take() {
                             f.stop().await;
@@ -494,37 +461,36 @@ async fn run_part(
         }
     }
 
-    // Close the file: end of input lets FFmpeg write index + duration.
-    let grace = Duration::from_secs(cfg.ffmpeg.graceful_quit_timeout_sec.max(3) as u64);
+    // Close the file: the muxer writes index + duration.
+    let grace = Duration::from_secs(cfg.recorder.graceful_quit_timeout_sec.max(3) as u64);
     let progress = session.progress.clone();
     let output = session.output.clone();
     if !session.finish(grace).await && !matches!(end, PartEnd::Restart { .. }) {
-        (sh.log)(Level::WARN, format!("ffmpeg did not exit cleanly for {}: {}", output.display(), progress.lock().error_summary()));
+        (sh.log)(Level::WARN, format!("The muxer did not finish cleanly for {}: {}", output.display(), progress.lock().error_summary()));
+    }
+    let repairs = progress.lock().warnings.clone();
+    if !repairs.is_empty() && repairs != "none" {
+        (sh.log)(Level::DEBUG, format!("Stream repairs in {}: {repairs}", output.display()));
     }
     media_us = media_us.max(progress.lock().out_time_us);
-    PartResult { end, media_us, ran: part_started.elapsed() }
+    PartResult { end, media_us }
 }
 
 /// Join the pieces of one output file (stream copy). On any failure the
 /// pieces are kept untouched.
-async fn join_pieces(cfg: &AppConfig, vr: &VrConfig, target: &Path, pieces: &[PathBuf], log: &LogFn) -> bool {
+async fn join_pieces(cfg: &AppConfig, vr: &sm_core::VrConfig, meta: &crate::session::RecordingMeta, target: &Path, pieces: &[PathBuf], log: &LogFn) -> bool {
     let stem = target.file_stem().and_then(|s| s.to_str()).unwrap_or("recording").to_string();
     let ext = target.extension().and_then(|s| s.to_str()).unwrap_or("mkv").to_string();
-    let list = target.with_file_name(format!("{stem}.concat.txt"));
     let tmp = target.with_file_name(format!("{stem}.joining.{ext}"));
-    let body: String = pieces.iter().map(|p| format!("file '{}'\n", p.to_string_lossy().replace('\\', "/").replace('\'', "'\\''"))).collect();
-    if std::fs::write(&list, body).is_err() {
-        return false;
-    }
-    let container = ffmpeg::container_for(target, cfg.container);
-    let mut args: Vec<String> = ["-hide_banner", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i"].iter().map(|s| s.to_string()).collect();
-    args.push(list.to_string_lossy().into_owned());
-    args.extend(["-map", "0", "-c", "copy"].iter().map(|s| s.to_string()));
-    args.extend(ffmpeg::mux_output_args(container, vr));
-    args.extend(["-y".to_string(), tmp.to_string_lossy().into_owned()]);
-    let program = cfg.ffmpeg_path.clone();
-    let (ok, err) = tokio::task::spawn_blocking(move || ffmpeg::run_blocking(&program, &args)).await.unwrap_or((false, "join task failed".into()));
-    let _ = std::fs::remove_file(&list);
+    let opts = crate::session::remux_options(cfg, vr, target, Some(meta));
+    let file_opts = sm_media::FileOptions { format: Some(opts.format), mkv: opts.mkv };
+    let (inputs, out) = (pieces.to_vec(), tmp.clone());
+    let (ok, err) = tokio::task::spawn_blocking(move || match sm_media::remux_files(&inputs, &out, &file_opts) {
+        Ok(_) => (true, String::new()),
+        Err(e) => (false, e.to_string()),
+    })
+    .await
+    .unwrap_or((false, "join task failed".into()));
     let expected: u64 = pieces.iter().filter_map(|p| std::fs::metadata(p).ok()).map(|m| m.len()).sum();
     let joined = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
     // A joined file much smaller than its pieces lost data: keep the pieces.
@@ -602,11 +568,11 @@ pub(crate) async fn run(cfg: &AppConfig, req: RecordRequest, opts: RecorderOptio
         let emit = emit.clone();
         Arc::new(move |frame| emit(RecorderEvent::Preview(frame)))
     };
-    let mut live = LiveTier::new(req.live.clone(), opts.live.clone().unwrap_or_default(), &cfg.ffmpeg_path, preview.enabled, emit.clone(), log.clone());
+    let mut live = LiveTier::new(req.live.clone(), opts.live.clone().unwrap_or_default(), preview.enabled, emit.clone(), log.clone());
     let info = req.site.info();
+    let meta = crate::session::RecordingMeta::of(&*req.site, cfg);
     let select = ResolutionSelect { wanted_height: cfg.resolution, pref: cfg.resolution_pref };
-    let can_direct = info.allow_ffmpeg_network_fetch && !req.source.needs_playlist_rewrite && req.source.audio_url.is_none();
-    let max_restarts = cfg.ffmpeg.max_restarts.max(0) as u32;
+    let max_restarts = cfg.recorder.max_restarts.max(0) as u32;
     let continuity = Continuity::new();
     let connector = Connector {
         http: http.clone(),
@@ -618,16 +584,15 @@ pub(crate) async fn run(cfg: &AppConfig, req: RecordRequest, opts: RecorderOptio
         single_use_master: info.master_url_is_single_use,
     };
 
-    let mut encoder = ffmpeg::effective_encoder(cfg);
-    let mut sh = Shared {
+    if cfg.encoding.encoder != EncoderType::Copy {
+        log(Level::WARN, "Re-encoding while recording is not available: the stream is recorded as it is (stream copy)".into());
+    }
+    let sh = Shared {
         cfg,
         req: &req,
         chunk: ChunkPolicy::from_config(cfg),
         started: Instant::now(),
         log: log.clone(),
-        direct: false,
-        transcode: encoder != EncoderType::Copy,
-        http: http.clone(),
         connector,
         grace: Duration::from_secs(cfg.resume_grace_sec as u64),
     };
@@ -644,8 +609,8 @@ pub(crate) async fn run(cfg: &AppConfig, req: RecordRequest, opts: RecorderOptio
     let mut pieces_total = 0usize;
     let mut prior_bytes = 0u64;
     let mut restarts = 0u32;
-    // Transcoding: frame size of the first piece, kept for the whole file.
-    let mut force_size: Option<(u32, u32)> = None;
+    // Matroska files are continued in place after a muxer restart.
+    let appendable = |file: &Path| container_for_path(cfg, file) == ContainerFormat::Mkv;
     let mut dims: Option<(u32, u32)> = None;
     let mut watch: Option<OrientationWatch> = None;
 
@@ -655,9 +620,9 @@ pub(crate) async fn run(cfg: &AppConfig, req: RecordRequest, opts: RecorderOptio
         }
         continuity.new_muxer();
 
-        // ── Input: segment feeder (or FFmpeg itself as a last resort) ──
-        let mut feed: Option<Feeder> = None;
-        if !sh.direct && pieces_total > 0 {
+        // ── Input: segment feeder ──────────────────────────────────────
+        let mut feed: Option<Feeder>;
+        if pieces_total > 0 {
             // Media is on disk already: same patience as a live outage.
             match acquire(&sh, &mut source).await {
                 Ok(f) => feed = Some(f),
@@ -668,7 +633,7 @@ pub(crate) async fn run(cfg: &AppConfig, req: RecordRequest, opts: RecorderOptio
                 Err(None) if req.cancel.is_cancelled() => break RecordOutcome::Cancelled,
                 Err(None) => break RecordOutcome::Ended,
             }
-        } else if !sh.direct {
+        } else {
             // Retries ask the site for a newly issued stream first: the
             // URL we were given may be bound to another client or expired.
             let started = if restarts == 0 {
@@ -690,10 +655,6 @@ pub(crate) async fn run(cfg: &AppConfig, req: RecordRequest, opts: RecorderOptio
                 Err(StartError::Gone) => {
                     log(Level::INFO, "Stream is no longer available".into());
                     break RecordOutcome::Ended;
-                }
-                Err(_) if restarts == 0 && can_direct => {
-                    log(Level::WARN, "Segment feeder failed, letting FFmpeg read the HLS URL".into());
-                    sh.direct = true;
                 }
                 Err(_) => {
                     restarts += 1;
@@ -721,29 +682,33 @@ pub(crate) async fn run(cfg: &AppConfig, req: RecordRequest, opts: RecorderOptio
         // ── Muxer ──────────────────────────────────────────────────────
         let file_index = files.len() - 1;
         let file = part_path(&req.output, file_index);
-        let piece = piece_path(&file, files[file_index].len());
-        let audio = match &opts.audio {
-            Some(sink) => audio_listener(sink.clone()).await,
-            None => None,
+        // After a muxer restart a Matroska file is continued in place.
+        let mut append = appendable(&file) && files[file_index].len() == 1 && files[file_index][0] == file;
+        let spawned = loop {
+            let piece = if append { file.clone() } else { piece_path(&file, files[file_index].len()) };
+            let plan = Plan { cfg, vr: &req.vr, output: &piece, append, preview: Some(&preview), audio: opts.audio.clone(), meta: Some(&meta) };
+            match Session::spawn(&plan, on_preview.clone()) {
+                Ok(s) => break Ok((s, piece)),
+                Err(e) if append => {
+                    log(Level::WARN, format!("Cannot continue {} ({e}) - the rest goes into a separate piece", file.display()));
+                    append = false;
+                }
+                Err(e) => break Err(e),
+            }
         };
-        let input = if sh.direct {
-            let ua = source.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("user-agent")).map(|(_, v)| v.clone()).unwrap_or_else(|| cfg.user_agent.clone());
-            Input::Url { url: source.media_url.clone(), headers: source.headers.clone(), user_agent: ua }
-        } else {
-            Input::Pipe
-        };
-        sh.transcode = encoder != EncoderType::Copy;
-        let plan = Plan { cfg, vr: &req.vr, input, output: &piece, encoder, preview: Some(&preview), audio_sink: audio.as_ref().map(|(url, _)| url.clone()), force_size };
-        let session = match Session::spawn(&cfg.ffmpeg_path, &plan, on_preview.clone()) {
-            Ok(s) => s,
+        let (session, piece) = match spawned {
+            Ok(v) => v,
             Err(e) => {
-                log(Level::ERROR, format!("Cannot start ffmpeg ({}): {e}", cfg.ffmpeg_path.display()));
+                log(Level::ERROR, format!("Cannot start the muxer for {}: {e}", file.display()));
                 if let Some(f) = feed.take() {
                     f.stop().await;
                 }
                 break RecordOutcome::Failed;
             }
         };
+        let size_before = if append { std::fs::metadata(&piece).map(|m| m.len()).unwrap_or(0) } else { 0 };
+        // the file's earlier bytes are counted again by the session
+        prior_bytes = prior_bytes.saturating_sub(size_before);
         if announced <= file_index {
             announced = file_index + 1;
             stats.current_file = file.to_string_lossy().into_owned();
@@ -754,18 +719,16 @@ pub(crate) async fn run(cfg: &AppConfig, req: RecordRequest, opts: RecorderOptio
         if let Some(f) = feed.take() {
             f.stop().await;
         }
-        if let Some((_, mut task)) = audio {
-            // FFmpeg has exited: let the last samples through, then stop.
-            if tokio::time::timeout(Duration::from_secs(2), &mut task).await.is_err() {
-                task.abort();
-            }
-        }
-
-        // Keep the piece only when it holds media (an MKV with just the
-        // header and the reserved index space is still ~1 MiB).
+        // Keep the piece only when it holds media (the muxer creates the
+        // file once the tracks are known, so an empty piece is rare).
         let size = std::fs::metadata(&piece).map(|m| m.len()).unwrap_or(0);
-        let produced = result.media_us > 0 && size > 0;
-        if produced {
+        let produced = if append { size > size_before } else { result.media_us > 0 && size > 0 };
+        if append {
+            prior_bytes += size;
+            if produced {
+                pieces_total += 1;
+            }
+        } else if produced {
             prior_bytes += size;
             files[file_index].push(piece.clone());
             pieces_total += 1;
@@ -799,38 +762,19 @@ pub(crate) async fn run(cfg: &AppConfig, req: RecordRequest, opts: RecorderOptio
                     log(Level::INFO, format!("Stream format changed before anything was written ({why}) - restarting {}", file.display()));
                     continue;
                 }
-                if sh.transcode && force_size.is_none() {
-                    let (program, first) = (cfg.ffmpeg_path.clone(), files[file_index][0].clone());
-                    force_size = tokio::task::spawn_blocking(move || ffmpeg::probe(&program, &first)).await.ok().and_then(|r| r.ok()).map(|i| (i.width, i.height)).filter(|(w, h)| *w > 0 && *h > 0);
-                }
-                match force_size {
-                    Some((w, h)) if sh.transcode => {
-                        log(Level::INFO, format!("Stream format changed ({why}) - continuing {} with the video scaled to {w}x{h}", file.display()));
-                    }
-                    _ => {
-                        let next = part_path(&req.output, file_index + 1);
-                        log(
-                            Level::WARN,
-                            format!("Starting a new file {}: {why}. Stream copy cannot continue this format in {}", next.display(), file.display()),
-                        );
-                        files.push(Vec::new());
-                    }
-                }
+                let next = part_path(&req.output, file_index + 1);
+                log(Level::WARN, format!("Starting a new file {}: {why}. Stream copy cannot continue this format in {}", next.display(), file.display()));
+                files.push(Vec::new());
             }
             PartEnd::Restart { why } => {
-                let nvenc = matches!(encoder, EncoderType::NvencHevc | EncoderType::NvencH264);
-                if nvenc && !produced && result.ran < Duration::from_secs(30) {
-                    encoder = ffmpeg::software_fallback(encoder);
-                    log(Level::WARN, format!("NVENC failed ({why}) - falling back to software encoding"));
-                    continue;
-                }
                 restarts += 1;
                 stats.restarts_performed += 1;
                 if restarts > max_restarts {
                     log(Level::ERROR, format!("Max restarts ({max_restarts}) exceeded: {why}"));
                     break RecordOutcome::Failed;
                 }
-                log(Level::WARN, format!("Restart {restarts}/{max_restarts}: {why} - the muxer is restarted and the pieces are joined into {} at the end", file.display()));
+                let how = if appendable(&file) { "the muxer is restarted and continues the same file" } else { "the muxer is restarted and the pieces are joined at the end" };
+                log(Level::WARN, format!("Restart {restarts}/{max_restarts}: {why} - {how} ({})", file.display()));
                 sleep_or_cancel(&req, Duration::from_secs(2)).await;
             }
         }
@@ -840,7 +784,7 @@ pub(crate) async fn run(cfg: &AppConfig, req: RecordRequest, opts: RecorderOptio
     let mut joined_any = false;
     if !opts.keep_parts {
         for (index, pieces) in files.iter().enumerate().filter(|(_, p)| p.len() > 1) {
-            joined_any |= join_pieces(cfg, &req.vr, &part_path(&req.output, index), pieces, &log).await;
+            joined_any |= join_pieces(cfg, &req.vr, &meta, &part_path(&req.output, index), pieces, &log).await;
         }
     }
     if joined_any {

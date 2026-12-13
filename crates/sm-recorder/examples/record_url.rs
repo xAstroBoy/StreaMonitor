@@ -22,7 +22,7 @@ struct AnySite;
 #[async_trait]
 impl SitePlugin for AnySite {
     fn info(&self) -> SiteInfo {
-        SiteInfo { name: "URL", slug: "URL", color: 0, allow_ffmpeg_network_fetch: true, prefer_external_recorder: false, master_url_is_single_use: false, is_vr: false }
+        SiteInfo { name: "URL", slug: "URL", color: 0, prefer_external_recorder: false, master_url_is_single_use: false, is_vr: false }
     }
     fn username(&self) -> String {
         "url".into()
@@ -143,8 +143,8 @@ async fn main() -> anyhow::Result<()> {
         println!("last preview frame: {}", path.display());
     }
 
-    let (ffmpeg, file) = (cfg.ffmpeg_path.clone(), output.clone());
-    let check = tokio::task::spawn_blocking(move || media::check_playback_ready(&ffmpeg, &file, false)).await?;
+    let file = output.clone();
+    let check = tokio::task::spawn_blocking(move || media::check_playback_ready(&file, false)).await?;
     match check {
         Ok(info) => println!(
             "file OK: {:.1}s, {}x{}, {} / {}, {} bytes",

@@ -215,7 +215,7 @@ pub fn help_text() -> String {
     o
 }
 
-pub const SETTING_KEYS: &str = "Keys: container, wantedResolution, downloadsDir, ffmpegPath,\n\
+pub const SETTING_KEYS: &str = "Keys: container, wantedResolution, downloadsDir,\n\
   filenameFormat, folderFormat, recordingMode, chunkSizeMB, chunkDurationMin,\n\
   resumeGraceSec, splitOnOrientationChange,\n\
   maxConcurrentRecordings (0=unlimited), startupStaggerMs,\n\
@@ -245,7 +245,6 @@ pub fn apply_setting(cfg: &mut AppConfig, key: &str, val: &str) -> Result<(), Se
         "container" => cfg.container = parse_container(val),
         "wantedResolution" => cfg.resolution = num(val)?,
         "downloadsDir" => cfg.downloads_dir = val.into(),
-        "ffmpegPath" => cfg.ffmpeg_path = val.into(),
         "filenameFormat" => cfg.filename_format = val.into(),
         "folderFormat" => cfg.folder_format = val.into(),
         "recordingMode" => cfg.recording_mode = num::<i32>(val)?.clamp(0, 2),
@@ -323,7 +322,6 @@ pub fn config_text(c: &AppConfig) -> String {
     row("recordingMode", c.recording_mode.to_string());
     row("chunkSizeMB", c.chunk_size_mb.to_string());
     row("chunkDurationMin", c.chunk_duration_min.to_string());
-    row("ffmpegPath", c.ffmpeg_path.display().to_string());
     row("logLevel", c.log_level.clone());
     row("minFreeDiskPercent", c.min_free_disk_percent.to_string());
     row("thumbnailEnabled", b(c.thumbnail_enabled).into());
@@ -745,7 +743,7 @@ pub async fn run_cli(args: Vec<String>, web: Option<WebStarter>) -> i32 {
         print(&format!("{BOLD}{CYAN}sm> {RESET}"));
         let line = tokio::select! {
             line = rx.recv() => line,
-            _ = tokio::signal::ctrl_c() => {
+            _ = shutdown_signal() => {
                 print("\nReceived signal, shutting down...\n");
                 None
             }
@@ -768,6 +766,46 @@ pub async fn run_cli(args: Vec<String>, web: Option<WebStarter>) -> i32 {
     manager.shutdown().await;
     print(&format!("{GREEN}Goodbye!\n{RESET}"));
     0
+}
+
+/// Resolves on Ctrl+C, and also when the console window is closed, the user
+/// logs off or the machine shuts down (Windows), or on SIGTERM/SIGHUP (unix),
+/// so the recordings get finalised instead of being cut off mid-write.
+pub async fn shutdown_signal() {
+    #[cfg(windows)]
+    {
+        use tokio::signal::windows;
+        let (mut close, mut logoff, mut shut) = match (windows::ctrl_close(), windows::ctrl_logoff(), windows::ctrl_shutdown()) {
+            (Ok(a), Ok(b), Ok(c)) => (a, b, c),
+            _ => {
+                let _ = tokio::signal::ctrl_c().await;
+                return;
+            }
+        };
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = close.recv() => {}
+            _ = logoff.recv() => {}
+            _ = shut.recv() => {}
+        }
+    }
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let (Ok(mut term), Ok(mut hup)) = (signal(SignalKind::terminate()), signal(SignalKind::hangup())) else {
+            let _ = tokio::signal::ctrl_c().await;
+            return;
+        };
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => {}
+            _ = hup.recv() => {}
+        }
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 #[cfg(test)]

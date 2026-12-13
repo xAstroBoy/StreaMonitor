@@ -2,11 +2,12 @@
 //!
 //! The recording muxer only produces the cheap tile preview (keyframes, a
 //! couple of frames per second). While somebody watches a bot
-//! (`RecordRequest::live` has viewers) a second FFmpeg process is fed the
-//! very same bytes the muxer gets and decodes every frame: scaled MJPEG
-//! on stdout, PCM audio on a local socket. The recording itself is never
-//! touched: starting, stopping or a crash of this process cannot disturb
-//! the file.
+//! (`RecordRequest::live` has viewers) an in-process decoder thread is fed
+//! the very same bytes the muxer gets: sm-media demuxes them, sm-decode
+//! decodes every frame (NVDEC / OpenH264 / pure-Rust HEVC) to scaled JPEG
+//! and the AAC audio to 48 kHz stereo PCM. The recording itself is never
+//! touched: starting, stopping or a failure of this decoder cannot disturb
+//! the file, and every decoder call is panic-guarded.
 //!
 //! Segments arrive in bursts and decode faster than real time, so frames
 //! and audio pass through a [`Pacer`]: a playout clock tied to the media
@@ -14,20 +15,13 @@
 //! get [`RecorderEvent::Live`] and [`RecorderEvent::LiveAudio`] already
 //! evenly spaced.
 
-use crate::ffmpeg::{self, JpegSplitter};
 use bytes::Bytes;
 use sm_core::recorder::{LiveAudio, LiveDemand, RecorderEvent};
 use sm_core::PreviewFrame;
 use std::collections::VecDeque;
-use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::Child;
-use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
 use tracing::Level;
 
 /// Settings of the live tier.
@@ -205,47 +199,20 @@ pub fn jpeg_dimensions(b: &[u8]) -> Option<(u32, u32)> {
     None
 }
 
-/// `pts_time` of a `showinfo` log line, in milliseconds.
-fn showinfo_pts_ms(line: &str) -> Option<i64> {
-    if !line.contains("Parsed_showinfo") {
-        return None;
+/// Decoder settings of the live picture: every frame, rate-capped a little
+/// under the frame interval (so a 30 fps source keeps every frame despite
+/// timestamp rounding), bilinear scaling, GPU decode when available.
+fn decoder_options(o: &LiveOptions) -> sm_decode::LiveOptions {
+    sm_decode::LiveOptions {
+        width: o.width.max(16),
+        fps: o.max_fps.clamp(1.0, 60.0) / 0.97,
+        keyframes_only: false,
+        skip_black: false,
+        scaler: sm_decode::frame::Scaler::Bilinear,
     }
-    let rest = &line[line.find("pts_time:")? + 9..];
-    let value = rest.split_whitespace().next()?;
-    value.parse::<f64>().ok().map(|s| (s * 1000.0).round() as i64)
 }
 
-/// Rate cap, scaling and the timestamp log of the live picture.
-fn live_filter(o: &LiveOptions) -> String {
-    // A little under the frame interval, so a 30 fps source keeps every
-    // frame despite timestamp rounding. `select` only ever drops.
-    let interval = 0.97 / o.max_fps.clamp(1.0, 60.0);
-    format!(
-        "select='isnan(prev_selected_t)+gte(t-prev_selected_t,{interval:.4})',scale='min({w},iw)':-2:flags=fast_bilinear,showinfo=checksum=0",
-        w = o.width.max(16)
-    )
-}
-
-/// FFmpeg command line of the live decoder (without the program name).
-pub fn live_args(o: &LiveOptions, audio_sink: Option<&str>) -> Vec<String> {
-    let q = ((100u32.saturating_sub(o.jpeg_quality as u32)) / 4).clamp(2, 31).to_string();
-    let mut a: Vec<String> = Vec::new();
-    let mut push = |items: &[&str]| a.extend(items.iter().map(|s| s.to_string()));
-    push(&["-hide_banner", "-loglevel", "info", "-nostats", "-nostdin"]);
-    push(&["-probesize", "2000000", "-analyzeduration", "1000000"]);
-    push(&["-fflags", "+genpts+discardcorrupt+nobuffer", "-flags", "low_delay", "-i", "pipe:0"]);
-    push(&["-map", "0:v:0", "-vf", &live_filter(o), "-an", "-fps_mode", "passthrough"]);
-    push(&["-c:v", "mjpeg", "-q:v", &q, "-flush_packets", "1", "-f", "image2pipe", "pipe:1"]);
-    if let Some(sink) = audio_sink {
-        // `first_pts=0` puts sample 0 at time 0 of the same timeline the
-        // picture timestamps are on; `async` keeps it there across gaps.
-        push(&["-map", "0:a:0", "-vn", "-af", "aresample=async=1:first_pts=0", "-ac", "2", "-ar", "48000"]);
-        push(&["-c:a", "pcm_f32le", "-flush_packets", "1", "-f", "f32le", sink]);
-    }
-    a
-}
-
-// ── Decoder process ─────────────────────────────────────────────────
+// ── Decoder thread ──────────────────────────────────────────────────
 
 enum Item {
     Video { pts_ms: i64, jpeg: Bytes },
@@ -253,120 +220,115 @@ enum Item {
 }
 
 struct Proc {
-    child: Child,
-    input: mpsc::Sender<Bytes>,
-    tasks: Vec<JoinHandle<()>>,
+    input: std::sync::mpsc::SyncSender<Bytes>,
     started: Instant,
-    /// The decoder fell behind or its pipe closed.
+    /// The decoder fell behind, gave up, or its thread ended.
     broken: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
 }
 
 impl Drop for Proc {
     fn drop(&mut self) {
+        // The decoder thread ends when the input channel closes (with this
+        // struct); the pacer thread checks `stop`.
         self.stop.store(true, Ordering::Relaxed);
-        let _ = self.child.start_kill();
-        for t in &self.tasks {
-            t.abort();
-        }
     }
 }
 
+/// Milliseconds of a packet timestamp.
+fn ms(pts: i64, timescale: u32) -> i64 {
+    (pts as i128 * 1000 / timescale.max(1) as i128) as i64
+}
+
+/// The decoder thread: bytes -> sm-media demuxer -> picture and sound.
+fn decode_loop(input: std::sync::mpsc::Receiver<Bytes>, opts: LiveOptions, with_audio: bool, items: std::sync::mpsc::Sender<Item>, broken: Arc<AtomicBool>, log: LogFn) {
+    use sm_media::{DemuxEvent, TrackKind};
+    let mut head: Vec<u8> = Vec::new();
+    let mut demux: Option<Box<dyn sm_media::Demuxer>> = None;
+    let mut video = sm_decode::LiveDecoder::new(decoder_options(&opts));
+    let mut video_track: Option<(u32, u32)> = None; // (id, timescale)
+    let mut audio: Option<(sm_decode::audio::AudioDecoder48k, u32)> = None;
+    let mut origin: Option<i64> = None;
+    let mut events = Vec::new();
+    let mut warned = false;
+    let mut described = false;
+    while let Ok(bytes) = input.recv() {
+        if demux.is_none() {
+            head.extend_from_slice(&bytes);
+            match sm_media::detect(&head).and_then(sm_media::demux::for_container) {
+                Some(mut d) => {
+                    d.push(&std::mem::take(&mut head), &mut events);
+                    demux = Some(d);
+                }
+                None if head.len() > (2 << 20) => {
+                    log(Level::WARN, "live view unavailable: the stream container is not recognised".into());
+                    break;
+                }
+                None => continue,
+            }
+        } else if let Some(d) = demux.as_mut() {
+            d.push(&bytes, &mut events);
+        }
+        for ev in events.drain(..) {
+            match ev {
+                DemuxEvent::Streams(_) => {}
+                DemuxEvent::Tracks(tracks) => {
+                    for t in &tracks {
+                        match t.kind {
+                            TrackKind::Video if video_track.is_none_or(|(id, _)| id == t.id) => {
+                                video.set_track(t);
+                                video_track = Some((t.id, t.timescale));
+                                described = false;
+                                if !video.active() && !warned {
+                                    warned = true;
+                                    log(Level::WARN, format!("live view unavailable: no decoder for {:?} video", t.codec));
+                                }
+                            }
+                            TrackKind::Audio if with_audio && audio.as_ref().is_none_or(|(a, _)| a.track() == t.id) => {
+                                audio = sm_decode::audio::AudioDecoder48k::for_track(t).map(|a| (a, t.timescale));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                DemuxEvent::Packet(p) => {
+                    if video_track.is_some_and(|(id, _)| id == p.track) {
+                        let ts = video_track.map_or(90_000, |v| v.1);
+                        let base = *origin.get_or_insert(ms(p.pts, ts));
+                        if let Some(img) = video.push(&p) {
+                            if !described {
+                                // The backend (GPU / CPU) is picked at the first packet.
+                                described = true;
+                                log(Level::INFO, format!("live view: decoding {}", video.describe()));
+                            }
+                            if let Some(jpeg) = img.jpeg(opts.jpeg_quality) {
+                                let _ = items.send(Item::Video { pts_ms: ms(img.pts, ts) - base, jpeg: Bytes::from(jpeg) });
+                            }
+                        }
+                    } else if let Some((a, ts)) = audio.as_mut().filter(|(a, _)| a.track() == p.track) {
+                        let pts_ms = ms(p.pts, *ts);
+                        let base = *origin.get_or_insert(pts_ms);
+                        let samples = a.decode(&p);
+                        if !samples.is_empty() {
+                            let _ = items.send(Item::Audio { pts_ms: pts_ms - base, samples: samples.into() });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    broken.store(true, Ordering::Relaxed);
+}
+
 impl Proc {
-    async fn spawn(program: &Path, opts: &LiveOptions, with_audio: bool, emit: Emit) -> std::io::Result<Self> {
-        let listener = if with_audio { tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.ok() } else { None };
-        let sink = listener.as_ref().and_then(|l| l.local_addr().ok()).map(|a| format!("tcp://127.0.0.1:{}", a.port()));
-        let args = live_args(opts, sink.as_deref());
-        tracing::debug!(target: "sm_recorder", "live view: ffmpeg {}", args.join(" "));
-        let mut child = ffmpeg::command(program).args(&args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    fn spawn(opts: &LiveOptions, with_audio: bool, emit: Emit, log: LogFn) -> std::io::Result<Self> {
         let broken = Arc::new(AtomicBool::new(false));
-        let mut tasks = Vec::new();
         let (items, item_rx) = std::sync::mpsc::channel::<Item>();
-
-        // stdin: media bytes
-        let (input, mut input_rx) = mpsc::channel::<Bytes>(128);
-        if let Some(mut stdin) = child.stdin.take() {
-            let broken = broken.clone();
-            tasks.push(tokio::spawn(async move {
-                while let Some(bytes) = input_rx.recv().await {
-                    if stdin.write_all(&bytes).await.is_err() {
-                        broken.store(true, Ordering::Relaxed);
-                        break;
-                    }
-                }
-            }));
+        let (input, input_rx) = std::sync::mpsc::sync_channel::<Bytes>(128);
+        {
+            let (opts, broken) = (opts.clone(), broken.clone());
+            std::thread::Builder::new().name("live-decode".into()).spawn(move || decode_loop(input_rx, opts, with_audio, items, broken, log))?;
         }
-
-        // stderr: one showinfo line per frame, in frame order
-        let (pts_tx, mut pts_rx) = mpsc::unbounded_channel::<i64>();
-        if let Some(stderr) = child.stderr.take() {
-            tasks.push(tokio::spawn(async move {
-                let mut reader = BufReader::new(stderr);
-                let mut line = Vec::new();
-                while let Ok(n) = reader.read_until(b'\n', &mut line).await {
-                    if n == 0 {
-                        break;
-                    }
-                    if let Some(pts) = showinfo_pts_ms(&String::from_utf8_lossy(&line)) {
-                        let _ = pts_tx.send(pts);
-                    }
-                    line.clear();
-                }
-            }));
-        }
-
-        // stdout: the frames
-        if let Some(mut stdout) = child.stdout.take() {
-            let items = items.clone();
-            let step = (1000.0 / opts.max_fps.clamp(1.0, 60.0)) as i64;
-            tasks.push(tokio::spawn(async move {
-                let mut splitter = JpegSplitter::default();
-                let mut buf = vec![0u8; 256 * 1024];
-                let mut last = -step;
-                while let Ok(n) = stdout.read(&mut buf).await {
-                    if n == 0 {
-                        break;
-                    }
-                    for jpeg in splitter.push(&buf[..n]) {
-                        // The filter logs a frame before it is encoded.
-                        let pts_ms = match tokio::time::timeout(Duration::from_millis(500), pts_rx.recv()).await {
-                            Ok(Some(p)) => p,
-                            _ => last + step,
-                        };
-                        last = pts_ms;
-                        let _ = items.send(Item::Video { pts_ms, jpeg: Bytes::from(jpeg) });
-                    }
-                }
-            }));
-        }
-
-        // socket: PCM audio, timed by counting samples
-        if let Some(listener) = listener {
-            let items = items.clone();
-            tasks.push(tokio::spawn(async move {
-                let Ok(Ok((mut sock, _))) = tokio::time::timeout(Duration::from_secs(60), listener.accept()).await else { return };
-                let mut buf = vec![0u8; 8 * 1024];
-                let mut pending: Vec<u8> = Vec::new();
-                let mut frames = 0u64;
-                while let Ok(n) = sock.read(&mut buf).await {
-                    if n == 0 {
-                        break;
-                    }
-                    pending.extend_from_slice(&buf[..n]);
-                    // whole stereo frames only (8 bytes)
-                    let usable = pending.len() / 8 * 8;
-                    if usable == 0 {
-                        continue;
-                    }
-                    let samples: Vec<f32> = pending[..usable].chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-                    pending.drain(..usable);
-                    let pts_ms = (frames * 1000 / 48_000) as i64;
-                    frames += (usable / 8) as u64;
-                    let _ = items.send(Item::Audio { pts_ms, samples: samples.into() });
-                }
-            }));
-        }
-        drop(items);
 
         // The playout clock. A thread of its own: async timers are only
         // as fine as the system tick (15.6 ms on Windows), which at 30 fps
@@ -423,17 +385,18 @@ impl Proc {
             }
         })?;
 
-        Ok(Self { child, input, tasks, started: Instant::now(), broken, stop })
+        Ok(Self { input, started: Instant::now(), broken, stop })
     }
 
     fn feed(&self, bytes: &Bytes) {
         if self.input.try_send(bytes.clone()).is_err() {
+            // Full (the decoder cannot keep up) or closed (it gave up).
             self.broken.store(true, Ordering::Relaxed);
         }
     }
 
     fn dead(&mut self) -> bool {
-        self.broken.load(Ordering::Relaxed) || !matches!(self.child.try_wait(), Ok(None))
+        self.broken.load(Ordering::Relaxed)
     }
 }
 
@@ -449,7 +412,6 @@ pub(crate) struct LiveTier {
     demand: LiveDemand,
     changes: tokio::sync::watch::Receiver<usize>,
     opts: LiveOptions,
-    program: PathBuf,
     emit: Emit,
     log: LogFn,
     enabled: bool,
@@ -463,13 +425,12 @@ pub(crate) struct LiveTier {
 }
 
 impl LiveTier {
-    pub fn new(demand: LiveDemand, opts: LiveOptions, program: &Path, enabled: bool, emit: Emit, log: LogFn) -> Self {
+    pub fn new(demand: LiveDemand, opts: LiveOptions, enabled: bool, emit: Emit, log: LogFn) -> Self {
         let changes = demand.subscribe();
         Self {
             demand,
             changes,
             opts,
-            program: program.to_path_buf(),
             emit,
             log,
             enabled,
@@ -549,7 +510,7 @@ impl LiveTier {
             self.idle_since = None;
             let ready = !self.recent.is_empty() && self.retry_at.is_none_or(|t| now >= t);
             if self.proc.is_none() && ready {
-                match Proc::spawn(&self.program, &self.opts, self.with_audio, self.emit.clone()).await {
+                match Proc::spawn(&self.opts, self.with_audio, self.emit.clone(), self.log.clone()) {
                     Ok(p) => {
                         if let Some(init) = &self.init {
                             p.feed(init);
@@ -559,7 +520,7 @@ impl LiveTier {
                         }
                         (self.log)(
                             Level::DEBUG,
-                            format!("live view: decoder started (pid {}, {}px, up to {} fps)", p.child.id().unwrap_or(0), self.opts.width, self.opts.max_fps),
+                            format!("live view: decoder started (in-process, {}px, up to {} fps)", self.opts.width, self.opts.max_fps),
                         );
                         self.proc = Some(p);
                     }
@@ -669,10 +630,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_showinfo_and_jpeg_headers() {
-        let line = "[Parsed_showinfo_2 @ 000001] n:   4 pts:  12012 pts_time:0.133467 duration:   3003 duration_time:0.0334 fmt:yuvj420p";
-        assert_eq!(showinfo_pts_ms(line), Some(133));
-        assert_eq!(showinfo_pts_ms("frame=  10 fps=0.0 pts_time:1"), None);
+    fn parses_jpeg_headers() {
         // SOI, APP0 (length 4), SOF0 with 540x960
         let j = [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00, 0xFF, 0xC0, 0x00, 0x11, 0x08, 0x02, 0x1C, 0x03, 0xC0, 0x03];
         assert_eq!(jpeg_dimensions(&j), Some((960, 540)));
@@ -680,15 +638,46 @@ mod tests {
     }
 
     #[test]
-    fn arguments() {
-        let a = live_args(&LiveOptions::default(), Some("tcp://127.0.0.1:9"));
-        let joined = a.join(" ");
-        assert!(joined.contains("scale='min(960,iw)':-2"));
-        assert!(joined.contains("gte(t-prev_selected_t,0.0323)"));
-        assert!(joined.contains("-f image2pipe pipe:1"));
-        assert!(joined.ends_with("-f f32le tcp://127.0.0.1:9"));
-        assert!(!live_args(&LiveOptions::default(), None).join(" ").contains("f32le"));
+    fn decoder_settings() {
+        let d = decoder_options(&LiveOptions::default());
+        assert_eq!(d.width, 960);
+        assert!(!d.keyframes_only);
+        // 30 fps sources keep every frame: the cap sits a little above 30.
+        assert!(d.fps > 30.0 && d.fps < 31.5);
         assert!(is_fmp4_init(b"\0\0\0\x18ftypiso5"));
         assert!(!is_fmp4_init(b"\0\0\0\x18moof...."));
+    }
+
+    /// The whole decoder thread on a real TS stream: frames and audio come
+    /// out, timed from zero, and garbage before / inside it is survived.
+    #[test]
+    fn decodes_a_transport_stream() {
+        let Ok(ts) = std::fs::read(std::env::var("SM_LIVE_TS").unwrap_or_default()) else { return };
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Bytes>(1024);
+        let (items, item_rx) = std::sync::mpsc::channel::<Item>();
+        let broken = Arc::new(AtomicBool::new(false));
+        let log: LogFn = Arc::new(|_, _| {});
+        let opts = LiveOptions::default();
+        let h = std::thread::spawn({
+            let broken = broken.clone();
+            move || decode_loop(rx, opts, true, items, broken, log)
+        });
+        for chunk in ts.chunks(64 * 1024) {
+            tx.send(Bytes::copy_from_slice(chunk)).unwrap();
+        }
+        drop(tx);
+        h.join().unwrap();
+        let (mut v, mut a) = (0, 0);
+        while let Ok(i) = item_rx.try_recv() {
+            match i {
+                Item::Video { pts_ms, jpeg } => {
+                    assert!(pts_ms >= -1000);
+                    assert!(jpeg_dimensions(&jpeg).is_some());
+                    v += 1;
+                }
+                Item::Audio { .. } => a += 1,
+            }
+        }
+        assert!(v > 10 && a > 10, "video {v} audio {a}");
     }
 }

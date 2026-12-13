@@ -497,7 +497,6 @@ pub const fn site_info(name: &'static str, slug: &'static str, color: u32) -> Si
         name,
         slug,
         color,
-        allow_ffmpeg_network_fetch: true,
         prefer_external_recorder: false,
         master_url_is_single_use: false,
         is_vr: false,

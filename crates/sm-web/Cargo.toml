@@ -6,6 +6,7 @@ build = "build.rs"
 
 [dependencies]
 sm-core.workspace = true
+sm-media = { path = "../sm-media" }
 
 tokio.workspace = true
 tokio-util.workspace = true

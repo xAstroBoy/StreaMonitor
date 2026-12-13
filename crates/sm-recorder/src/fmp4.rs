@@ -3,7 +3,7 @@
 //! The feeder handles two separate fMP4 streams (video + audio). Their
 //! init segments (ftyp+moov) are merged into one that describes both
 //! tracks, and every audio fragment gets its moof/traf/tfhd track id
-//! patched, so FFmpeg sees a single fragmented MP4.
+//! patched, so the muxer sees a single fragmented MP4.
 
 fn read_u32(p: &[u8]) -> u32 {
     u32::from_be_bytes([p[0], p[1], p[2], p[3]])
@@ -110,7 +110,7 @@ pub fn merge_init_segments(video_init: &[u8], audio_init: &[u8], audio_track_id:
 ///
 /// LL-HLS full segments are the concatenation of their parts (moof+mdat
 /// repeated). Patching only the first fragment leaves the rest on track 1
-/// and FFmpeg drops them, losing every other chunk of audio.
+/// and a demuxer drops them, losing every other chunk of audio.
 pub fn patch_segment_track_id(segment: &mut [u8], id: u32) {
     let len = segment.len();
     let mut pos = 0usize;
@@ -144,7 +144,7 @@ pub fn patch_segment_track_id(segment: &mut [u8], id: u32) {
 
 /// Display size of the first video track of an init segment, read from
 /// tkhd (16.16 fixed point). Lets the recorder know the real resolution
-/// before FFmpeg has probed anything.
+/// before the muxer has seen a frame.
 pub fn video_dimensions(init: &[u8]) -> Option<(u32, u32)> {
     let moov = sub(init, b"moov")?;
     let mut body = &moov[8..];
@@ -307,7 +307,7 @@ struct Clock {
 /// source changes by rewriting `tfdt` (baseMediaDecodeTime).
 ///
 /// A reconnect usually lands on a stream whose timestamps restarted or
-/// jumped. FFmpeg does not correct that for MP4 input, so the first
+/// jumped. Anchoring it here keeps the fMP4 stream itself continuous, so the first
 /// segment after a discontinuity is anchored to the end of what was
 /// already written and every later one is shifted by the same amount.
 /// All tracks share one shift (in seconds), which keeps audio and video

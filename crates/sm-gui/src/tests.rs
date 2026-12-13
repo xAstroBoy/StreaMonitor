@@ -643,11 +643,9 @@ fn hostile_config() -> AppConfig {
     c.encoding.max_width = 1_000_000;
     c.encoding.threads = 100_000;
     c.encoding.preset = "nonsense".into();
-    c.ffmpeg.live_last_segments = -1;
-    c.ffmpeg.rw_timeout_sec = 0;
-    c.ffmpeg.speed_low_threshold = 9.5;
-    c.ffmpeg.max_restarts = -7;
-    c.ffmpeg.probe_size = String::new();
+    c.recorder.rw_timeout_sec = 0;
+    c.recorder.speed_low_threshold = 9.5;
+    c.recorder.max_restarts = -7;
     c
 }
 
@@ -675,7 +673,7 @@ fn settings_editor_shows_without_changing_and_saves_every_field() {
     let st = h.app.settings.as_mut().unwrap();
     st.draft.web_port = 8123;
     st.draft.encoding.preset = "fast".into();
-    st.draft.ffmpeg.max_restarts = 3;
+    st.draft.recorder.max_restarts = 3;
     st.draft.site_options.get_mut("SC").unwrap().quality = 1080;
     let edited = st.draft.clone();
     h.frames(2);

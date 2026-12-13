@@ -1,0 +1,24 @@
+sm-decode - in-process video decoding for StreaMonitor
+
+sm-decode is distributed under the GNU Lesser General Public License,
+version 2.1 or (at your option) any later version. The full license text
+is in the LICENSE file.
+
+It is licensed LGPL because, with its default `sm-hevc` feature, it links
+the sm-hevc crate (crates/sm-hevc), an LGPL-2.1-or-later port of FFmpeg's
+HEVC decoder; see crates/sm-hevc/NOTICE for its FFmpeg copyright notices.
+sm-decode's own source files contain no code ported from FFmpeg.
+
+Bundled and linked third-party components:
+
+  * Cisco OpenH264 (H.264 decoder), compiled from source through the
+    `openh264` / `openh264-sys2` crates. BSD 2-Clause License.
+    Copyright (c) 2013, Cisco Systems.
+  * nanocodec-hevc / nanocodec-common (optional `hevc` feature).
+    BSD 3-Clause License.
+  * symphonia-core / symphonia-codec-aac (AAC audio). Mozilla Public
+    License 2.0.
+  * fast_image_resize, jpeg-encoder, image, libloading: MIT / Apache-2.0.
+
+NVIDIA NVDEC (nvcuvid / nvcuda) is not linked or distributed: the driver's
+libraries are opened at run time when present.

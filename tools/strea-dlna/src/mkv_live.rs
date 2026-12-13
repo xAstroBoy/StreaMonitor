@@ -1,7 +1,8 @@
 //! Live-recording header surgery (port of `MkvLiveHeader` in Program.cs).
 //!
-//! While FFmpeg's MKV muxer is still recording, Segment/Info has no Duration but
-//! reserves Void padding. We rewrite Info in place (same total byte size, so no
+//! While a recording is being written, Segment/Info may have no Duration but
+//! reserve Void padding (recordings made by older versions; the current muxer
+//! writes the Duration and a SeekHead + Void, which gets a Cues entry added). We rewrite Info in place (same total byte size, so no
 //! later offset moves): Duration(float32, TimecodeScale units) + the original
 //! non-void children + leftover Void. We also turn the reserved Void after the
 //! Segment header into a SeekHead pointing at a *virtual* Cues element, generated
@@ -98,7 +99,7 @@ fn segment_start(b: &[u8], n: usize) -> Option<usize> {
 
 /// A live recording has no Cues, so the player seeks by reading linearly (stalls).
 /// Turn the reserved Void after the Segment header into a SeekHead pointing at a
-/// virtual Cues element at [`CUES_AT`]; FFmpeg fetches it on the first seek and
+/// virtual Cues element at [`CUES_AT`]; the player fetches it on the first seek and
 /// [`build_cues`] answers with an index of every cluster recorded so far.
 pub fn patch_seek_head(b: &mut [u8], n: usize) {
     let n = n.min(b.len());
@@ -115,8 +116,13 @@ fn patch_seek_head_inner(b: &mut [u8], n: usize) -> Option<()> {
         if sz < 0 {
             return None;
         }
-        if eid == ID_CLUSTER || eid == ID_SEEKHEAD {
-            return None; // clusters / already has a SeekHead
+        if eid == ID_CLUSTER {
+            return None;
+        }
+        if eid == ID_SEEKHEAD {
+            // StreaMonitor's own muxer writes a SeekHead (Info, Tracks) plus
+            // reserved Void while recording: add the Cues entry to it
+            return extend_seek_head(b, n, seg_start, es, i, i.checked_add(sz as usize)?);
         }
         i = i.checked_add(sz as usize)?;
         if eid != ID_VOID || i > n {
@@ -153,6 +159,64 @@ fn patch_seek_head_inner(b: &mut [u8], n: usize) -> Option<()> {
         if o.len() as i64 == len {
             b[es..es + o.len()].copy_from_slice(&o);
         }
+        return Some(());
+    }
+    None
+}
+
+/// EBML size `v` in exactly `len` bytes.
+fn put_size(o: &mut Vec<u8>, v: u64, len: usize) {
+    let marked = v | (1u64 << (7 * len));
+    o.extend_from_slice(&marked.to_be_bytes()[8 - len..]);
+}
+
+/// An existing SeekHead (`es..de`, children from `ds`) without a Cues entry,
+/// followed by a Void: rewrite both in the same bytes with a Cues Seek added.
+/// Leaves everything alone if a Cues entry exists or the Void is too small.
+fn extend_seek_head(b: &mut [u8], n: usize, seg_start: usize, es: usize, ds: usize, de: usize) -> Option<()> {
+    if de > n || b[ds..de].windows(4).any(|w| w == [0x1C, 0x53, 0xBB, 0x6B]) {
+        return None;
+    }
+    let mut i = de;
+    if id(b, n, &mut i)? != ID_VOID {
+        return None;
+    }
+    let vsz = size(b, n, &mut i)?;
+    if vsz < 0 {
+        return None;
+    }
+    let end = i.checked_add(vsz as usize)?;
+    if end > n {
+        return None;
+    }
+    let mut body = b[ds..de].to_vec();
+    body.extend_from_slice(&[0x4D, 0xBB, 0x80 | 18, 0x53, 0xAB, 0x84, 0x1C, 0x53, 0xBB, 0x6B, 0x53, 0xAC, 0x88]);
+    body.extend_from_slice(&(CUES_AT - seg_start as u64).to_be_bytes());
+    let total = end - es;
+    let min_len = (1..=8).find(|l| (body.len() as u64) < (1u64 << (7 * l)) - 1)?;
+    for size_len in min_len..=8 {
+        let used = 4 + size_len + body.len();
+        let fill = total.checked_sub(used)?;
+        if fill == 1 {
+            continue; // no 1-byte Void: use a longer size field instead
+        }
+        let mut o = Vec::with_capacity(total);
+        o.extend_from_slice(&[0x11, 0x4D, 0x9B, 0x74]);
+        put_size(&mut o, body.len() as u64, size_len);
+        o.extend_from_slice(&body);
+        if fill >= 2 {
+            let vlen = if fill - 2 <= 126 { 1 } else { 2 };
+            if fill - 1 - vlen >= 16383 {
+                return None;
+            }
+            o.push(0xEC);
+            put_size(&mut o, (fill - 1 - vlen) as u64, vlen);
+            o.resize(total, 0);
+        }
+        if o.len() != total {
+            return None;
+        }
+        b[es..end].copy_from_slice(&o);
         return Some(());
     }
     None
@@ -518,6 +582,42 @@ mod tests {
         let n = f.len();
         patch_seek_head(&mut f, n);
         assert_eq!(f, before);
+    }
+
+    #[test]
+    fn existing_seek_head_gets_a_cues_entry() {
+        // StreaMonitor's muxer: SeekHead (one entry) + Void, then Info
+        let seek = |id: [u8; 4], pos: u8| {
+            let mut s = el(0x53AB, &id);
+            s.extend(el(0x53AC, &[pos]));
+            el(0x4DBB, &s)
+        };
+        for void_len in [21usize, 22, 23, 24, 40, 150, 300] {
+            let mut f = file_start();
+            let seg = f.len();
+            let sh = el(ID_SEEKHEAD, &seek([0x15, 0x49, 0xA9, 0x66], 200));
+            let region = sh.len() + void_len;
+            f.extend(&sh);
+            f.extend(void(void_len));
+            f.extend(el(ID_INFO, &uint_el(0x2AD7B1, 1_000_000)));
+            f.extend(cluster(0, 100, false));
+            let before = f.clone();
+            let n = f.len();
+            patch_seek_head(&mut f, n);
+            assert_eq!(f.len(), before.len());
+            assert_eq!(&f[seg + region..], &before[seg + region..], "void_len {void_len}");
+            let kids = walk(&f, seg, seg + region);
+            assert_eq!(kids[0].0, ID_SEEKHEAD, "void_len {void_len}");
+            assert_eq!(kids.iter().map(|k| k.1).sum::<usize>(), region, "void_len {void_len}");
+            // 21 bytes fit exactly; 22 would leave a 1-byte gap, so the size field grows
+            let pos = f[seg..seg + region].windows(4).position(|w| w == [0x1C, 0x53, 0xBB, 0x6B]);
+            let p = pos.expect("cues entry") + seg + 4 + 3;
+            assert_eq!(u64::from_be_bytes(f[p..p + 8].try_into().unwrap()), CUES_AT - seg as u64, "void_len {void_len}");
+            assert!(f[seg..seg + region].windows(4).any(|w| w == [0x15, 0x49, 0xA9, 0x66]), "info entry kept");
+            let again = f.clone();
+            patch_seek_head(&mut f, n);
+            assert_eq!(f, again, "idempotent, void_len {void_len}");
+        }
     }
 
     #[test]

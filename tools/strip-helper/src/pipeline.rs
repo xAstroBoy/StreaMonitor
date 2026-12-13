@@ -1,12 +1,15 @@
 //! The remux / repair / merge pipeline. Faithful port of `pipeline.cpp`
-//! (itself a port of the Python `striphelper/pipeline.py`). The libav
-//! "native fast-paths" are gone: every step runs the equivalent FFmpeg
-//! command line, which the original already carried as its fallback.
+//! (itself a port of the Python `striphelper/pipeline.py`). Every step runs
+//! in-process: stream copies through [`crate::remux`], re-encodes through
+//! [`crate::transcode`] with the encoder ladder of [`crate::enc`].
 
-use crate::cmd::{self, EncoderArgs, FfOpts, FilterKind, PassMode, ReencodeJob};
+use crate::enc::{self, EncoderSpec};
 use crate::config::*;
-use crate::ffmpeg::{head, Ff, GuiCb, MetricCb, NoteCb, PResult, PipeError};
+use crate::media::{head, Ctx, GuiCb, MetricCb, NoteCb, PResult, PipeError};
+use crate::plan::{self, PassMode};
+use crate::remux::{self, TrackSel, TsMode};
 use crate::symlink;
+use crate::transcode::{self, Job, Timing};
 use crate::validate::*;
 use std::collections::HashSet;
 use std::fs;
@@ -59,9 +62,10 @@ pub struct Cbs<'a> {
 
 /// Everything a pipeline run needs.
 pub struct Pipe<'a> {
-    pub ff: &'a Ff,
+    pub ctx: &'a Ctx,
     pub cfg: &'a PipeCfg,
-    /// Encoder mode: true = CUDA ladder, false = CPU only. Live-toggleable.
+    /// Encoder mode: true = GPU ladder (NVENC, then QSV / AMF / other
+    /// hardware MFTs), false = CPU encoders only. Live-toggleable.
     pub cuda: &'a AtomicBool,
     /// Once-per-batch "To Process" wipe latch.
     pub purged: &'a AtomicBool,
@@ -189,12 +193,29 @@ pub fn purge_temp(folder: &Path) {
     }
 }
 
-/// Write the concat demuxer list; returns its file name.
-pub fn write_concat(folder: &Path, parts: &[String], include_zero: bool, fname: &str) -> PResult<String> {
-    let text = cmd::concat_list_text(&folder.to_string_lossy(), parts, include_zero);
-    fs::write(folder.join(fname), text)?;
-    Ok(fname.to_string())
+/// Does the file start like Matroska / WebM or ISO-BMFF (MP4)?
+fn has_container_header(p: &Path) -> bool {
+    use std::io::Read;
+    let mut h = [0u8; 12];
+    let Ok(mut f) = fs::File::open(p) else { return false };
+    if f.read_exact(&mut h).is_err() {
+        return false;
+    }
+    h[..4] == [0x1A, 0x45, 0xDF, 0xA3] || &h[4..8] == b"ftyp" || &h[4..8] == b"moov" || &h[4..8] == b"mdat"
 }
+
+/// Inputs of a join, in order: an existing `0.mkv` first, then the parts.
+pub fn concat_inputs(folder: &Path, parts: &[String], include_zero: bool) -> Vec<PathBuf> {
+    let mut v = Vec::new();
+    if include_zero {
+        v.push(folder.join("0.mkv"));
+    }
+    v.extend(parts.iter().map(|p| folder.join(p)));
+    v
+}
+
+/// Audio bit rate of the concat re-encode (`-b:a 160k`).
+const CONCAT_AUDIO_BITRATE: u32 = 160_000;
 
 /// Outcome of the stream-copy → multi-pass → salvage chain for one `.ts`.
 #[derive(Debug, PartialEq)]
@@ -209,20 +230,17 @@ impl<'a> Pipe<'a> {
         self.cuda.load(Ordering::Relaxed)
     }
 
-    fn opts(&self) -> FfOpts {
-        self.ff.opts(self.cfg.audio_sr, self.cfg.audio_ch)
+    fn encoders(&self) -> Vec<EncoderSpec> {
+        enc::ladder(self.ctx.caps(), self.is_cuda_mode())
     }
 
-    fn encoders(&self) -> Vec<EncoderArgs> {
-        cmd::encoder_argsets_fast(self.ff.detect_encoders(), self.is_cuda_mode())
+    /// NVDEC zero-copy decode is worth a first pass for NVENC rungs.
+    fn has_gpu_decode(&self) -> bool {
+        self.is_cuda_mode() && self.ctx.caps().nvenc.as_ref().is_some_and(|n| n.nvdec)
     }
 
     fn stop_check(&self) -> PResult<()> {
-        if self.ff.stop_requested() {
-            Err(PipeError::Stop)
-        } else {
-            Ok(())
-        }
+        self.ctx.check()
     }
 
     /// `catch (std::exception)` + "don't swallow stop".
@@ -230,7 +248,7 @@ impl<'a> Pipe<'a> {
         match r {
             Ok(v) => Ok(Ok(v)),
             Err(PipeError::Stop) => Err(PipeError::Stop),
-            Err(_) if self.ff.stop_requested() => Err(PipeError::Stop),
+            Err(_) if self.ctx.stop_requested() => Err(PipeError::Stop),
             Err(e) => Ok(Err(e)),
         }
     }
@@ -243,10 +261,10 @@ impl<'a> Pipe<'a> {
 
     pub fn best_duration_with_fallback(&self, name: &str, folder: &Path, ref_total: f64) -> DurationInfo {
         let p = Path::new(name);
-        let probed = self.ff.probe(p, folder).map(|i| i.best_duration()).unwrap_or(0.0);
+        let probed = self.ctx.probe(p, folder).map(|i| i.best_duration()).unwrap_or(0.0);
         let is_mkv = ext_lower(p) == ".mkv";
         let pkt = if need_packet_scan(is_mkv, probed, ref_total) {
-            self.ff.last_packet_pts(p, folder)
+            self.ctx.last_packet_pts(p, folder)
         } else {
             0.0
         };
@@ -292,10 +310,15 @@ impl<'a> Pipe<'a> {
 
     // ── Stream-copy steps ──────────────────────────────────────────────────
 
+    /// Stream copy `srcs` (joined) into `dst`, with byte progress.
+    #[allow(clippy::too_many_arguments)]
     fn run_copy(
         &self,
         folder: &Path,
-        cmdline: &[String],
+        srcs: &[PathBuf],
+        dst: &str,
+        mode: TsMode,
+        sel: TrackSel,
         stage: &str,
         src_size: i64,
         cb: &Cbs,
@@ -306,22 +329,26 @@ impl<'a> Pipe<'a> {
                 g(pct, 0.0, written, tgt);
             }
         };
-        let p: Option<&mut dyn FnMut(f64, i64, i64)> = if cb.gui.is_some() { Some(&mut prog) } else { None };
-        self.ff.run_ffmpeg(cmdline, folder, stage, p, src_size, Some(cb.note))
+        let r = remux::copy(srcs, &folder.join(dst), mode, sel, self.ctx.stop_flag(), &mut prog, folder, stage)?;
+        if !r.warnings.is_empty() && r.warnings != "none" {
+            (cb.note)(&format!("{stage}: {}", head(&r.warnings, 300)));
+        }
+        if r.epochs > 1 {
+            (cb.note)(&format!("{stage}: {} timestamp discontinuities closed", r.epochs - 1));
+        }
+        Ok(())
     }
 
     pub fn ts_streamcopy_postprocess(&self, folder: &Path, src: &str, dst: &str, cb: &Cbs) -> PResult<()> {
         (cb.note)(&format!("ts-postprocess {src} -> {dst}"));
         let src_size = file_size(&folder.join(src));
-        let c = cmd::build_streamcopy_cmd(&self.opts(), src, dst);
-        self.run_copy(folder, &c, &format!("ts streamcopy [{src}]"), src_size, cb)
+        self.run_copy(folder, &[folder.join(src)], dst, TsMode::Files, TrackSel::All, &format!("ts streamcopy [{src}]"), src_size, cb)
     }
 
     pub fn mkv_streamcopy_postprocess(&self, folder: &Path, src: &str, dst: &str, cb: &Cbs) -> PResult<()> {
         (cb.note)("merge postprocess streamcopy");
         let src_size = file_size(&folder.join(src));
-        let c = cmd::build_streamcopy_cmd(&self.opts(), src, dst);
-        self.run_copy(folder, &c, "merge postprocess", src_size, cb)
+        self.run_copy(folder, &[folder.join(src)], dst, TsMode::Files, TrackSel::All, "merge postprocess", src_size, cb)
     }
 
     /// Try the three copy strategies, validating after each.
@@ -336,12 +363,15 @@ impl<'a> Pipe<'a> {
     ) -> PResult<(bool, ValidationMetrics)> {
         let mut last_met = ValidationMetrics::default();
         let src_size = file_size(&folder.join(src));
-        let o = self.opts();
         for (i, mode) in PassMode::ALL.iter().enumerate() {
             let n = i + 1;
             (cb.note)(&format!("{prefix} {src} pass{n} [{}]", mode.label()));
-            let c = cmd::build_pass_cmd(&o, *mode, src, dst);
-            match self.run_copy(folder, &c, &format!("{prefix} pass{n}"), src_size, cb) {
+            let ts_mode = match mode {
+                PassMode::ADefault => TsMode::Gaps2s,
+                PassMode::BNoWallclock => TsMode::Files,
+                PassMode::CCopyTs => TsMode::Raw,
+            };
+            match self.run_copy(folder, &[folder.join(src)], dst, ts_mode, TrackSel::FirstVideoAllAudio, &format!("{prefix} pass{n}"), src_size, cb) {
                 Ok(()) => {}
                 Err(e) if e.is_pipeline() => {} // pass failed, validation decides
                 Err(e) => return Err(e),
@@ -395,6 +425,40 @@ impl<'a> Pipe<'a> {
         }
     }
 
+    /// One re-encode attempt with one rung.
+    fn attempt(&self, folder: &Path, job: &Job, spec: &EncoderSpec, gpu_decode: bool, stage: &str, prog: &mut dyn FnMut(f64, i64, i64), note: NoteCb) -> PResult<()> {
+        let mut j = job.clone();
+        j.gpu_decode = gpu_decode;
+        let r = transcode::run(&j, spec, self.ctx.caps(), self.ctx.stop_flag(), prog, folder, stage)?;
+        note(&format!(
+            "{stage}: {} frames ({} dup / {} drop) in {:.1}s, {:.0} fps [{}{}; audio {}]",
+            r.frames_out,
+            r.dups,
+            r.drops,
+            r.elapsed_s,
+            r.fps(),
+            r.decoder,
+            if r.gpu_path { " -> gpu" } else { "" },
+            r.audio_encoder
+        ));
+        Ok(())
+    }
+
+    fn reencode_job(&self, folder: &Path, src: &str, dst: &str, timing: Timing) -> (Job, u32) {
+        let sig = self.ctx.probe_signature(Path::new(src), folder);
+        let fps = plan::pick_fps(sig.v_fps, self.cfg.default_fps).max(1) as u32;
+        let job = Job {
+            inputs: vec![folder.join(src)],
+            output: folder.join(dst),
+            timing,
+            fps,
+            geometry: None,
+            audio_bitrate: crate::audio::DEFAULT_BITRATE,
+            gpu_decode: false,
+        };
+        (job, fps)
+    }
+
     /// Re-encode a file whose stream copy lost too much (rebuilds PTS).
     pub fn salvage_reencode(
         &self,
@@ -406,26 +470,14 @@ impl<'a> Pipe<'a> {
         cb: &Cbs,
     ) -> PResult<bool> {
         let note = cb.note;
-        let sig = self.ff.probe_signature(Path::new(src), folder);
-        let fps = cmd::pick_fps(sig.v_fps, self.cfg.default_fps);
-        let src_dur = self.ff.best_duration(Path::new(src), folder).max(0.0);
+        let (job, fps) = self.reencode_job(folder, src, dst, Timing::Follow);
+        let src_dur = self.ctx.best_duration(Path::new(src), folder).max(0.0);
         let src_size = file_size(&folder.join(src));
-        let (vf, af) = cmd::reencode_filters(FilterKind::Salvage, fps, &sig.v_pix);
-        let o = self.opts();
-        let job = ReencodeJob {
-            src,
-            dst,
-            vf: &vf,
-            af: &af,
-            fps,
-            has_audio: sig.has_a,
-            silent_dur: if src_dur > 0.0 { src_dur } else { 0.1 },
-        };
         let mut prog = self.time_prog(cb, src_dur, src_size, 1.0);
         let dst_path = folder.join(dst);
 
         let mut errs: Vec<String> = Vec::new();
-        let has_cuda = self.is_cuda_mode() && self.ff.has_cuda_hwaccel();
+        let has_cuda = self.has_gpu_decode();
         let mut hw_fail = 0u32;
 
         for enc in self.encoders() {
@@ -433,14 +485,13 @@ impl<'a> Pipe<'a> {
             if !is_sw && hw_fail >= MAX_HW_FAILURES {
                 continue;
             }
-            // NVENC: try CUDA decode first, then CPU decode + NVENC.
+            // NVENC: try NVDEC decode on the GPU first, then CPU decode + NVENC.
             let passes = if has_cuda && enc.is_nvenc() { 2 } else { 1 };
             for pass in 0..passes {
                 let cuda_dec = pass == 0 && has_cuda && enc.is_nvenc();
                 let tag = format!("{}{}", enc.label, if cuda_dec { " +CUDA" } else { "" });
                 note(&format!("{prefix} reencode [{tag}] ~{fps}fps"));
-                let c = cmd::build_ladder_cmd(&o, &job, &enc, cuda_dec);
-                match self.ff.run_ffmpeg(&c, folder, &format!("{prefix} [{}]", enc.label), Some(&mut prog), src_size, Some(note)) {
+                match self.attempt(folder, &job, &enc, cuda_dec, &format!("{prefix} [{}]", enc.label), &mut prog, note) {
                     Ok(()) => {
                         let vr = self.validate_against_source(folder, src, dst, is_ts, SALVAGE_IGNORE_SIZE);
                         self.stop_check()?;
@@ -454,12 +505,12 @@ impl<'a> Pipe<'a> {
                     }
                     Err(e) if e.is_pipeline() => {
                         rm(&dst_path);
-                        errs.push(format!("[{tag}] ffmpeg: {}", head(e.detail(), 500)));
+                        errs.push(format!("[{tag}] {}", head(e.detail(), 500)));
                         if !is_sw {
                             hw_fail += 1;
                         }
                         if cuda_dec && passes > 1 {
-                            note(&format!("CUDA decode failed — retrying {} with CPU decode", enc.label));
+                            note(&format!("GPU decode failed — retrying {} with CPU decode", enc.label));
                         }
                     }
                     Err(e) => return Err(e),
@@ -468,11 +519,10 @@ impl<'a> Pipe<'a> {
         }
 
         // One bare NVENC attempt before CPU (unless hardware is exhausted).
-        if hw_fail < MAX_HW_FAILURES && self.ff.has_encoder("h264_nvenc") {
+        if let Some(bare) = enc::nvenc_bare(self.ctx.caps()).filter(|_| hw_fail < MAX_HW_FAILURES) {
             let enc_name = "h264_nvenc";
             note(&format!("{prefix} fallback [{enc_name} bare]"));
-            let c = cmd::build_nvenc_bare_cmd(&o, &job, enc_name);
-            match self.ff.run_ffmpeg(&c, folder, &format!("{prefix} [{enc_name} bare]"), Some(&mut prog), src_size, Some(note)) {
+            match self.attempt(folder, &job, &bare, false, &format!("{prefix} [{enc_name} bare]"), &mut prog, note) {
                 Ok(()) => {
                     let vr = self.validate_against_source(folder, src, dst, is_ts, SALVAGE_IGNORE_SIZE);
                     self.stop_check()?;
@@ -492,10 +542,10 @@ impl<'a> Pipe<'a> {
             }
         }
 
-        // Final fallback: libx264 ultrafast, no filters.
-        note(&format!("{prefix} fallback [libx264_safe]"));
-        let c = cmd::build_salvage_safe_cmd(&o, src, dst);
-        match self.swallow(self.ff.run_ffmpeg(&c, folder, &format!("{prefix} [libx264_safe]"), Some(&mut prog), src_size, Some(note)))? {
+        // Final fallback: software H.264 at constant QP 23.
+        let safe = enc::software_safe();
+        note(&format!("{prefix} fallback [{}]", safe.label));
+        match self.swallow(self.attempt(folder, &job, &safe, false, &format!("{prefix} [{}]", safe.label), &mut prog, note))? {
             Ok(()) => Ok(true),
             Err(_) => {
                 let all: String = errs.iter().map(|s| format!("{s}\n")).collect();
@@ -508,23 +558,17 @@ impl<'a> Pipe<'a> {
     /// every decoded frame, no freezes, no drops, no gaps.
     pub fn repair_timestamps(&self, folder: &Path, src: &str, dst: &str, cb: &Cbs) -> PResult<bool> {
         let note = cb.note;
-        let sig = self.ff.probe_signature(Path::new(src), folder);
-        let fps = cmd::pick_fps(sig.v_fps, self.cfg.default_fps);
+        let (job, fps) = self.reencode_job(folder, src, dst, Timing::Sequential);
         let src_size = file_size(&folder.join(src));
-        let (vf, af) = cmd::reencode_filters(FilterKind::Repair, fps, &sig.v_pix);
-        let probed = self.ff.best_duration(Path::new(src), folder);
+        let probed = self.ctx.best_duration(Path::new(src), folder);
         let src_dur = probed.max(1.0);
-        let o = self.opts();
-        let job = ReencodeJob { src, dst, vf: &vf, af: &af, fps, has_audio: sig.has_a, silent_dur: probed.max(0.1) };
         let mut prog = self.time_prog(cb, src_dur, src_size, 0.0);
         let dst_path = folder.join(dst);
 
-        let cuda = self.is_cuda_mode() && self.ff.has_cuda_hwaccel();
+        let cuda = self.has_gpu_decode();
         let mut errs: Vec<String> = Vec::new();
         let mut hw_fail = 0u32;
 
-        // Deliberately no huge -analyzeduration/-probesize: deep-probing
-        // corrupt packets hangs FFmpeg before any encoder starts.
         for enc in self.encoders() {
             let is_sw = enc.is_software();
             if !is_sw && hw_fail >= MAX_HW_FAILURES {
@@ -535,8 +579,7 @@ impl<'a> Pipe<'a> {
                 let cuda_dec = pass == 0 && cuda && enc.is_nvenc();
                 let tag = format!("[{}{}]", enc.label, if cuda_dec { " +CUDA" } else { "" });
                 note(&format!("repair PTS {tag} ~{fps}fps"));
-                let c = cmd::build_ladder_cmd(&o, &job, &enc, cuda_dec);
-                match self.ff.run_ffmpeg(&c, folder, &format!("repair PTS [{}]", enc.label), Some(&mut prog), src_size, Some(note)) {
+                match self.attempt(folder, &job, &enc, cuda_dec, &format!("repair PTS [{}]", enc.label), &mut prog, note) {
                     Ok(()) => {
                         note(&format!("repair PTS OK {tag}"));
                         return Ok(true);
@@ -548,7 +591,7 @@ impl<'a> Pipe<'a> {
                             hw_fail += 1;
                         }
                         if cuda_dec && passes > 1 {
-                            note(&format!("CUDA decode failed — retrying {} with CPU decode", enc.label));
+                            note(&format!("GPU decode failed — retrying {} with CPU decode", enc.label));
                         } else {
                             note(&format!("repair PTS {tag} failed: {}", head(e.detail(), 200)));
                         }
@@ -558,17 +601,21 @@ impl<'a> Pipe<'a> {
             }
         }
 
-        type Step<'s> = (&'s str, Vec<String>, &'s str);
+        // Fallbacks: bare NVENC, software with the repair timing, and last a
+        // software encode that simply follows the source timestamps.
+        type Step<'s> = (&'s str, EncoderSpec, Timing, &'s str);
         let mut steps: Vec<Step> = Vec::new();
-        if hw_fail < MAX_HW_FAILURES && self.ff.has_encoder("h264_nvenc") {
-            steps.push(("h264_nvenc bare", cmd::build_nvenc_bare_cmd(&o, &job, "h264_nvenc"), "repair PTS fallback [h264_nvenc bare]"));
+        if let Some(bare) = enc::nvenc_bare(self.ctx.caps()).filter(|_| hw_fail < MAX_HW_FAILURES) {
+            steps.push(("h264_nvenc bare", bare, Timing::Sequential, "repair PTS fallback [h264_nvenc bare]"));
         }
-        steps.push(("libx264_safe", cmd::build_repair_safe_cmd(&o, &job), "repair PTS fallback [libx264_safe]"));
-        steps.push(("bare", cmd::build_repair_bare_cmd(&o, src, dst), "repair PTS last-resort [bare]"));
+        steps.push(("openh264_safe", enc::software_safe(), Timing::Sequential, "repair PTS fallback [openh264_safe]"));
+        steps.push(("bare", enc::software_safe(), Timing::Follow, "repair PTS last-resort [bare]"));
 
-        for (label, c, intro) in steps {
+        for (label, spec, timing, intro) in steps {
             note(intro);
-            match self.ff.run_ffmpeg(&c, folder, &format!("repair PTS [{label}]"), Some(&mut prog), src_size, Some(note)) {
+            let mut j = job.clone();
+            j.timing = timing;
+            match self.attempt(folder, &j, &spec, false, &format!("repair PTS [{label}]"), &mut prog, note) {
                 Ok(()) => {
                     note(&if label == "bare" {
                         "repair PTS OK [bare fallback]".to_string()
@@ -578,7 +625,7 @@ impl<'a> Pipe<'a> {
                     return Ok(true);
                 }
                 Err(e) if e.is_pipeline() => {
-                    if label != "bare" && label != "libx264_safe" {
+                    if label != "bare" && label != "openh264_safe" {
                         rm(&dst_path);
                     }
                     errs.push(format!("[{label}] {}", head(e.detail(), 300)));
@@ -608,7 +655,7 @@ impl<'a> Pipe<'a> {
             return Ok(false);
         }
         note(&format!("scanning PTS: {ts_file} ({})", human_bytes(size)));
-        let max_jump = self.ff.detect_max_pts_jump(&full, folder);
+        let max_jump = self.ctx.detect_max_pts_jump(&full, folder);
         self.stop_check()?;
         if max_jump <= PTS_JUMP_THRESHOLD_SEC {
             note(&format!("PTS clean (max gap {}) — normal path", human_secs(max_jump)));
@@ -651,7 +698,7 @@ impl<'a> Pipe<'a> {
             true
         };
 
-        let Some(info) = self.ff.probe(&full, folder) else {
+        let Some(info) = self.ctx.probe(&full, folder) else {
             self.stop_check()?;
             return Ok(()); // unreadable: Phase 2 decides what to do with it
         };
@@ -668,7 +715,7 @@ impl<'a> Pipe<'a> {
             }
         }
 
-        let max_jump = self.ff.detect_max_pts_jump(&full, folder);
+        let max_jump = self.ctx.detect_max_pts_jump(&full, folder);
         self.stop_check()?;
         if max_jump <= PTS_JUMP_THRESHOLD_SEC {
             note(&format!("PTS clean (max gap {}) — {mkv} untouched", human_secs(max_jump)));
@@ -686,54 +733,53 @@ impl<'a> Pipe<'a> {
 
     // ── Concat ─────────────────────────────────────────────────────────────
 
-    pub fn concat_copy_mkv(
-        &self,
-        folder: &Path,
-        list_name: &str,
-        prog: &mut dyn FnMut(f64, i64, i64),
-        target_bytes: i64,
-        note: NoteCb,
-        stage_label: &str,
-    ) -> PResult<()> {
-        let c = cmd::build_concat_copy_cmd(&self.opts(), list_name, MERGE_TMP);
-        self.ff.run_ffmpeg(&c, folder, stage_label, Some(prog), target_bytes, Some(note))
+    /// Join `inputs` by stream copy into the merge temp file.
+    pub fn concat_copy_mkv(&self, folder: &Path, inputs: &[PathBuf], prog: &mut dyn FnMut(f64, i64, i64), stage_label: &str) -> PResult<()> {
+        remux::copy(inputs, &folder.join(MERGE_TMP), TsMode::Files, TrackSel::All, self.ctx.stop_flag(), prog, folder, stage_label).map(|_| ())
     }
 
     /// Re-mux every part with AAC stereo audio so a concat copy can succeed.
     pub fn normalize_parts(&self, parts: &[String], folder: &Path, note: NoteCb) -> PResult<Vec<String>> {
-        let o = self.opts();
         let mut norm = Vec::new();
         for p in parts {
-            let sig = self.ff.probe_signature(Path::new(p), folder);
             let out = with_ext(p, ".norm.mkv");
             note(&format!("normalize {p} -> AAC stereo"));
-            let dur = if sig.has_a { 0.0 } else { self.ff.best_duration(Path::new(p), folder).max(0.1) };
-            let c = cmd::build_normalize_cmd(&o, p, &out, sig.has_a, dur);
-            self.ff.run_ffmpeg(&c, folder, &format!("normalize {p}"), None, 0, Some(note))?;
+            transcode::normalize(&folder.join(p), &folder.join(&out), crate::audio::DEFAULT_BITRATE, self.ctx.stop_flag(), folder, &format!("normalize {p}"))?;
             norm.push(out);
         }
         Ok(norm)
     }
 
     /// Last resort: scale/pad everything to a common geometry and re-encode.
+    /// `include_zero`: an existing `0.mkv` goes first (the original left it
+    /// out, losing its content on commit).
     pub fn concat_reencode_filter(
         &self,
         parts: &[String],
         folder: &Path,
+        include_zero: bool,
         note: NoteCb,
         prog: &mut dyn FnMut(f64, i64, i64),
     ) -> PResult<bool> {
-        let sigs: Vec<(i32, i32, f64)> = parts
+        let inputs = concat_inputs(folder, parts, include_zero);
+        let sigs: Vec<(i32, i32, f64)> = inputs
             .iter()
             .map(|p| {
-                let s = self.ff.probe_signature(Path::new(p), folder);
+                let s = self.ctx.probe_signature(p, folder);
                 (s.v_w, s.v_h, s.v_fps)
             })
             .collect();
-        let (w, h, fps) = cmd::choose_target_geometry(&sigs, self.cfg.default_fps);
-        let filt = cmd::concat_filter_complex(parts.len(), w, h, fps);
-        let o = self.opts();
-        let has_cuda = self.is_cuda_mode() && self.ff.has_cuda_hwaccel();
+        let (w, h, fps) = plan::choose_target_geometry(&sigs, self.cfg.default_fps);
+        let job = Job {
+            inputs,
+            output: folder.join(MERGE_TMP),
+            timing: Timing::Follow,
+            fps: fps.max(1) as u32,
+            geometry: Some((w as u32, h as u32)),
+            audio_bitrate: CONCAT_AUDIO_BITRATE,
+            gpu_decode: false,
+        };
+        let has_cuda = self.has_gpu_decode();
 
         for enc in self.encoders() {
             let passes = if has_cuda && enc.is_nvenc() { 2 } else { 1 };
@@ -744,12 +790,12 @@ impl<'a> Pipe<'a> {
                     enc.label,
                     if cuda_dec { " +CUDA" } else { "" }
                 ));
-                let c = cmd::build_concat_reencode_cmd(&o, parts, &filt, &enc, fps, cuda_dec, MERGE_TMP);
-                match self.ff.run_ffmpeg(&c, folder, &format!("concat reencode [{}]", enc.label), Some(&mut *prog), 0, Some(note)) {
+                match self.attempt(folder, &job, &enc, cuda_dec, &format!("concat reencode [{}]", enc.label), &mut *prog, note) {
                     Ok(()) => return Ok(true),
                     Err(e) if e.is_pipeline() => {
+                        note(&format!("concat reencode [{}] failed: {}", enc.label, head(e.detail(), 200)));
                         if cuda_dec && passes > 1 {
-                            note(&format!("CUDA decode failed — retrying {} with CPU decode", enc.label));
+                            note(&format!("GPU decode failed — retrying {} with CPU decode", enc.label));
                         }
                     }
                     Err(e) => return Err(e),
@@ -796,11 +842,11 @@ impl<'a> Pipe<'a> {
         cb: &Cbs,
     ) -> PResult<CopyOutcome> {
         let dst_path = folder.join(dst);
-        let src_dur = if met.src_dur > 0.0 { met.src_dur } else { self.ff.best_duration(Path::new(src), folder) };
+        let src_dur = if met.src_dur > 0.0 { met.src_dur } else { self.ctx.best_duration(Path::new(src), folder) };
         let out_dur = if met.out_dur > 0.0 {
             met.out_dur
         } else if dst_path.exists() {
-            self.ff.best_duration(Path::new(dst), folder)
+            self.ctx.best_duration(Path::new(dst), folder)
         } else {
             0.0
         };
@@ -889,15 +935,6 @@ impl<'a> Pipe<'a> {
         self.stop_check()?;
         purge_temp(folder);
 
-        // Unprobeable files get deleted further down, so never start on real
-        // media unless the tools themselves are known to run.
-        if dir_has_media(folder) {
-            if let Err(why) = self.ff.tools_ok() {
-                self.stop_check()?;
-                return Err(PipeError::pipeline(folder, "tools", why));
-            }
-        }
-
         // Phase 1: convert .tmp.ts / .tmp.mp4 captures to .mkv
         for suffix in [".tmp.ts", ".tmp.mp4"] {
             let tmps: Vec<PathBuf> = regular_files(folder)
@@ -946,7 +983,7 @@ impl<'a> Pipe<'a> {
         let mut good: Vec<String> = Vec::new();
         for f in &media {
             let path = folder.join(f);
-            let ok = self.ff.probe_ok(&path, folder);
+            let ok = self.ctx.probe_ok(&path, folder);
             // A probe killed by Stop looks like an unreadable file: bail out
             // before anything is deleted on that basis.
             self.stop_check()?;
@@ -958,6 +995,10 @@ impl<'a> Pipe<'a> {
             let size = file_size(&path);
             if ext == ".ts" && !is_mpeg_ts_video(&path) {
                 note(&format!("SKIP non-video .ts (not MPEG-TS): {f}"));
+            } else if ext != ".ts" && size >= 1024 * 1024 && has_container_header(&path) {
+                // A real container the native readers cannot open (unusual
+                // codec or layout): never delete it on that basis.
+                note(&format!("SKIP unreadable {f} ({}): kept untouched", human_bytes(size)));
             } else if ext == ".ts" && size > 0 && size < self.cfg.failed_ts_delete_max_bytes {
                 note(&format!("delete unreadable .ts ({}): {f}", human_bytes(size)));
                 rm(&path);
@@ -1008,8 +1049,8 @@ impl<'a> Pipe<'a> {
                 if ext == ".mkv" {
                     fs::rename(&only_path, &merged)?;
                 } else {
-                    let c = cmd::build_finalize_cmd(&self.opts(), &only);
-                    self.ff.run_ffmpeg(&c, folder, "finalize -> MKV", None, 0, Some(note))?;
+                    let size = file_size(&only_path);
+                    self.run_copy(folder, std::slice::from_ref(&only_path), "0.mkv", TsMode::Files, TrackSel::All, "finalize -> MKV", size, cb)?;
                     rm(&only_path);
                 }
                 if self.cfg.make_links {
@@ -1044,8 +1085,7 @@ impl<'a> Pipe<'a> {
                 if needs_mkv_rewrap(p, merged_exists_before, &good) {
                     let wrapped = format!("{p}.norm.mkv");
                     note(&format!("re-wrap {p} -> MKV (mixed containers)"));
-                    let c = cmd::build_streamcopy_cmd(&self.opts(), p, &wrapped);
-                    match self.run_copy(folder, &c, &format!("re-wrap [{p}]"), file_size(&folder.join(p)), cb) {
+                    match self.run_copy(folder, &[folder.join(p)], &wrapped, TsMode::Files, TrackSel::All, &format!("re-wrap [{p}]"), file_size(&folder.join(p)), cb) {
                         Ok(()) if file_size(&folder.join(&wrapped)) > 0 => {
                             rewrapped_sources.push(p.clone());
                             parts.push(wrapped);
@@ -1080,13 +1120,12 @@ impl<'a> Pipe<'a> {
 
         // Phase 4: concat
         let merged_exists = merged.exists();
-        let concat_txt = write_concat(folder, &parts, merged_exists, "concat_list.txt")?;
         note(&format!("concat {} parts -> MKV", parts.len()));
 
-        let mut total_dur = if merged_exists { self.ff.best_duration(&merged, folder) } else { 0.0 };
+        let mut total_dur = if merged_exists { self.ctx.best_duration(&merged, folder) } else { 0.0 };
         let mut target_bytes = if merged_exists { file_size(&merged) } else { 0 };
         for p in &parts {
-            total_dur += self.ff.best_duration(Path::new(p), folder);
+            total_dur += self.ctx.best_duration(Path::new(p), folder);
             target_bytes += file_size(&folder.join(p));
         }
         self.stop_check()?;
@@ -1106,18 +1145,19 @@ impl<'a> Pipe<'a> {
         };
 
         let mut used: Vec<String> = Vec::new();
-        match self.concat_copy_mkv(folder, &concat_txt, &mut prog, target_bytes, note, "concat copy -> MKV") {
+        match self.concat_copy_mkv(folder, &concat_inputs(folder, &parts, merged_exists), &mut prog, "concat copy -> MKV") {
             Ok(()) => used.extend(parts.iter().cloned()),
             Err(e) if e.is_pipeline() => {
                 self.stop_check()?;
-                note("concat copy failed -> normalize");
+                note(&format!("concat copy failed ({}) -> normalize", head(e.detail(), 200)));
                 let norm = self.normalize_parts(&parts, folder, note)?;
-                let concat_txt2 = write_concat(folder, &norm, merged.exists(), "concat_list_norm.txt")?;
-                match self.concat_copy_mkv(folder, &concat_txt2, &mut prog, target_bytes, note, "concat copy (normalized) -> MKV") {
+                let zero = merged.exists();
+                match self.concat_copy_mkv(folder, &concat_inputs(folder, &norm, zero), &mut prog, "concat copy (normalized) -> MKV") {
                     Ok(()) => {}
                     Err(e) if e.is_pipeline() => {
                         self.stop_check()?;
-                        self.concat_reencode_filter(&norm, folder, note, &mut prog)?;
+                        note(&format!("normalized concat copy failed ({}) -> re-encode", head(e.detail(), 200)));
+                        self.concat_reencode_filter(&norm, folder, zero, note, &mut prog)?;
                     }
                     Err(e) => return Err(e),
                 }
@@ -1288,16 +1328,85 @@ mod tests {
     }
 
     #[test]
-    fn concat_list_written() {
-        let d = temp_dir("concat");
+    fn concat_inputs_order() {
+        let d = Path::new("/x");
         let parts = vec!["1.mkv".to_string(), "2.remux.mkv".to_string()];
-        let name = write_concat(&d, &parts, true, "concat_list.txt").unwrap();
-        let text = fs::read_to_string(d.join(&name)).unwrap();
-        let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines.len(), 3);
-        assert!(lines[0].starts_with("file '") && lines[0].ends_with("/0.mkv'"));
-        assert!(lines[2].ends_with("/2.remux.mkv'"));
-        assert!(!text.contains('\\'));
+        let v = concat_inputs(d, &parts, true);
+        assert_eq!(v, vec![d.join("0.mkv"), d.join("1.mkv"), d.join("2.remux.mkv")]);
+        assert_eq!(concat_inputs(d, &parts, false).len(), 2);
+    }
+
+    #[test]
+    fn container_header_sniffing() {
+        let d = temp_dir("sniff");
+        fs::write(d.join("a.mkv"), [0x1A, 0x45, 0xDF, 0xA3, 0, 0, 0, 0, 0, 0, 0, 0]).unwrap();
+        fs::write(d.join("b.mp4"), b"\0\0\0\x18ftypisom\0\0").unwrap();
+        fs::write(d.join("c.mkv"), b"garbage garbage").unwrap();
+        assert!(has_container_header(&d.join("a.mkv")));
+        assert!(has_container_header(&d.join("b.mp4")));
+        assert!(!has_container_header(&d.join("c.mkv")));
+        assert!(!has_container_header(&d.join("missing")));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    fn pipe_parts() -> (Ctx, PipeCfg, AtomicBool, AtomicBool) {
+        let paths = Paths::resolve(|_| None, Path::new("."));
+        let cfg = PipeCfg::from_settings(&Settings::default(), &paths, serde_json::Value::Null);
+        (Ctx::new(), cfg, AtomicBool::new(false), AtomicBool::new(false))
+    }
+
+    #[test]
+    fn merge_folder_joins_parts_natively() {
+        let d = temp_dir("merge");
+        crate::testmedia::write_mkv(&d.join("1.mkv"), 1.0, 30, true);
+        crate::testmedia::write_mkv(&d.join("2.mkv"), 1.5, 30, true);
+        let (ctx, mut cfg, cuda, purged) = pipe_parts();
+        cfg.fix_pts = false;
+        let pipe = Pipe { ctx: &ctx, cfg: &cfg, cuda: &cuda, purged: &purged };
+        let notes = std::sync::Mutex::new(Vec::<String>::new());
+        let note = |m: &str| notes.lock().unwrap().push(m.to_string());
+        let cb = Cbs { note: &note, gui: None, metric: None };
+        pipe.merge_folder(&d, &cb).unwrap();
+        let left: Vec<String> = regular_files(&d).iter().map(|p| file_name(p)).collect();
+        assert_eq!(left, vec!["0.mkv"], "{:?}", notes.lock().unwrap());
+        let p = crate::media::probe_file(&d.join("0.mkv")).unwrap();
+        assert!((p.best_duration() - 2.5).abs() < 0.15, "{}", p.best_duration());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn mismatched_parts_fall_back_to_normalize_and_reencode() {
+        let d = temp_dir("merge2");
+        crate::testmedia::write_mkv(&d.join("1.mkv"), 1.0, 30, true);
+        crate::testmedia::write_mkv(&d.join("2.mkv"), 1.0, 30, false);
+        let (ctx, mut cfg, cuda, purged) = pipe_parts();
+        cfg.fix_pts = false;
+        let pipe = Pipe { ctx: &ctx, cfg: &cfg, cuda: &cuda, purged: &purged };
+        let notes = std::sync::Mutex::new(Vec::<String>::new());
+        let note = |m: &str| notes.lock().unwrap().push(m.to_string());
+        let cb = Cbs { note: &note, gui: None, metric: None };
+        pipe.merge_folder(&d, &cb).unwrap();
+        let p = crate::media::probe_file(&d.join("0.mkv")).unwrap();
+        assert!(p.sig.has_v && p.sig.has_a);
+        assert!((p.best_duration() - 2.0).abs() < 0.2, "{} {:?}", p.best_duration(), notes.lock().unwrap());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn salvage_and_repair_reencode_natively() {
+        let d = temp_dir("salvage");
+        // 3 s at 30 fps with a 2 s hole in the video timestamps
+        crate::testmedia::write_mkv_with(&d.join("a.mkv"), 3.0, 30, true, |i| if i < 45 { i as f64 / 30.0 } else { i as f64 / 30.0 + 2.0 });
+        let (ctx, cfg, cuda, purged) = pipe_parts();
+        let pipe = Pipe { ctx: &ctx, cfg: &cfg, cuda: &cuda, purged: &purged };
+        let note = |_m: &str| {};
+        let cb = Cbs { note: &note, gui: None, metric: None };
+        assert!(pipe.salvage_reencode(&d, "a.mkv", "s.mkv", false, "t", &cb).unwrap());
+        let s = crate::media::probe_file(&d.join("s.mkv")).unwrap();
+        assert!((s.best_duration() - 5.0).abs() < 0.2, "salvage keeps the hole: {}", s.best_duration());
+        assert!(pipe.repair_timestamps(&d, "a.mkv", "r.mkv", &cb).unwrap());
+        let r = crate::media::probe_file(&d.join("r.mkv")).unwrap();
+        assert!((r.best_duration() - 3.0).abs() < 0.2, "repair closes it: {}", r.best_duration());
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -1317,11 +1426,8 @@ mod tests {
     #[test]
     fn empty_folder_is_nothing_to_do() {
         let d = temp_dir("empty");
-        let ff = Ff::new("ffmpeg-missing-xyz", "ffprobe-missing-xyz");
-        let paths = Paths::resolve(|_| None, Path::new("."));
-        let cfg = PipeCfg::from_settings(&Settings::default(), &paths, serde_json::Value::Null);
-        let (cuda, purged) = (AtomicBool::new(false), AtomicBool::new(false));
-        let pipe = Pipe { ff: &ff, cfg: &cfg, cuda: &cuda, purged: &purged };
+        let (ctx, cfg, cuda, purged) = pipe_parts();
+        let pipe = Pipe { ctx: &ctx, cfg: &cfg, cuda: &cuda, purged: &purged };
         let notes = std::sync::Mutex::new(Vec::<String>::new());
         let note = |m: &str| notes.lock().unwrap().push(m.to_string());
         let cb = Cbs { note: &note, gui: None, metric: None };
@@ -1329,7 +1435,7 @@ mod tests {
         assert_eq!(notes.lock().unwrap().as_slice(), ["nothing to do"]);
 
         // Stop is honoured before any work starts.
-        ff.request_stop();
+        ctx.request_stop();
         assert_eq!(pipe.merge_folder(&d, &cb), Err(PipeError::Stop));
         let _ = fs::remove_dir_all(&d);
     }

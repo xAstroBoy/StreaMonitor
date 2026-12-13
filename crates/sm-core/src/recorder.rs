@@ -98,6 +98,6 @@ pub enum RecordOutcome {
     Cancelled,
     /// Chunk boundary: restart recording at once.
     Chunk,
-    /// Failed (network, ffmpeg, etc.).
+    /// Failed (network, muxer, etc.).
     Failed,
 }

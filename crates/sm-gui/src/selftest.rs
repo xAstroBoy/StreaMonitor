@@ -896,7 +896,7 @@ fn script() -> Vec<Step> {
         st.draft.filename_format.push_str("_x");
         st.draft.downloads_dir.push("sub");
         st.draft.verify_ssl = !st.draft.verify_ssl;
-        st.draft.ffmpeg.speed_low_threshold += 0.01;
+        st.draft.recorder.speed_low_threshold += 0.01;
         st.draft.encoding.crf += 1;
         t.check("edits mark the editor dirty", st.dirty(), String::new());
         let cfg = st.draft.clone();

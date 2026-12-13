@@ -10,6 +10,9 @@ serde_json.workspace = true
 clap.workspace = true
 image.workspace = true
 parking_lot.workspace = true
+sm-decode = { path = "../../crates/sm-decode" }
+# Native remux (timestamp repair) and in-place MKV edits (cover, tags, VR).
+sm-recorder = { path = "../../crates/sm-recorder" }
 # Same backend/features as sm-gui: with the `glow` feature `App::on_exit`
 # takes the GL context, so the feature set must not depend on which other
 # workspace crates are built alongside.
