@@ -5,4 +5,24 @@ edition.workspace = true
 
 [dependencies]
 sm-core.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+parking_lot.workspace = true
+bytes.workspace = true
+regex.workspace = true
+once_cell.workspace = true
+async-trait.workspace = true
 
+# Browser TLS / HTTP2 fingerprint (replaces libcurl-impersonate). Pinned:
+# both crates are release candidates and change API between RCs.
+wreq = { version = "=6.0.0-rc.31", features = ["socks", "gzip", "brotli", "deflate", "zstd", "stream"] }
+wreq-util = { version = "=3.0.0-rc.14" }
+
+sha2 = "0.10"
+base64 = "0.22"
+percent-encoding = "2"

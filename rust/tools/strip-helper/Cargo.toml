@@ -2,6 +2,18 @@
 name = "strip-helper"
 version.workspace = true
 edition.workspace = true
+description = "StripHelper - remux & merge pipeline for StreaMonitor recordings"
+
+[[bin]]
+name = "StripHelper"
+path = "src/main.rs"
 
 [dependencies]
-sm-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+eframe = "0.34"
+rfd = "0.15"
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.52"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console"] }

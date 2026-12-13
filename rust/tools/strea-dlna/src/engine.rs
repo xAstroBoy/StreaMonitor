@@ -1,0 +1,412 @@
+//! The server engine: owns the configuration, the library, the diagnostics hub
+//! and the network services. Both front ends (egui GUI and `--headless`) drive
+//! the same [`Engine`]; every setting and folder change goes through it, is
+//! persisted, and takes effect immediately.
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering::Relaxed};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use md5::{Digest, Md5};
+use parking_lot::RwLock;
+
+use crate::config::{same_path, Config, FolderConfig};
+use crate::library::Library;
+use crate::metrics::Hub;
+use crate::streamonitor::{self, SmStatus};
+use crate::thumbs::Thumbs;
+use crate::{http, ssdp};
+
+/// .NET `new Guid(byte[16]).ToString()`: the first three groups are little-endian.
+fn guid_from_bytes(b: [u8; 16]) -> String {
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[3], b[2], b[1], b[0], b[5], b[4], b[7], b[6], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
+    )
+}
+
+/// Stable per machine + name, and identical to the id the C# server used, so
+/// players do not accumulate duplicate servers after the switch.
+pub fn device_uuid(machine: &str, name: &str) -> String {
+    let h: [u8; 16] = Md5::digest(format!("StreaDLNA|{machine}|{name}").as_bytes()).into();
+    format!("uuid:{}", guid_from_bytes(h))
+}
+
+pub fn machine_name() -> String {
+    std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_else(|_| "localhost".into())
+}
+
+/// The address of the interface the default route uses (no packet is sent).
+pub fn local_ip() -> Ipv4Addr {
+    let probe = || -> std::io::Result<IpAddr> {
+        let s = std::net::UdpSocket::bind("0.0.0.0:0")?;
+        s.connect("8.8.8.8:65530")?;
+        Ok(s.local_addr()?.ip())
+    };
+    match probe() {
+        Ok(IpAddr::V4(ip)) if !ip.is_unspecified() => ip,
+        _ => Ipv4Addr::LOCALHOST,
+    }
+}
+
+pub struct Engine {
+    pub hub: Arc<Hub>,
+    pub library: Arc<Library>,
+    pub thumbs: Thumbs,
+    cfg: RwLock<Config>,
+    config_path: Option<PathBuf>,
+    pub uuid: String,
+    pub local_ip: Ipv4Addr,
+    port: AtomicU16,
+    sm_status: RwLock<SmStatus>,
+    sm_downloads: RwLock<Option<PathBuf>>,
+    sm_recordings: RwLock<Vec<streamonitor::Recording>>,
+    /// Separate API session for preview images (never blocks the poller).
+    sm_preview: parking_lot::Mutex<Option<streamonitor::Client>>,
+    ssdp_status: RwLock<String>,
+    pub started: Instant,
+    stop: AtomicBool,
+}
+
+/// A started engine; dropping it does NOT stop the server, call [`Running::stop`].
+pub struct Running {
+    pub engine: Arc<Engine>,
+    pub addr: SocketAddr,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+    ssdp: Option<ssdp::Ssdp>,
+}
+
+impl Engine {
+    /// `config_path = None` keeps everything in memory (tests).
+    pub fn new(cfg: Config, config_path: Option<PathBuf>) -> Arc<Engine> {
+        let hub = Arc::new(Hub::new());
+        let library = Library::new(hub.clone(), cfg.live.heuristic_secs);
+        let engine = Arc::new(Engine {
+            uuid: device_uuid(&machine_name(), &cfg.name),
+            local_ip: local_ip(),
+            port: AtomicU16::new(cfg.port),
+            hub,
+            library,
+            thumbs: Thumbs::default(),
+            sm_status: RwLock::new(if cfg.streamonitor.enabled { SmStatus::Connecting } else { SmStatus::Disabled }),
+            sm_downloads: RwLock::new(None),
+            sm_recordings: RwLock::new(Vec::new()),
+            sm_preview: parking_lot::Mutex::new(None),
+            ssdp_status: RwLock::new("not started".into()),
+            cfg: RwLock::new(cfg),
+            config_path,
+            started: Instant::now(),
+            stop: AtomicBool::new(false),
+        });
+        engine.library.set_folders(&engine.cfg.read().folders.clone());
+        engine
+    }
+
+    pub fn config(&self) -> Config {
+        self.cfg.read().clone()
+    }
+
+    pub fn config_path(&self) -> Option<&Path> {
+        self.config_path.as_deref()
+    }
+
+    /// The port actually bound (differs from the configured one for port 0).
+    pub fn port(&self) -> u16 {
+        self.port.load(Relaxed)
+    }
+
+    pub fn base_url(&self) -> String {
+        format!("http://{}:{}", self.local_ip, self.port())
+    }
+
+    pub fn streamonitor_status(&self) -> SmStatus {
+        self.sm_status.read().clone()
+    }
+
+    /// StreaMonitor's downloads directory, when known (API or settings file).
+    pub fn streamonitor_downloads(&self) -> Option<PathBuf> {
+        self.sm_downloads.read().clone()
+    }
+
+    /// What StreaMonitor says about a file it is recording (model, site).
+    pub fn recording_info(&self, path: &str) -> Option<streamonitor::Recording> {
+        let n = crate::config::norm(path);
+        self.sm_recordings.read().iter().find(|r| crate::live::suffix_match(&n, &crate::config::norm(&r.file))).cloned()
+    }
+
+    /// A current picture of a recording in progress: StreaMonitor's latest
+    /// preview frame when it has one, else a frame grabbed near the end of the
+    /// file. Blocking (network / ffmpeg): call from a worker thread.
+    pub fn live_preview(&self, path: &str) -> Option<Vec<u8>> {
+        if let Some(rec) = self.recording_info(path) {
+            let cfg = self.cfg.read().streamonitor.clone();
+            let mut slot = self.sm_preview.lock();
+            if !slot.as_ref().is_some_and(|c| c.matches(&cfg)) {
+                *slot = None;
+            }
+            if let Some(jpg) = slot.get_or_insert_with(|| streamonitor::Client::new(&cfg)).preview(&rec.username, &rec.site) {
+                return Some(jpg);
+            }
+        }
+        let age = std::fs::metadata(path).ok().and_then(|m| m.created().ok()).and_then(|c| c.elapsed().ok()).map_or(0.0, |d| d.as_secs_f64());
+        // a little before the live edge; fall back to the first frame
+        self.thumbs.grab(path, (age * 0.9 - 2.0).max(0.0) as i32).or_else(|| self.thumbs.grab(path, 0))
+    }
+
+    pub fn ssdp_status(&self) -> String {
+        self.ssdp_status.read().clone()
+    }
+
+    /// Change the configuration; saved and applied at once (the HTTP port and
+    /// the friendly name only apply after a restart).
+    pub fn update_config(&self, f: impl FnOnce(&mut Config)) {
+        let (new, folders_changed) = {
+            let mut cfg = self.cfg.write();
+            let before = cfg.folders.clone();
+            f(&mut cfg);
+            (cfg.clone(), before != cfg.folders)
+        };
+        self.library.live.set_heuristic_secs(new.live.heuristic_secs);
+        if folders_changed {
+            self.library.set_folders(&new.folders);
+        }
+        if !new.streamonitor.enabled {
+            *self.sm_status.write() = SmStatus::Disabled;
+            self.library.live.set_api_files(Vec::new());
+        }
+        if let Some(p) = &self.config_path {
+            if let Err(e) = new.save(p) {
+                self.hub.error(format!("cannot save {}: {e}", p.display()));
+            }
+        }
+    }
+
+    pub fn add_folder(&self, path: &Path) -> Result<(), String> {
+        let path = PathBuf::from(path.to_string_lossy().trim().trim_matches('"'));
+        if path.as_os_str().is_empty() || !path.is_dir() {
+            return Err(format!("Not a folder: {}", path.display()));
+        }
+        if self.cfg.read().has_folder(&path) {
+            return Err(format!("Already shared: {}", path.display()));
+        }
+        self.hub.info(format!("folder added: {}", path.display()));
+        self.update_config(|c| c.folders.push(FolderConfig { path, enabled: true }));
+        Ok(())
+    }
+
+    pub fn remove_folder(&self, path: &Path) -> bool {
+        let had = self.cfg.read().has_folder(path);
+        if had {
+            self.hub.info(format!("folder removed: {}", path.display()));
+            self.update_config(|c| c.folders.retain(|f| !same_path(&f.path, path)));
+        }
+        had
+    }
+
+    pub fn set_folder_enabled(&self, path: &Path, enabled: bool) {
+        self.update_config(|c| {
+            for f in c.folders.iter_mut().filter(|f| same_path(&f.path, path)) {
+                f.enabled = enabled;
+            }
+        });
+    }
+
+    /// Rescan one folder, or all of them.
+    pub fn rescan(&self, path: Option<&Path>) {
+        self.library.rescan(path);
+    }
+
+    /// Bind the HTTP listener and start SSDP and the background workers.
+    pub async fn start(self: &Arc<Self>) -> std::io::Result<Running> {
+        let cfg = self.config();
+        let listener = tokio::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, cfg.port))).await?;
+        let addr = listener.local_addr()?;
+        self.port.store(addr.port(), Relaxed);
+        self.stop.store(false, Relaxed);
+
+        let mut tasks = Vec::new();
+        let engine = self.clone();
+        tasks.push(tokio::spawn(async move {
+            if let Err(e) = http::serve(engine.clone(), listener).await {
+                engine.hub.error(format!("HTTP server stopped: {e}"));
+            }
+        }));
+
+        // SSDP failure is not fatal: clients can still be pointed at the URL.
+        let ssdp = if cfg.ssdp {
+            match ssdp::Ssdp::start(self.local_ip, addr.port(), &self.uuid, self.hub.clone()).await {
+                Ok(s) => {
+                    *self.ssdp_status.write() = format!("advertising on {}", self.local_ip);
+                    Some(s)
+                }
+                Err(e) => {
+                    *self.ssdp_status.write() = format!("unavailable: {e}");
+                    self.hub.error(format!("SSDP unavailable ({e}); discovery is off, the server still works at {}", self.base_url()));
+                    None
+                }
+            }
+        } else {
+            *self.ssdp_status.write() = "disabled".into();
+            None
+        };
+
+        // once a second: throughput samples, live-file polling, periodic rescans
+        let engine = self.clone();
+        tasks.push(tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(1));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut last = Instant::now();
+            let mut last_rescan = Instant::now();
+            loop {
+                tick.tick().await;
+                engine.hub.sample(last.elapsed(), Duration::from_secs(120));
+                last = Instant::now();
+                let e2 = engine.clone();
+                let _ = tokio::task::spawn_blocking(move || e2.library.live.poll()).await;
+                let every = engine.cfg.read().rescan_minutes;
+                if every > 0 && last_rescan.elapsed() >= Duration::from_secs(every * 60) {
+                    last_rescan = Instant::now();
+                    engine.library.rescan(None);
+                }
+            }
+        }));
+
+        let engine = self.clone();
+        let spawned = std::thread::Builder::new().name("streamonitor".into()).spawn(move || engine.streamonitor_loop());
+        if let Err(e) = spawned {
+            self.hub.error(format!("cannot start StreaMonitor poller: {e}"));
+        }
+
+        self.hub.info(format!("{} serving at {} ({})", cfg.name, self.base_url(), self.uuid));
+        Ok(Running { engine: self.clone(), addr, tasks, ssdp })
+    }
+
+    /// Poll StreaMonitor for the files being recorded and for its downloads dir.
+    fn streamonitor_loop(self: Arc<Self>) {
+        let mut client: Option<streamonitor::Client> = None;
+        let mut last_error = String::new();
+        let mut next_dir_check = Instant::now();
+        let mut failures = 0u32;
+        while !self.stop.load(Relaxed) {
+            let cfg = self.cfg.read().streamonitor.clone();
+            if !cfg.enabled {
+                client = None;
+                std::thread::sleep(Duration::from_millis(500));
+                continue;
+            }
+            if !client.as_ref().is_some_and(|c| c.matches(&cfg)) {
+                client = None; // endpoint or credentials changed
+            }
+            let c = client.get_or_insert_with(|| streamonitor::Client::new(&cfg));
+            match c.poll() {
+                Ok((bots, recs)) => {
+                    let files: Vec<String> = recs.iter().map(|r| r.file.clone()).collect();
+                    *self.sm_recordings.write() = recs;
+                    if !last_error.is_empty() || *self.sm_status.read() == SmStatus::Connecting {
+                        self.hub.info(format!("StreaMonitor connected at {} ({bots} bots)", cfg.base_url));
+                        last_error.clear();
+                    }
+                    *self.sm_status.write() = SmStatus::Connected { bots, recording: files.len() };
+                    self.library.live.set_api_files(files);
+                }
+                Err(e) => {
+                    if e != last_error {
+                        self.hub.warn(format!("StreaMonitor API: {e} (live files are detected by growth only)"));
+                        last_error = e.clone();
+                    }
+                    *self.sm_status.write() = SmStatus::Error(e);
+                    self.sm_recordings.write().clear();
+                    self.library.live.set_api_files(Vec::new());
+                }
+            }
+            // downloads dir: API first (authoritative), settings file as fallback
+            if Instant::now() >= next_dir_check {
+                next_dir_check = Instant::now() + Duration::from_secs(30);
+                let settings = streamonitor::find_settings(&cfg);
+                let from_api = c.downloads_dir().ok().flatten().map(PathBuf::from);
+                let dir = match from_api {
+                    Some(d) if d.is_absolute() => Some(d),
+                    // relative to StreaMonitor's working directory, which only the settings file reveals
+                    Some(d) => settings.as_ref().and_then(|s| s.file.parent().map(|b| b.join(&d))),
+                    None => settings.and_then(|s| s.downloads_dir),
+                };
+                if let Some(d) = dir.filter(|d| d.is_dir()) {
+                    *self.sm_downloads.write() = Some(d.clone());
+                    if cfg.auto_add_downloads_dir && !self.cfg.read().has_folder(&d) {
+                        match self.add_folder(&d) {
+                            Ok(()) => self.hub.info(format!("sharing StreaMonitor downloads folder {}", d.display())),
+                            Err(e) => self.hub.warn(e),
+                        }
+                    }
+                }
+            }
+            // back off while StreaMonitor is down / rejects the login (no log spam on its side)
+            failures = if last_error.is_empty() { 0 } else { (failures + 1).min(5) };
+            let wait = Duration::from_secs((cfg.poll_secs.clamp(1, 60) << failures).min(60));
+            let t = Instant::now();
+            while t.elapsed() < wait && !self.stop.load(Relaxed) {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+    }
+}
+
+impl Running {
+    /// Say goodbye on SSDP and stop serving.
+    pub async fn stop(self) {
+        self.engine.stop.store(true, Relaxed);
+        if let Some(s) = self.ssdp {
+            s.shutdown().await;
+        }
+        for t in &self.tasks {
+            t.abort();
+        }
+        self.engine.hub.info("server stopped");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uuid_is_stable_and_matches_the_dotnet_layout() {
+        assert_eq!(device_uuid("PC", "StreaMonitor"), device_uuid("PC", "StreaMonitor"));
+        assert_ne!(device_uuid("PC", "StreaMonitor"), device_uuid("PC", "Movies"));
+        let h: [u8; 16] = Md5::digest(b"StreaDLNA|PC|StreaMonitor").into();
+        let u = device_uuid("PC", "StreaMonitor");
+        assert!(u.starts_with("uuid:"));
+        // first group is the first four hash bytes reversed
+        assert_eq!(&u[5..13], format!("{:02x}{:02x}{:02x}{:02x}", h[3], h[2], h[1], h[0]));
+        assert_eq!(u.len(), 5 + 36);
+    }
+
+    #[test]
+    fn folder_changes_persist_and_apply() {
+        let dir = tempfile::tempdir().unwrap();
+        let media = tempfile::tempdir().unwrap();
+        std::fs::write(media.path().join("a.mkv"), b"x").unwrap();
+        let cfg_path = dir.path().join("c.json");
+        let mut cfg = Config::default();
+        cfg.streamonitor.enabled = false;
+        let e = Engine::new(cfg, Some(cfg_path.clone()));
+
+        assert!(e.add_folder(Path::new("Z:\\definitely\\missing")).is_err());
+        e.add_folder(media.path()).unwrap();
+        assert!(e.add_folder(media.path()).unwrap_err().contains("Already shared"));
+        let saved = Config::load(&cfg_path).unwrap().unwrap();
+        assert_eq!(saved.folders, vec![FolderConfig { path: media.path().into(), enabled: true }]);
+        assert_eq!(e.library.folders().len(), 1);
+
+        e.set_folder_enabled(media.path(), false);
+        assert!(!Config::load(&cfg_path).unwrap().unwrap().folders[0].enabled);
+        assert!(!e.library.folders()[0].enabled);
+
+        assert!(e.remove_folder(media.path()));
+        assert!(!e.remove_folder(media.path()));
+        assert!(Config::load(&cfg_path).unwrap().unwrap().folders.is_empty());
+        assert!(e.library.folders().is_empty());
+    }
+}

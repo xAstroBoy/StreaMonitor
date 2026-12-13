@@ -1,14 +1,68 @@
-//! HLS recorder. (recorder agent)
+//! StreaMonitor recorder: native HLS recording through an `ffmpeg` child
+//! process, the external N_m3u8DL-RE recorder, live previews, contact
+//! sheets and in-place Matroska metadata editing.
+//!
+//! Entry points:
+//! - [`record`] / [`record_with`]: record one stream.
+//! - [`generate_thumbnail`] / [`contact_sheet`]: contact sheet of a file.
+//! - [`mkv_edit`], [`media`]: post-processing helpers.
+
+pub mod feeder;
+pub mod ffmpeg;
+pub mod fmp4;
+pub mod http;
+pub mod logic;
+pub mod m3u8;
+pub mod media;
+pub mod mkv_edit;
+pub mod nm3u8dl;
+mod recorder;
+pub mod thumbnail;
+
+pub use ffmpeg::PreviewOptions;
+pub use http::{Denial, FetchResponse, Fetcher, NetFetcher, ReqwestFetcher, SiteFetcher};
+pub use recorder::{part_path, AudioSink, RecorderOptions};
+pub use thumbnail::{contact_sheet, contact_sheet_with_cancel, SheetFormat, SheetInfo, SheetOptions};
+
 use sm_core::config::AppConfig;
 use sm_core::recorder::{RecordOutcome, RecordRequest};
+use std::path::{Path, PathBuf};
 
 /// Record one stream until it ends, fails, hits a chunk boundary or is
 /// cancelled. Emits progress through `req.events`.
-pub async fn record(_cfg: &AppConfig, _req: RecordRequest) -> RecordOutcome {
-    RecordOutcome::Failed
+pub async fn record(cfg: &AppConfig, req: RecordRequest) -> RecordOutcome {
+    record_with(cfg, req, RecorderOptions::default()).await
 }
 
-/// Build a contact-sheet thumbnail next to a finished recording.
-pub async fn generate_thumbnail(_cfg: &AppConfig, _video: &std::path::Path) -> anyhow::Result<std::path::PathBuf> {
-    anyhow::bail!("not implemented")
+/// [`record`] with explicit options (preview settings, HTTP client, live
+/// audio sink).
+///
+/// Sites that prefer the external recorder get N_m3u8DL-RE when it is
+/// installed, previews are disabled (it cannot provide them) and files are
+/// not chunked by size; everything else uses the built-in recorder.
+pub async fn record_with(cfg: &AppConfig, req: RecordRequest, opts: RecorderOptions) -> RecordOutcome {
+    let preview_wanted = opts.preview.as_ref().map(|p| p.enabled).unwrap_or(cfg.enable_preview_capture);
+    if req.site.info().prefer_external_recorder && !preview_wanted && opts.audio.is_none() && cfg.recording_mode != 1 {
+        let binary = cfg.n_m3u8dl_path.clone();
+        if tokio::task::spawn_blocking(move || nm3u8dl::is_available(&binary)).await.unwrap_or(false) {
+            return nm3u8dl::record(cfg, req).await;
+        }
+    }
+    recorder::run(cfg, req, opts).await
+}
+
+/// Path of the contact sheet that belongs to `video`: `name.thumb.jpg`.
+pub fn thumbnail_path(video: &Path) -> PathBuf {
+    video.with_extension("thumb.jpg")
+}
+
+/// Build a contact-sheet thumbnail next to a finished recording, with the
+/// layout from `AppConfig::thumbnail_*`.
+pub async fn generate_thumbnail(cfg: &AppConfig, video: &Path) -> anyhow::Result<PathBuf> {
+    let ffmpeg = cfg.ffmpeg_path.clone();
+    let video = video.to_path_buf();
+    let output = thumbnail_path(&video);
+    let opts = SheetOptions::from_config(cfg);
+    let info = tokio::task::spawn_blocking(move || contact_sheet(&ffmpeg, &video, &output, &opts)).await??;
+    Ok(info.path)
 }

@@ -1,0 +1,6 @@
+# wreq builds BoringSSL, which needs NASM and libclang on Windows.
+# These are this machine's defaults; set the same variables in your
+# environment to override them (force = false).
+[env]
+LIBCLANG_PATH = { value = "C:/Program Files (x86)/Microsoft Visual Studio/18/BuildTools/VC/Tools/Llvm/x64/bin", force = false }
+ASM_NASM = { value = "C:/vcpkg/downloads/tools/nasm/nasm-3.01/nasm.exe", force = false }

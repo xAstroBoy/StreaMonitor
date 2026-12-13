@@ -5,5 +5,23 @@ edition.workspace = true
 
 [dependencies]
 sm-core.workspace = true
-sm-net.workspace = true
 anyhow.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+async-trait.workspace = true
+bytes.workspace = true
+tracing.workspace = true
+parking_lot.workspace = true
+url.workspace = true
+image.workspace = true
+# Default segment fetcher: the browser-impersonating client (CDNs reject
+# other TLS fingerprints).
+sm-net.workspace = true
+# Plain alternative fetcher (`ReqwestFetcher`), for tools and tests.
+reqwest = { version = "0.12", default-features = false, features = ["default-tls", "http2", "gzip", "brotli", "socks"] }
+# Contact-sheet text: system TTF through ab_glyph, 8x8 bitmap as fallback.
+ab_glyph = "0.2"
+font8x8 = "0.3"
+
+[dev-dependencies]
+tempfile = "3"

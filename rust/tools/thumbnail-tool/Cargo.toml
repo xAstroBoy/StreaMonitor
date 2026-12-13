@@ -2,6 +2,15 @@
 name = "thumbnail-tool"
 version.workspace = true
 edition.workspace = true
+description = "Batch video thumbnail (contact sheet) generator with MKV cover embedding"
 
 [dependencies]
-sm-core.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true
+clap.workspace = true
+image.workspace = true
+parking_lot.workspace = true
+eframe = "0.34"
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.52"

@@ -2,6 +2,41 @@
 name = "strea-dlna"
 version.workspace = true
 edition.workspace = true
+description = "DLNA/UPnP MediaServer for the StreaMonitor library: engine library + egui GUI + headless mode"
+
+[lib]
+name = "strea_dlna"
+path = "src/lib.rs"
+
+[[bin]]
+name = "strea-dlna"
+path = "src/main.rs"
+
+[features]
+default = ["gui"]
+# The egui front end. Build with `--no-default-features` for a headless-only
+# binary (service / Docker).
+gui = ["dep:eframe", "dep:rfd", "dep:image"]
 
 [dependencies]
-sm-core.workspace = true
+tokio.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+bytes.workspace = true
+parking_lot.workspace = true
+dashmap.workspace = true
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json", "form", "query"] }
+socket2 = "0.5"
+md-5 = "0.10"
+sha1 = "0.10"
+base64 = "0.22"
+ureq = { version = "2", default-features = false, features = ["json"] }
+notify = "8"
+eframe = { version = "0.34", optional = true }
+rfd = { version = "0.15", optional = true }
+image = { workspace = true, optional = true }
+
+[dev-dependencies]
+tempfile = "3"

@@ -3,7 +3,27 @@ name = "sm-app"
 version.workspace = true
 edition.workspace = true
 
+[[bin]]
+name = "streamonitor-cli"
+path = "src/bin/streamonitor-cli.rs"
+
 [dependencies]
 sm-core.workspace = true
 sm-sites.workspace = true
 sm-recorder.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+futures.workspace = true
+async-trait.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+parking_lot.workspace = true
+chrono.workspace = true
+# Webhook notifications only; same version and TLS backend as sm-recorder
+reqwest = { version = "0.12", default-features = false, features = ["default-tls"] }
+sysinfo ={ version = "0.38", default-features = false, features = ["system", "disk"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

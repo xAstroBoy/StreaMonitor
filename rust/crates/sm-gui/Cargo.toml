@@ -5,4 +5,28 @@ edition.workspace = true
 
 [dependencies]
 sm-core.workspace = true
+tokio.workspace = true
+anyhow.workspace = true
+parking_lot.workspace = true
+chrono.workspace = true
+bytes.workspace = true
+image = { workspace = true, features = ["ico"] }
+serde.workspace = true
+serde_json.workspace = true
+# Small blocking HTTP client for site preview images (runs on the blocking pool).
+ureq = { version = "2", default-features = false, features = ["tls"] }
 
+eframe = { version = "0.34", default-features = false, features = ["glow", "default_fonts"] }
+egui_extras = { version = "0.34", default-features = false }
+cpal = "0.18"
+tray-icon = { version = "0.21", default-features = false }
+open = "5"
+rfd = { version = "0.15", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.55"
+
+[dev-dependencies]
+async-trait.workspace = true
+tokio.workspace = true
+serde_json.workspace = true

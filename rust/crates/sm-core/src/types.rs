@@ -374,6 +374,9 @@ pub struct BotState {
     /// Version of the latest preview frame (0 = none). Clients use this to
     /// avoid re-fetching an unchanged thumbnail.
     pub preview_version: u64,
+    /// The model is live but the recording waits for a free slot
+    /// (`max_concurrent_recordings`).
+    pub waiting_for_slot: bool,
 }
 
 impl BotState {
@@ -405,6 +408,7 @@ impl BotState {
             last_error: String::new(),
             last_http_code: 0,
             preview_version: 0,
+            waiting_for_slot: false,
         }
     }
 }
