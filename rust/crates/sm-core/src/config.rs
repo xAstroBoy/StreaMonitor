@@ -1706,6 +1706,8 @@ mod tests {
         back.apply_file_json(&j);
         // Loading created the plain options entry for CB
         cfg.site_options.insert("CB".into(), SiteOptions::default());
+        // ...and filled in the VR defaults, as it does for every file
+        cfg.site_vr_defaults = back.site_vr_defaults.clone();
         assert_eq!(back, cfg);
 
         // Hooks with neither URL nor command are dropped; limits apply

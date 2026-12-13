@@ -237,7 +237,8 @@ impl Notifier {
                 let encoded: Vec<(&str, String)> = values.iter().map(|(k, v)| (*k, url_encode(v))).collect();
                 let refs: Vec<(&str, &str)> = encoded.iter().map(|(k, v)| (*k, v.as_str())).collect();
                 let url = fill(&hook.url, &refs);
-                let call = self.outside.post_json(&url, &notice.to_json());
+                let body = notice.to_json();
+                let call = self.outside.post_json(&url, &body);
                 match tokio::time::timeout(WEBHOOK_TIMEOUT, call).await {
                     Ok(Ok(())) => tracing::debug!("Notification '{}' sent for {}", notice.event, notice.username),
                     Ok(Err(e)) => tracing::warn!("Notification webhook failed ({}): {e}", notice.event),
