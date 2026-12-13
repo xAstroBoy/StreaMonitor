@@ -21,6 +21,15 @@ Grab a build from the [Releases](https://github.com/xAstroBoy/StreaMonitor/relea
 **No FFmpeg needed.** StreaMonitor records, joins and repairs recordings and
 makes previews in-process (pure Rust demuxers and Matroska/MP4/MPEG-TS
 muxers). An `ffmpeg_path` left in an older `app_config.json` is ignored.
+StripHelper transcodes natively (NVENC on NVIDIA GPUs, otherwise Media
+Foundation or OpenH264). Every recording is tagged with the model, site,
+start time and source URL (the URL is left out in incognito mode). An
+interrupted recording stays playable, and is repaired the next time
+StreaMonitor starts.
+
+The HEVC decoder (`crates/sm-hevc`), `crates/sm-decode` and StripHelper contain
+code ported from FFmpeg and are licensed LGPL-2.1-or-later; see the `NOTICE`
+file in each.
 
 ## Running
 
