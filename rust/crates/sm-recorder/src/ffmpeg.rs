@@ -488,6 +488,7 @@ pub fn preview_frame_from_jpeg(jpeg: Vec<u8>) -> Option<PreviewFrame> {
         height,
         version: PREVIEW_VERSION.fetch_add(1, Ordering::Relaxed) + 1,
         jpeg: Some(Bytes::from(jpeg)),
+        pts_ms: None,
     })
 }
 

@@ -26,6 +26,7 @@
 
 use crate::feeder::{self, Continuity, FeedEnd, Feeder, FeederConfig, StartError};
 use crate::ffmpeg::{self, Input, Plan, PreviewOptions, Session};
+use crate::live::LiveTier;
 use crate::http::{Fetcher, NetFetcher, SiteFetcher};
 use crate::logic::{is_portrait, reconnect_delay, restart_backoff, ChunkPolicy, OrientationWatch, SpeedTracker, Stall, StallDetector};
 use bytes::Bytes;
@@ -62,6 +63,9 @@ pub struct RecorderOptions {
     /// Keep `name.pieceNN.ext` files instead of joining them when the
     /// muxer had to be restarted.
     pub keep_parts: bool,
+    /// Settings of the on-demand smooth live view (`RecordRequest::live`).
+    /// `None`: defaults.
+    pub live: Option<crate::live::LiveOptions>,
 }
 
 type LogFn = Arc<dyn Fn(Level, String) + Send + Sync>;
@@ -278,6 +282,7 @@ async fn run_part(
     stats: &mut RecordingStats,
     dims: &mut Option<(u32, u32)>,
     watch: &mut Option<OrientationWatch>,
+    live: &mut LiveTier,
 ) -> PartResult {
     let cfg = sh.cfg;
     let emit = &sh.req.events;
@@ -296,10 +301,12 @@ async fn run_part(
         tokio::select! {
             biased;
             _ = sh.req.cancel.cancelled() => break PartEnd::Cancelled,
+            _ = live.changed() => live.upkeep().await,
             data = recv_opt(feeder) => match data {
                 Some(bytes) => {
                     let now = Instant::now();
                     if let Some(o) = outage.take() {
+                        live.resync();
                         (sh.log)(Level::INFO, format!("Stream is back after {}s - continuing the same file", now.duration_since(o.since).as_secs()));
                         stall = StallDetector::new(now);
                         speed = SpeedTracker::new(Duration::from_secs(30));
@@ -313,6 +320,8 @@ async fn run_part(
                         let summary = session.progress.lock().error_summary();
                         break PartEnd::Restart { why: format!("ffmpeg stopped accepting data: {summary}") };
                     }
+                    // Same bytes for the live view, when someone watches.
+                    live.chunk(&bytes).await;
                 }
                 None => {
                     let end = feeder.as_ref().and_then(|f| *f.shared.end.lock());
@@ -357,6 +366,7 @@ async fn run_part(
             },
             _ = tick.tick() => {
                 let now = Instant::now();
+                live.upkeep().await;
                 if let Some(status) = session.exited() {
                     let summary = session.progress.lock().error_summary();
                     if sh.direct {
@@ -592,6 +602,7 @@ pub(crate) async fn run(cfg: &AppConfig, req: RecordRequest, opts: RecorderOptio
         let emit = emit.clone();
         Arc::new(move |frame| emit(RecorderEvent::Preview(frame)))
     };
+    let mut live = LiveTier::new(req.live.clone(), opts.live.clone().unwrap_or_default(), &cfg.ffmpeg_path, preview.enabled, emit.clone(), log.clone());
     let info = req.site.info();
     let select = ResolutionSelect { wanted_height: cfg.resolution, pref: cfg.resolution_pref };
     let can_direct = info.allow_ffmpeg_network_fetch && !req.source.needs_playlist_rewrite && req.source.audio_url.is_none();
@@ -739,7 +750,7 @@ pub(crate) async fn run(cfg: &AppConfig, req: RecordRequest, opts: RecorderOptio
             emit(RecorderEvent::Started { file: file.clone() });
         }
 
-        let result = run_part(&sh, &mut feed, &mut source, session, prior_bytes, &mut stats, &mut dims, &mut watch).await;
+        let result = run_part(&sh, &mut feed, &mut source, session, prior_bytes, &mut stats, &mut dims, &mut watch, &mut live).await;
         if let Some(f) = feed.take() {
             f.stop().await;
         }

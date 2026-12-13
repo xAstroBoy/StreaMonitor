@@ -4,7 +4,7 @@
 
 use crate::limits::{RecordingSlots, SitePacers, SlotGuard};
 use crate::paths;
-use crate::preview::PreviewBuffer;
+use crate::preview::{LiveHub, PreviewBuffer};
 use crate::rec::Recorder;
 use crate::sites::is_vr_slug;
 use crate::timing::{self, AfterDownload, LoopState, OrientationTrack, Step, Timings};
@@ -117,6 +117,8 @@ pub struct Bot {
     last_end: Mutex<Option<RecordingEnd>>,
 
     preview: PreviewBuffer,
+    /// Picture and sound for large live views, and who is watching.
+    live: LiveHub,
 }
 
 struct RecordingEnd {
@@ -161,6 +163,7 @@ impl Bot {
             session_files: Mutex::new(Vec::new()),
             last_end: Mutex::new(None),
             preview: PreviewBuffer::new(),
+            live: LiveHub::default(),
         })
     }
 
@@ -495,6 +498,20 @@ impl Bot {
         self.preview.wait(since_version, timeout).await
     }
 
+    /// A viewer of the smooth live view; the recorder decodes every frame
+    /// for as long as one is held.
+    pub fn live_view(&self) -> sm_core::recorder::LiveViewGuard {
+        self.live.demand.acquire()
+    }
+
+    pub async fn wait_live_frame(&self, since_version: u64, timeout: Duration) -> Option<PreviewFrame> {
+        self.live.wait(since_version, timeout).await
+    }
+
+    pub fn live_audio(&self) -> tokio::sync::broadcast::Receiver<sm_core::recorder::LiveAudio> {
+        self.live.subscribe_audio()
+    }
+
     // ── The state machine ───────────────────────────────────────────
 
     async fn run(self: &Arc<Self>, life: &CancellationToken) {
@@ -703,6 +720,7 @@ impl Bot {
 
         // A new recording must never show the last frame of the previous one
         self.preview.reset();
+        self.live.reset();
 
         // Portrait streams go to Mobile/. The master playlist tells us before
         // the first byte; a switch during the previous file overrides it.
@@ -763,6 +781,7 @@ impl Bot {
             vr: self.effective_vr(&cfg),
             cancel: token.clone(),
             events: self.recorder_events(cfg.clone(), token.clone(), vr_site),
+            live: self.live.demand.clone(),
         };
         let outcome = match AssertUnwindSafe(self.deps.recorder.record(&cfg, req)).catch_unwind().await {
             Ok(o) => o,
@@ -992,6 +1011,7 @@ impl Bot {
                 if !cfg.enable_preview_capture {
                     return;
                 }
+                me.live.publish_tile(frame.clone());
                 me.preview.push(frame);
                 let due = {
                     let mut last = last_preview_sync.lock();
@@ -1005,6 +1025,16 @@ impl Bot {
                     let version = me.preview.version();
                     me.state.lock().preview_version = version;
                     me.emit(BotEvent::Stats);
+                }
+            }
+            RecorderEvent::Live(frame) => {
+                if cfg.enable_preview_capture {
+                    me.live.publish_live(frame);
+                }
+            }
+            RecorderEvent::LiveAudio(samples) => {
+                if cfg.enable_preview_capture {
+                    me.live.push_audio(samples);
                 }
             }
             RecorderEvent::ChunkBoundary => {

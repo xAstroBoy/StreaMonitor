@@ -117,6 +117,7 @@ async fn main() -> anyhow::Result<()> {
             }
             *j2.lock().unwrap() = f.jpeg.clone();
         }
+        RecorderEvent::Live(_) | RecorderEvent::LiveAudio(_) => {}
     });
     let stop = cancel.clone();
     tokio::spawn(async move {
@@ -124,7 +125,7 @@ async fn main() -> anyhow::Result<()> {
         println!("--- time is up, cancelling ---");
         stop.cancel();
     });
-    let req = RecordRequest { source, site: Arc::new(AnySite), output: output.clone(), vr: VrConfig::default(), cancel, events };
+    let req = RecordRequest { source, site: Arc::new(AnySite), output: output.clone(), vr: VrConfig::default(), cancel, events, live: Default::default() };
     let opts = RecorderOptions { preview: Some(preview), ..Default::default() };
     let outcome = sm_recorder::record_with(&cfg, req, opts).await;
     println!("outcome: {outcome:?} after {:.1}s", started.elapsed().as_secs_f64());

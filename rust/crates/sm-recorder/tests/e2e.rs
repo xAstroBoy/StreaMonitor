@@ -14,7 +14,7 @@ use sm_core::config::{AppConfig, ResolutionSelect};
 use sm_core::recorder::{RecordOutcome, RecordRequest, RecorderEvent};
 use sm_core::site::{SiteInfo, SitePlugin, StreamSource};
 use sm_core::{EncoderType, PreviewFrame, RecordingStats, Status, VrConfig};
-use sm_recorder::{ffmpeg, media, PreviewOptions, RecorderOptions};
+use sm_recorder::{ffmpeg, media, LiveOptions, PreviewOptions, RecorderOptions};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -351,6 +351,8 @@ impl SitePlugin for TestSite {
 struct Seen {
     started: Vec<PathBuf>,
     previews: Vec<(Instant, PreviewFrame)>,
+    live: Vec<(Instant, PreviewFrame)>,
+    live_audio: usize,
     resolutions: Vec<(u32, u32)>,
     chunk_boundaries: usize,
     stats: Option<RecordingStats>,
@@ -367,6 +369,8 @@ fn collector() -> (Arc<Mutex<Seen>>, Arc<dyn Fn(RecorderEvent) + Send + Sync>) {
             RecorderEvent::Stats(st) => s.stats = Some(st),
             RecorderEvent::Resolution { width, height } => s.resolutions.push((width, height)),
             RecorderEvent::Preview(f) => s.previews.push((Instant::now(), f)),
+            RecorderEvent::Live(f) => s.live.push((Instant::now(), f)),
+            RecorderEvent::LiveAudio(a) => s.live_audio += a.len(),
             RecorderEvent::ChunkBoundary => s.chunk_boundaries += 1,
             RecorderEvent::Log { level, message } => {
                 eprintln!("    [{level}] {message}");
@@ -440,6 +444,7 @@ fn request(origin: &Origin, playlist: &str, output: &Path, events: Arc<dyn Fn(Re
         vr: VrConfig::default(),
         cancel: CancellationToken::new(),
         events,
+        live: Default::default(),
     }
 }
 
@@ -569,6 +574,68 @@ async fn preview_rate_and_live_audio() {
     // 14 s of stereo 48 kHz audio
     let n = samples.load(std::sync::atomic::Ordering::Relaxed);
     assert!((48_000 * 2 * 12..=48_000 * 2 * 15).contains(&n), "{n} samples");
+}
+
+/// The smooth live view: nothing while nobody watches; with a viewer
+/// every frame at the source rate, evenly spaced by the media clock, with
+/// audio; it stops again after the viewer left. The recording does not
+/// notice any of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_view_runs_only_while_watched_and_is_evenly_paced() {
+    need_ffmpeg!();
+    let origin = origin(Scenario::new(1000).with("/live.m3u8", entries("land", 0..18))).await;
+    let out = out_path("liveview.mkv");
+    let (seen, events) = collector();
+    let req = request(&origin, "/live.m3u8", &out, events);
+    let demand = req.live.clone();
+    let t0 = Instant::now();
+    let (attach, detach) = (Duration::from_secs(4), Duration::from_secs(12));
+    let watching = seen.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(attach).await;
+        assert!(watching.lock().unwrap().live.is_empty(), "live frames without a viewer");
+        let guard = demand.acquire();
+        tokio::time::sleep(detach - attach).await;
+        drop(guard);
+    });
+    let opts = RecorderOptions { live: Some(LiveOptions { width: 320, linger: Duration::from_secs(1), ..Default::default() }), ..Default::default() };
+    let outcome = sm_recorder::record_with(&config(), req, opts).await;
+    assert_eq!(outcome, RecordOutcome::Ended);
+    let info = verify(&out, true);
+    assert!((17.0..=18.6).contains(&info.duration.unwrap()), "{:?}", info.duration);
+    assert_decodes_cleanly(&out);
+
+    let seen = seen.lock().unwrap();
+    assert!(seen.logs.iter().any(|l| l.contains("live view: decoder started")));
+    assert!(seen.logs.iter().any(|l| l.contains("live view: no viewers left")));
+    let live: Vec<(f64, &PreviewFrame)> = seen.live.iter().map(|(t, f)| (t.duration_since(t0).as_secs_f64(), f)).collect();
+    assert!(live.len() > 150, "{} live frames", live.len());
+    // Starts soon after the viewer came, ends soon after it left.
+    let (first, last) = (live[0].0, live[live.len() - 1].0);
+    assert!((4.0..=6.0).contains(&first), "first live frame at {first:.2}s");
+    assert!((11.5..=14.5).contains(&last), "last live frame at {last:.2}s");
+    for (_, f) in &live {
+        assert_eq!((f.width, f.height), (320, 180));
+        assert!(f.rgba.is_empty() && f.pts_ms.is_some());
+        let jpeg = f.jpeg.as_ref().expect("jpeg");
+        assert!(jpeg.starts_with(&[0xFF, 0xD8]) && jpeg.ends_with(&[0xFF, 0xD9]));
+    }
+    assert!(live.windows(2).all(|w| w[1].1.version > w[0].1.version && w[1].1.pts_ms > w[0].1.pts_ms));
+    // Steady state: 30 fps, each frame on its timestamp.
+    let steady: Vec<&(f64, &PreviewFrame)> = live.iter().filter(|(t, _)| (7.0..=11.0).contains(t)).collect();
+    let rate = (steady.len() - 1) as f64 / (steady[steady.len() - 1].0 - steady[0].0);
+    assert!((28.0..=31.0).contains(&rate), "live rate {rate:.1} fps");
+    let mut gaps: Vec<f64> = steady.windows(2).map(|w| (w[1].0 - w[0].0) * 1000.0).collect();
+    gaps.sort_by(|a, b| a.total_cmp(b));
+    let p95 = gaps[gaps.len() * 95 / 100];
+    assert!(p95 < 50.0, "95% of the gaps should be near 33 ms, got {p95:.1} (max {:.1})", gaps[gaps.len() - 1]);
+    let drift: Vec<f64> = steady.iter().map(|(t, f)| (t - steady[0].0) * 1000.0 - (f.pts_ms.unwrap() - steady[0].1.pts_ms.unwrap()) as f64).collect();
+    assert!(drift.iter().all(|d| d.abs() < 60.0), "delivery strays from the media clock: {:?}", drift.iter().cloned().fold(0.0f64, |a, d| if d.abs() > a.abs() { d } else { a }));
+    // Sound for about as long as the picture.
+    let audio_sec = seen.live_audio as f64 / 2.0 / 48_000.0;
+    assert!((5.0..=11.0).contains(&audio_sec), "{audio_sec:.1}s of live audio");
+    // The tile preview went on as before.
+    assert!(seen.previews.len() >= 10, "{} tile previews", seen.previews.len());
 }
 
 /// Cancelling must leave a finalized, seekable file.

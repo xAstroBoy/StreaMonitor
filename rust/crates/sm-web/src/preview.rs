@@ -9,7 +9,10 @@
 //!   the full frame, and `w=24` is the blur-up placeholder.
 //!
 //! `GET /api/stream/{username}/{site}[?fps=<n>][&w=<width>]`
-//!   MJPEG (multipart/x-mixed-replace) for the large live view.
+//!   MJPEG (multipart/x-mixed-replace) for the large live view. While a
+//!   client is connected the recorder runs its smooth live tier for that
+//!   bot (`Control::live_view`): every frame, up to 30 fps, released by
+//!   the media timestamps. `fps` (default 30) only thins that out.
 
 use crate::state::AppState;
 use axum::body::Body;
@@ -167,14 +170,23 @@ struct StreamState {
     last_frame: Instant,
     min_gap: Duration,
     opened: bool,
+    /// Keeps the recorder's smooth live tier running while this client is
+    /// connected.
+    _view: sm_core::recorder::LiveViewGuard,
+    /// Key of this stream's frames in the thumbnail cache (their versions
+    /// are not those of the tile previews).
+    cache_id: String,
 }
 
 pub async fn stream(State(st): State<AppState>, Path((username, site)): Path<(String, String)>, Query(q): Query<StreamQuery>) -> Response {
     const BOUNDARY: &str = "frame";
-    let fps = q.fps.unwrap_or(15).clamp(1, 30);
+    let fps = q.fps.unwrap_or(30).clamp(1, 30);
+    let id = sm_core::bot_id(&username, &site);
     let state = StreamState {
+        _view: st.ctl.live_view(&id),
+        cache_id: format!("live:{id}"),
         st,
-        id: sm_core::bot_id(&username, &site),
+        id,
         width: snap_width(q.w),
         last: 0,
         last_frame: Instant::now(),
@@ -189,20 +201,23 @@ pub async fn stream(State(st): State<AppState>, Path((username, site)): Path<(St
             }
             let frame = tokio::select! {
                 _ = s.st.shutdown.cancelled() => return None,
-                f = s.st.ctl.wait_preview(&s.id, s.last, 1000) => f,
+                f = s.st.ctl.wait_live_frame(&s.id, s.last, 1000) => f,
             };
             let Some(frame) = frame else { continue };
             if frame.version == s.last {
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 continue;
             }
-            let since = s.last_frame.elapsed();
-            if s.last != 0 && since < s.min_gap {
-                tokio::time::sleep(s.min_gap - since).await;
-            }
+            // Frames arrive already paced by their timestamps and are
+            // sent as they come: waiting here would only add judder. A
+            // client that asked for a lower rate gets frames left out.
+            let early = s.last != 0 && s.last_frame.elapsed() < s.min_gap.mul_f32(0.8);
             s.last = frame.version;
+            if early {
+                continue;
+            }
             s.last_frame = Instant::now();
-            let Some(jpg) = jpeg_for(&s.st, &s.id, frame, s.width).await else { continue };
+            let Some(jpg) = jpeg_for(&s.st, &s.cache_id, frame, s.width).await else { continue };
             // A browser paints a frame only once the next part has begun
             // (boundary and headers), so with the usual layout the picture
             // lags one frame behind: seconds, at the rate previews are

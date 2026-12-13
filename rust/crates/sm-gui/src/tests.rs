@@ -199,7 +199,7 @@ impl Control for TestCtl {
         self.bots.lock().iter().find(|b| b.id == id && b.recording)?;
         let (w, h) = (96u32, 54u32);
         let rgba: Vec<u8> = (0..w * h).flat_map(|i| [(i % 200) as u8, 40, 90, 255]).collect();
-        Some(PreviewFrame { rgba: rgba.into(), width: w, height: h, version: 1, jpeg: None })
+        Some(PreviewFrame { rgba: rgba.into(), width: w, height: h, version: 1, jpeg: None, pts_ms: None })
     }
     async fn wait_preview(&self, _: &str, _: u64, timeout_ms: u64) -> Option<PreviewFrame> {
         tokio::time::sleep(Duration::from_millis(timeout_ms.min(50))).await;

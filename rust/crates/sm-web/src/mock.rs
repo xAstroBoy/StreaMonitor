@@ -98,9 +98,9 @@ fn make_frame(seed: u64, version: u64, w: u32, h: u32, as_jpeg: bool) -> Preview
         let mut out = Vec::new();
         let img = image::RgbImage::from_raw(w, h, rgb).expect("frame size");
         image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 80).encode_image(&img).expect("jpeg");
-        PreviewFrame { rgba: Bytes::new(), width: w, height: h, version, jpeg: Some(Bytes::from(out)) }
+        PreviewFrame { rgba: Bytes::new(), width: w, height: h, version, jpeg: Some(Bytes::from(out)), pts_ms: None }
     } else {
-        PreviewFrame { rgba: Bytes::from(rgba), width: w, height: h, version, jpeg: None }
+        PreviewFrame { rgba: Bytes::from(rgba), width: w, height: h, version, jpeg: None, pts_ms: None }
     }
 }
 

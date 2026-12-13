@@ -578,8 +578,11 @@ impl App {
 
         match &target {
             Some((id, _)) => {
-                if self.live.as_ref().is_none_or(|l| &l.bot_id != id) {
-                    self.live = Some(LiveView::start(&self.bridge, id));
+                // The large window gets the smooth tier (every frame); the
+                // small picture in the detail panel is content with tiles.
+                let smooth = self.live_window;
+                if self.live.as_ref().is_none_or(|l| &l.bot_id != id || l.smooth != smooth) {
+                    self.live = Some(LiveView::start(&self.bridge, id, smooth));
                 }
             }
             None => self.live = None,
@@ -852,7 +855,8 @@ impl App {
                         if let Some(l) = &self.live {
                             if let Some(t) = &l.tex {
                                 let sz = t.size();
-                                ui.label(theme::dim(format!("preview {}×{} · {:.0} fps", sz[0], sz[1], l.fps)).small());
+                                ui.label(theme::dim(format!("preview {}×{} · {:.0} fps · jitter {:.0} ms", sz[0], sz[1], l.fps, l.jitter_ms)).small())
+                                    .on_hover_text("Frames shown per second and how unevenly they are spaced");
                             }
                         }
                         let res = resolution_text(b);

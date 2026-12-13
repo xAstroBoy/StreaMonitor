@@ -482,59 +482,150 @@ impl Thumbs {
     }
 }
 
-/// Follows one bot's preview stream at full preview resolution.
+/// Frames with a timestamp are shown this long after they arrived: the
+/// room that evens out decoding and delivery times.
+const LIVE_BUFFER_MS: i64 = 60;
+/// A frame due later than this after its arrival means the clock is off.
+const LIVE_EARLY_MS: i64 = 300;
+
+/// Playout clock of the live view: frames are shown by their media
+/// timestamps, not at the moment they happen to arrive.
+#[derive(Default)]
+pub struct Playout {
+    /// (wall clock, media time) of one frame, both in milliseconds.
+    anchor: Option<(i64, i64)>,
+}
+
+impl Playout {
+    /// When to show a frame that arrived at `arrived` (ms).
+    pub fn due(&mut self, arrived: i64, pts_ms: Option<i64>) -> i64 {
+        let Some(pts) = pts_ms else {
+            // No timestamp (tile frames): as it comes.
+            self.anchor = None;
+            return arrived;
+        };
+        if let Some((wall, media)) = self.anchor {
+            let due = wall + (pts - media);
+            if due >= arrived && due <= arrived + LIVE_EARLY_MS {
+                return due;
+            }
+        }
+        // First frame, or the stream paused, jumped or ran late.
+        let due = arrived + LIVE_BUFFER_MS;
+        self.anchor = Some((due, pts));
+        due
+    }
+}
+
+struct QueuedFrame {
+    img: ColorImage,
+    version: u64,
+    due: Instant,
+}
+
+/// Follows one bot's picture for the detail panel and the large preview
+/// window. With `smooth` it holds a `Control::live_view` guard, which
+/// makes the recorder deliver every frame instead of the tile preview.
 pub struct LiveView {
     pub bot_id: String,
-    slot: Arc<Mutex<Option<(ColorImage, u64)>>>,
+    pub smooth: bool,
+    queue: Arc<Mutex<std::collections::VecDeque<QueuedFrame>>>,
     stop: Arc<AtomicBool>,
+    _view: Option<sm_core::recorder::LiveViewGuard>,
     pub tex: Option<TextureHandle>,
     pub version: u64,
     pub last_frame: Option<Instant>,
+    /// Frames shown per second (smoothed).
     pub fps: f32,
+    /// Smoothed frame interval and how much single intervals stray from
+    /// it, in milliseconds.
+    interval_ms: f32,
+    pub jitter_ms: f32,
 }
 
 impl LiveView {
-    pub fn start(bridge: &Arc<Bridge>, bot_id: &str) -> Self {
-        let slot = Arc::new(Mutex::new(None));
+    pub fn start(bridge: &Arc<Bridge>, bot_id: &str, smooth: bool) -> Self {
+        let queue = Arc::new(Mutex::new(std::collections::VecDeque::new()));
         let stop = Arc::new(AtomicBool::new(false));
-        let (b, s, st, id) = (Arc::clone(bridge), Arc::clone(&slot), Arc::clone(&stop), bot_id.to_owned());
+        let (b, q, st, id) = (Arc::clone(bridge), Arc::clone(&queue), Arc::clone(&stop), bot_id.to_owned());
         bridge.rt.spawn(async move {
+            let epoch = Instant::now();
+            let mut playout = Playout::default();
             let mut ver = 0u64;
             while !st.load(Ordering::Relaxed) {
-                let Some(frame) = b.ctl.wait_preview(&id, ver, 1000).await else {
+                let Some(frame) = b.ctl.wait_live_frame(&id, ver, 1000).await else {
                     // Implementations may return at once; do not spin.
                     tokio::time::sleep(Duration::from_millis(60)).await;
                     continue;
                 };
                 if frame.version <= ver && ver != 0 {
-                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    tokio::time::sleep(Duration::from_millis(15)).await;
                     continue;
                 }
                 ver = frame.version;
+                let arrived = epoch.elapsed().as_millis() as i64;
+                let pts = frame.pts_ms;
                 let img = tokio::task::spawn_blocking(move || frame_to_image(&frame, 0)).await.ok().flatten();
                 if let Some(img) = img {
-                    *s.lock() = Some((img, ver));
+                    let due = epoch + Duration::from_millis(playout.due(arrived, pts).max(0) as u64);
+                    let mut g = q.lock();
+                    g.push_back(QueuedFrame { img, version: ver, due });
+                    // Nobody is painting (hidden window): keep the newest.
+                    while g.len() > 8 {
+                        g.pop_front();
+                    }
+                    drop(g);
                     b.ctx.request_repaint();
                 }
             }
         });
-        Self { bot_id: bot_id.to_owned(), slot, stop, tex: None, version: 0, last_frame: None, fps: 0.0 }
+        Self {
+            bot_id: bot_id.to_owned(),
+            smooth,
+            queue,
+            stop,
+            _view: smooth.then(|| bridge.ctl.live_view(bot_id)),
+            tex: None,
+            version: 0,
+            last_frame: None,
+            fps: 0.0,
+            interval_ms: 0.0,
+            jitter_ms: 0.0,
+        }
     }
 
-    /// Upload the newest frame, if any. UI thread.
+    /// Upload the frame whose time has come, if any. UI thread.
     pub fn pump(&mut self, ctx: &egui::Context) {
-        let Some((img, ver)) = self.slot.lock().take() else { return };
+        let now = Instant::now();
+        let mut shown = None;
+        {
+            let mut q = self.queue.lock();
+            while let Some(front) = q.front() {
+                if front.due > now {
+                    ctx.request_repaint_after(front.due - now);
+                    break;
+                }
+                shown = q.pop_front();
+            }
+        }
+        let Some(QueuedFrame { img, version, .. }) = shown else { return };
         match &mut self.tex {
             Some(t) => t.set(img, tex_options()),
             None => self.tex = Some(ctx.load_texture(format!("live:{}", self.bot_id), img, tex_options())),
         }
-        let now = Instant::now();
         if let Some(prev) = self.last_frame {
             let dt = (now - prev).as_secs_f32().max(0.001);
             self.fps = if self.fps == 0.0 { 1.0 / dt } else { self.fps * 0.85 + (1.0 / dt) * 0.15 };
+            let ms = dt * 1000.0;
+            if self.interval_ms == 0.0 {
+                self.interval_ms = ms;
+            } else {
+                self.jitter_ms = self.jitter_ms * 0.9 + (ms - self.interval_ms).abs() * 0.1;
+                self.interval_ms = self.interval_ms * 0.9 + ms * 0.1;
+            }
         }
         self.last_frame = Some(now);
-        self.version = ver;
+        self.version = version;
     }
 }
 
@@ -576,7 +667,7 @@ mod tests {
 
     fn frame(w: u32, h: u32) -> PreviewFrame {
         let rgba: Vec<u8> = (0..w * h).flat_map(|i| [(i % 251) as u8, (i % 13) as u8, 7, 255]).collect();
-        PreviewFrame { rgba: rgba.into(), width: w, height: h, version: 3, jpeg: None }
+        PreviewFrame { rgba: rgba.into(), width: w, height: h, version: 3, jpeg: None, pts_ms: None }
     }
 
     #[test]
@@ -595,15 +686,26 @@ mod tests {
         let src = image::RgbImage::from_fn(64, 36, |x, y| image::Rgb([(x * 4) as u8, (y * 7) as u8, 90]));
         let mut jpeg = Vec::new();
         image::DynamicImage::ImageRgb8(src).write_to(&mut std::io::Cursor::new(&mut jpeg), image::ImageFormat::Jpeg).unwrap();
-        let f = PreviewFrame { rgba: bytes::Bytes::new(), width: 0, height: 0, version: 1, jpeg: Some(jpeg.clone().into()) };
+        let f = PreviewFrame { rgba: bytes::Bytes::new(), width: 0, height: 0, version: 1, jpeg: Some(jpeg.clone().into()), pts_ms: None };
         assert_eq!(frame_to_image(&f, 0).unwrap().size, [64, 36]);
         assert_eq!(frame_to_jpeg(&f).unwrap(), jpeg, "an existing JPEG is cached as is");
 
         // Declared size does not match the buffer and there is no JPEG.
-        let bad = PreviewFrame { rgba: vec![0u8; 10].into(), width: 100, height: 100, version: 1, jpeg: None };
+        let bad = PreviewFrame { rgba: vec![0u8; 10].into(), width: 100, height: 100, version: 1, jpeg: None, pts_ms: None };
         assert!(frame_to_image(&bad, 0).is_none());
         assert!(frame_to_jpeg(&bad).is_none());
-        let garbage = PreviewFrame { rgba: bytes::Bytes::new(), width: 0, height: 0, version: 1, jpeg: Some(vec![1u8, 2, 3].into()) };
+        let garbage = PreviewFrame { rgba: bytes::Bytes::new(), width: 0, height: 0, version: 1, jpeg: Some(vec![1u8, 2, 3].into()), pts_ms: None };
+
+        // The live view shows frames by their timestamps.
+        let mut p = Playout::default();
+        assert_eq!(p.due(1000, Some(5000)), 1000 + LIVE_BUFFER_MS);
+        // Arrived 20 ms late and 15 ms early: still on the media clock.
+        assert_eq!(p.due(1053, Some(5033)), 1000 + LIVE_BUFFER_MS + 33);
+        assert_eq!(p.due(1051, Some(5066)), 1000 + LIVE_BUFFER_MS + 66);
+        // Too late for its slot: the clock starts again from this frame.
+        assert_eq!(p.due(1400, Some(5100)), 1400 + LIVE_BUFFER_MS);
+        // Tile frames have no timestamp and are shown as they come.
+        assert_eq!(p.due(2000, None), 2000);
         assert!(frame_to_image(&garbage, 0).is_none());
     }
 

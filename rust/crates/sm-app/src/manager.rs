@@ -1558,6 +1558,18 @@ impl Control for BotManager {
         self.bot_by_id(bot_id)?.wait_preview(since_version, Duration::from_millis(timeout_ms)).await
     }
 
+    fn live_view(&self, bot_id: &str) -> sm_core::recorder::LiveViewGuard {
+        self.bot_by_id(bot_id).map(|b| b.live_view()).unwrap_or_default()
+    }
+
+    async fn wait_live_frame(&self, bot_id: &str, since_version: u64, timeout_ms: u64) -> Option<PreviewFrame> {
+        self.bot_by_id(bot_id)?.wait_live_frame(since_version, Duration::from_millis(timeout_ms)).await
+    }
+
+    fn live_audio(&self, bot_id: &str) -> Option<tokio::sync::broadcast::Receiver<sm_core::recorder::LiveAudio>> {
+        Some(self.bot_by_id(bot_id)?.live_audio())
+    }
+
     fn recent_logs(&self, max: usize) -> Vec<ManagerEvent> {
         self.inner.logs.recent(max)
     }

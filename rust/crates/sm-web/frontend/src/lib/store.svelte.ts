@@ -148,7 +148,7 @@ export function previewUrl(b: Bot, width: number, version = b.previewVersion): s
   return `/api/preview/${encodeURIComponent(b.username)}/${encodeURIComponent(b.siteSlug)}?w=${width}&v=${version}${tokenQuery('&')}`
 }
 export function streamUrl(b: Bot): string {
-  return `/api/stream/${encodeURIComponent(b.username)}/${encodeURIComponent(b.siteSlug)}?fps=10${tokenQuery('&')}`
+  return `/api/stream/${encodeURIComponent(b.username)}/${encodeURIComponent(b.siteSlug)}?fps=30${tokenQuery('&')}`
 }
 
 export async function checkAuth() {

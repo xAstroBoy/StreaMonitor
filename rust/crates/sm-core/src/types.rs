@@ -259,6 +259,9 @@ pub struct PreviewFrame {
     /// Pre-encoded JPEG of the same frame, shared with the web server so
     /// each viewer does not re-encode it.
     pub jpeg: Option<bytes::Bytes>,
+    /// Media time of the frame in milliseconds, when known. Frames of the
+    /// live tier carry it so that viewers can pace playback by it.
+    pub pts_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]

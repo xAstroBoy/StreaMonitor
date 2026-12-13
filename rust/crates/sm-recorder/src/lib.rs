@@ -11,6 +11,7 @@ pub mod feeder;
 pub mod ffmpeg;
 pub mod fmp4;
 pub mod http;
+pub mod live;
 pub mod logic;
 pub mod m3u8;
 pub mod media;
@@ -20,6 +21,7 @@ mod recorder;
 pub mod thumbnail;
 
 pub use ffmpeg::PreviewOptions;
+pub use live::LiveOptions;
 pub use http::{Denial, FetchResponse, Fetcher, NetFetcher, ReqwestFetcher, SiteFetcher};
 pub use recorder::{part_path, AudioSink, RecorderOptions};
 pub use thumbnail::{contact_sheet, contact_sheet_with_cancel, SheetFormat, SheetInfo, SheetOptions};

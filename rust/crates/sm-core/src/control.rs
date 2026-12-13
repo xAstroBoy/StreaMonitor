@@ -3,6 +3,7 @@
 //! so neither depends on manager internals.
 
 use crate::config::AppConfig;
+use crate::recorder::{LiveAudio, LiveViewGuard};
 use crate::{BotState, CrossRegisterGroup, ModelGroupState, PreviewFrame};
 use async_trait::async_trait;
 use serde::Serialize;
@@ -96,6 +97,24 @@ pub trait Control: Send + Sync + 'static {
     fn preview(&self, bot_id: &str, since_version: u64) -> Option<PreviewFrame>;
     /// Wait up to `timeout_ms` for a frame newer than `since_version`.
     async fn wait_preview(&self, bot_id: &str, since_version: u64, timeout_ms: u64) -> Option<PreviewFrame>;
+
+    /// Ask for the smooth live view of a bot (every frame, up to 30 fps,
+    /// with audio) for as long as the guard is held. Without viewers a
+    /// recording only produces the low-rate tile preview.
+    fn live_view(&self, _bot_id: &str) -> LiveViewGuard {
+        LiveViewGuard::default()
+    }
+    /// Next frame for a large live view: frames of the live tier while it
+    /// runs, tile frames otherwise. Versions are of this stream only; do
+    /// not mix them with those of `preview`.
+    async fn wait_live_frame(&self, bot_id: &str, since_version: u64, timeout_ms: u64) -> Option<PreviewFrame> {
+        self.wait_preview(bot_id, since_version, timeout_ms).await
+    }
+    /// Audio of the live view (only flows while someone holds a
+    /// `live_view` guard).
+    fn live_audio(&self, _bot_id: &str) -> Option<tokio::sync::broadcast::Receiver<LiveAudio>> {
+        None
+    }
 
     /// Recent log lines (ring buffer) for the log views.
     fn recent_logs(&self, max: usize) -> Vec<ManagerEvent>;

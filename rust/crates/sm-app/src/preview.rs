@@ -125,9 +125,126 @@ impl PreviewBuffer {
     }
 }
 
+/// The picture and sound for large live views of one bot.
+///
+/// While somebody watches (`demand` has viewers) the recorder delivers
+/// the frames of its live tier, already paced; they are handed straight
+/// to the viewers. Until those arrive, and whenever they stop, the
+/// low-rate tile frames are shown instead, so a view is never empty.
+pub struct LiveHub {
+    pub demand: sm_core::recorder::LiveDemand,
+    slot: Mutex<(Option<PreviewFrame>, Option<std::time::Instant>)>,
+    version: tokio::sync::watch::Sender<u64>,
+    audio: tokio::sync::broadcast::Sender<sm_core::recorder::LiveAudio>,
+}
+
+impl Default for LiveHub {
+    fn default() -> Self {
+        Self {
+            demand: Default::default(),
+            slot: Mutex::new((None, None)),
+            version: tokio::sync::watch::channel(0).0,
+            audio: tokio::sync::broadcast::channel(256).0,
+        }
+    }
+}
+
+/// Tile frames are passed on again when no live frame came for this long.
+const LIVE_STALE: Duration = Duration::from_millis(1500);
+
+impl LiveHub {
+    fn publish(&self, mut frame: PreviewFrame, live: bool) {
+        let mut g = self.slot.lock();
+        if live {
+            g.1 = Some(std::time::Instant::now());
+        } else if g.1.is_some_and(|t| t.elapsed() < LIVE_STALE) {
+            return;
+        }
+        let version = *self.version.borrow() + 1;
+        frame.version = version;
+        g.0 = Some(frame);
+        drop(g);
+        self.version.send_replace(version);
+    }
+
+    /// A frame of the live tier.
+    pub fn publish_live(&self, frame: PreviewFrame) {
+        self.publish(frame, true);
+    }
+
+    /// A tile frame: shown only while the live tier is not delivering.
+    pub fn publish_tile(&self, frame: PreviewFrame) {
+        self.publish(frame, false);
+    }
+
+    pub fn push_audio(&self, samples: sm_core::recorder::LiveAudio) {
+        let _ = self.audio.send(samples);
+    }
+
+    pub fn subscribe_audio(&self) -> tokio::sync::broadcast::Receiver<sm_core::recorder::LiveAudio> {
+        self.audio.subscribe()
+    }
+
+    /// A new recording starts: its viewers must not see the old picture.
+    pub fn reset(&self) {
+        let mut g = self.slot.lock();
+        *g = (None, None);
+        let version = *self.version.borrow() + 1;
+        drop(g);
+        self.version.send_replace(version);
+    }
+
+    /// Wait up to `timeout` for a frame newer than `since_version`.
+    pub async fn wait(&self, since_version: u64, timeout: Duration) -> Option<PreviewFrame> {
+        let mut rx = self.version.subscribe();
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(f) = self.slot.lock().0.as_ref().filter(|f| f.version > since_version).cloned() {
+                return Some(f);
+            }
+            match tokio::time::timeout_at(deadline, rx.changed()).await {
+                Ok(Ok(())) => {}
+                _ => return None,
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn live_hub_prefers_live_frames_and_wakes_waiters() {
+        let hub = std::sync::Arc::new(LiveHub::default());
+        assert!(hub.wait(0, Duration::from_millis(20)).await.is_none());
+        hub.publish_tile(frame(1));
+        let f = hub.wait(0, Duration::from_millis(20)).await.unwrap();
+        assert_eq!((f.width, f.version), (1, 1));
+        // Not handed out twice
+        assert!(hub.wait(1, Duration::from_millis(20)).await.is_none());
+
+        let h2 = hub.clone();
+        let waiter = tokio::spawn(async move { h2.wait(1, Duration::from_secs(5)).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        hub.publish_live(frame(2));
+        assert_eq!(waiter.await.unwrap().unwrap().width, 2);
+        // While live frames flow, tile frames do not interleave
+        hub.publish_tile(frame(3));
+        assert!(hub.wait(2, Duration::from_millis(20)).await.is_none());
+
+        hub.reset();
+        assert!(hub.wait(0, Duration::from_millis(20)).await.is_none());
+        // After a reset a tile frame is welcome again
+        hub.publish_tile(frame(4));
+        assert_eq!(hub.wait(3, Duration::from_millis(20)).await.unwrap().width, 4);
+
+        // Viewers are counted
+        let g = hub.demand.acquire();
+        assert_eq!(hub.demand.viewers(), 1);
+        drop(g);
+        assert_eq!(hub.demand.viewers(), 0);
+    }
 
     fn frame(tag: u32) -> PreviewFrame {
         PreviewFrame { width: tag, height: 1, ..PreviewFrame::default() }

@@ -306,7 +306,7 @@ fn gen_frame(seed: u64, version: u64, portrait: bool) -> PreviewFrame {
             rgba[i + 3] = 255;
         }
     }
-    PreviewFrame { rgba: rgba.into(), width: w, height: h, version, jpeg: None }
+    PreviewFrame { rgba: rgba.into(), width: w, height: h, version, jpeg: None, pts_ms: None }
 }
 
 #[async_trait]

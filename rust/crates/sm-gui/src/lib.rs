@@ -40,8 +40,8 @@ use std::sync::Arc;
 /// One block of live audio: interleaved f32 stereo at 48 kHz.
 pub type AudioChunk = Arc<[f32]>;
 
-/// Source of live audio for the large preview. `Control` has no audio
-/// API yet, so it is passed separately (see `GuiOptions::audio`).
+/// Source of live audio for the large preview. The default is
+/// `Control::live_audio`; `GuiOptions::audio` replaces it.
 pub trait AudioTap: Send + Sync + 'static {
     /// Subscribe to a bot's audio (`bot_id` as in `BotState::id`). `None`
     /// when the bot is not recording or audio is not available. Dropping
@@ -59,7 +59,7 @@ pub trait ImageFetcher: Send + Sync + 'static {
 
 #[derive(Clone)]
 pub struct GuiOptions {
-    /// Live audio provider; without one the preview is silent.
+    /// Live audio provider. `None`: `Control::live_audio`.
     pub audio: Option<Arc<dyn AudioTap>>,
     /// Source of site preview images. `None` uses the built-in HTTP client
     /// (direct connection, no proxy); pass one to route the downloads
@@ -129,8 +129,21 @@ pub fn show_error_dialog(title: &str, text: &str) {
         .show();
 }
 
-pub fn run_with(ctl: Arc<dyn Control>, rt: tokio::runtime::Handle, opts: GuiOptions) -> anyhow::Result<()> {
+/// Live audio straight from the control surface (`Control::live_audio`).
+struct ControlAudio(Arc<dyn Control>);
+
+impl AudioTap for ControlAudio {
+    fn subscribe_audio(&self, bot_id: &str) -> Option<tokio::sync::broadcast::Receiver<AudioChunk>> {
+        self.0.live_audio(bot_id)
+    }
+}
+
+pub fn run_with(ctl: Arc<dyn Control>, rt: tokio::runtime::Handle, mut opts: GuiOptions) -> anyhow::Result<()> {
     use eframe::egui;
+
+    if opts.audio.is_none() {
+        opts.audio = Some(Arc::new(ControlAudio(Arc::clone(&ctl))));
+    }
 
     let cfg = ctl.config();
     let start_hidden = (cfg.incognito_mode || opts.start_minimized) && opts.tray && opts.selftest.is_none();

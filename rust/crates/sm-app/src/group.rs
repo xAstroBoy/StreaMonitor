@@ -733,6 +733,7 @@ impl ModelGroup {
                 vr: cfg.site_vr_defaults.get(pairing.info.slug).cloned().unwrap_or_default(),
                 cancel: rec_token.clone(),
                 events,
+                live: Default::default(),
             };
             let outcome = match AssertUnwindSafe(self.deps.recorder.record(cfg, req)).catch_unwind().await {
                 Ok(o) => o,
