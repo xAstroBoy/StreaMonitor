@@ -17,6 +17,7 @@ bytes.workspace = true
 regex.workspace = true
 once_cell.workspace = true
 async-trait.workspace = true
+chrono.workspace = true
 
 # Browser TLS / HTTP2 fingerprint (replaces libcurl-impersonate). Pinned:
 # both crates are release candidates and change API between RCs.

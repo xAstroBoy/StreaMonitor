@@ -27,13 +27,13 @@ fn mark(report: &ProbeReport, name: &str) -> &'static str {
 
 fn print_table(reports: &[ProbeReport]) {
     println!(
-        "\n{:<12} {:<22} {:<8} {:<6} {:<6} {:<8} {:<7} {:<7}",
-        "site", "model", "discover", "status", "stream", "playlist", "segment", "missing"
+        "\n{:<12} {:<22} {:<8} {:<6} {:<6} {:<8} {:<7} {:<7} {:<7}",
+        "site", "model", "discover", "status", "stream", "playlist", "segment", "fetcher", "missing"
     );
     for r in reports {
         let model: String = r.username.chars().take(22).collect();
         println!(
-            "{:<12} {:<22} {:<8} {:<6} {:<6} {:<8} {:<7} {:<7}",
+            "{:<12} {:<22} {:<8} {:<6} {:<6} {:<8} {:<7} {:<7} {:<7}",
             r.site,
             if model.is_empty() { "-" } else { &model },
             mark(r, "discover"),
@@ -41,6 +41,7 @@ fn print_table(reports: &[ProbeReport]) {
             mark(r, "stream"),
             mark(r, "playlist"),
             mark(r, "segment"),
+            mark(r, "fetcher"),
             mark(r, "missing"),
         );
     }

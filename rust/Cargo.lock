@@ -5224,6 +5224,7 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "bytes",
+ "chrono",
  "futures",
  "once_cell",
  "parking_lot",
@@ -5418,7 +5419,11 @@ dependencies = [
 name = "sorter"
 version = "3.0.0"
 dependencies = [
- "sm-core",
+ "eframe",
+ "regex",
+ "serde_json",
+ "windows-sys 0.61.2",
+ "winreg 0.55.0",
 ]
 
 [[package]]

@@ -321,7 +321,27 @@ pub async fn probe_stream(plugin: &dyn SitePlugin) -> Vec<Step> {
     }
     steps.push(Step::pass("playlist", playlist_details.join("; ")));
     steps.push(Step::pass("segment", segment_details.join("; ")));
+    steps.push(probe_fetcher(plugin, &source).await);
     steps
+}
+
+/// The recorder's path: the media playlist through the plugin's own
+/// client (`SitePlugin::fetcher`) with the source's headers.
+async fn probe_fetcher(plugin: &dyn SitePlugin, source: &StreamSource) -> Step {
+    let path = source.media_url.split('?').next().unwrap_or(&source.media_url);
+    if path.ends_with(".mp4") || path.ends_with(".flv") {
+        return Step::skip("fetcher", "progressive stream, no playlist");
+    }
+    let Some(fetcher) = plugin.fetcher() else {
+        return Step::fail("fetcher", "plugin has no fetcher");
+    };
+    let got = fetcher.get(&source.media_url, &source.headers, std::time::Duration::from_secs(30)).await;
+    if got.ok() && got.text().trim_start().starts_with("#EXTM3U") {
+        Step::pass("fetcher", format!("media playlist, {} bytes, {} extra headers", got.body.len(), source.headers.len()))
+    } else {
+        let head: String = got.text().chars().take(60).filter(|c| !c.is_control()).collect();
+        Step::fail("fetcher", format!("HTTP {} {head}", got.status))
+    }
 }
 
 /// Status and stream checks for one named model.

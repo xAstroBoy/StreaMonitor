@@ -7,7 +7,7 @@ pub mod mouflon;
 pub mod proxy_pool;
 
 pub use http_client::{
-    host_of, proxy_uri, url_encode, ByteStream, HttpClient, HttpError, HttpRequest, HttpResponse,
+    host_of, parse_retry_after, proxy_uri, url_encode, ByteStream, HttpClient, HttpError, HttpRequest, HttpResponse,
     Method, RateLimiter, StreamingResponse,
 };
 pub use m3u8::{

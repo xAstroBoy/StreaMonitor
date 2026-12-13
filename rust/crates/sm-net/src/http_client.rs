@@ -498,6 +498,26 @@ struct Inner {
     settings: RwLock<Settings>,
     abort: Mutex<CancellationToken>,
     jar: Mutex<Option<CookieJar>>,
+    /// `Retry-After` of the last 429/503 seen by `execute`.
+    retry_after: Mutex<Option<Duration>>,
+}
+
+/// Longest `Retry-After` that is honoured.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(3600);
+
+/// `Retry-After` value: delay in seconds, or an HTTP-date. Capped at one
+/// hour; None for an unreadable value.
+pub fn parse_retry_after(value: &str, now: chrono::DateTime<chrono::Utc>) -> Option<Duration> {
+    let value = value.trim();
+    let wait = match value.parse::<u64>() {
+        Ok(secs) => Duration::from_secs(secs),
+        Err(_) => {
+            let when = chrono::DateTime::parse_from_rfc2822(value).ok()?;
+            let secs = (when.with_timezone(&chrono::Utc) - now).num_seconds().max(0);
+            Duration::from_secs(secs as u64)
+        }
+    };
+    Some(wait.min(MAX_RETRY_AFTER))
 }
 
 /// Streaming response body.
@@ -544,6 +564,7 @@ impl HttpClient {
                 settings: RwLock::new(Settings::default()),
                 abort: Mutex::new(CancellationToken::new()),
                 jar: Mutex::new(None),
+                retry_after: Mutex::new(None),
             }),
         }
     }
@@ -703,12 +724,26 @@ impl HttpClient {
     /// `status == 0` and `error` set.
     pub async fn execute(&self, req: &HttpRequest) -> HttpResponse {
         match self.send(req).await {
-            Ok(r) => r,
+            Ok(r) => {
+                if matches!(r.status, 429 | 503) {
+                    let wait = r.header("retry-after").and_then(|v| parse_retry_after(v, chrono::Utc::now()));
+                    *self.inner.retry_after.lock() = wait;
+                }
+                r
+            }
             Err(e) => {
                 tracing::debug!("HTTP request failed: {} - {}", req.url, e);
                 HttpResponse::from_error(&e)
             }
         }
+    }
+
+    /// The `Retry-After` wait (at most one hour) of the last 429/503 that
+    /// [`execute`](Self::execute) and the simple methods saw, cleared by
+    /// reading it. Requests made through `send`, `open_stream` and the
+    /// recorder's fetcher do not count.
+    pub fn take_retry_after(&self) -> Option<Duration> {
+        self.inner.retry_after.lock().take()
     }
 
     /// Run a request. Any HTTP status is `Ok`; only transport failures,
@@ -1138,6 +1173,28 @@ mod tests {
         assert_eq!(r.error, "Aborted (stopping)");
         c.reset_abort();
         assert!(!c.is_aborted());
+    }
+
+    #[test]
+    fn retry_after_values() {
+        use chrono::TimeZone;
+        let now = chrono::Utc.with_ymd_and_hms(2026, 12, 13, 19, 0, 0).unwrap();
+        assert_eq!(parse_retry_after("120", now), Some(Duration::from_secs(120)));
+        assert_eq!(parse_retry_after(" 0 ", now), Some(Duration::ZERO));
+        assert_eq!(parse_retry_after("86400", now), Some(Duration::from_secs(3600)));
+        assert_eq!(
+            parse_retry_after("Sun, 13 Dec 2026 19:05:00 GMT", now),
+            Some(Duration::from_secs(300))
+        );
+        assert_eq!(parse_retry_after("Sun, 13 Dec 2026 18:00:00 GMT", now), Some(Duration::ZERO));
+        assert_eq!(parse_retry_after("Mon, 14 Dec 2026 19:00:00 GMT", now), Some(Duration::from_secs(3600)));
+        assert_eq!(parse_retry_after("soon", now), None);
+
+        let http = HttpClient::new();
+        assert_eq!(http.take_retry_after(), None);
+        *http.inner.retry_after.lock() = Some(Duration::from_secs(5));
+        assert_eq!(http.clone().take_retry_after(), Some(Duration::from_secs(5)));
+        assert_eq!(http.take_retry_after(), None);
     }
 
     #[tokio::test]

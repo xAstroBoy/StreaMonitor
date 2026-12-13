@@ -482,25 +482,27 @@ impl StripChat {
             format!("https://stripchat.com/api/models?modelsList={name}&limit=1"),
         ];
 
-        // Status to report when no endpoint has the id: an answer about
-        // the name (200 without an id, 404) outranks a block or a network
-        // failure, which say nothing about the model.
+        // Status to report when no endpoint has the id: the first
+        // endpoint's. The other two only count when they produce an id
+        // (on 2026-12-13 they answered 418 and 404 for every name, so
+        // their "not found" says nothing about the model).
         let mut verdict: Option<u16> = None;
         for (idx, url) in endpoints.iter().enumerate() {
             if self.b.stop_requested() {
                 break;
             }
             let resp = self.api_get(url, 30).await;
-            let answered = resp.ok() || resp.is_not_found();
-            if verdict.is_none() || (answered && !matches!(verdict, Some(200 | 404))) {
+            if verdict.is_none() {
                 verdict = Some(resp.status);
             }
-            if resp.is_connection_error() {
-                log_warn!(self.b, "Failed to get room ID for {} (source {}): {}", username, idx + 1, resp.error);
-                continue;
-            }
             if !resp.ok() {
-                log_warn!(self.b, "Failed to get room ID for {} (source {}): HTTP {}", username, idx + 1, resp.status);
+                let reason =
+                    if resp.is_connection_error() { resp.error.clone() } else { format!("HTTP {}", resp.status) };
+                if idx == 0 {
+                    log_warn!(self.b, "Failed to get room ID for {}: {}", username, reason);
+                } else {
+                    log_debug!(self.b, "Room ID source {} for {}: {}", idx + 1, username, reason);
+                }
                 continue;
             }
             let id = match jx::parse(&resp.body) {
@@ -551,11 +553,10 @@ impl StripChat {
         }
     }
 
-    async fn base_status(&self) -> Status {
-        self.ensure_mouflon_init().await;
-
-        // /cam is still authoritative for status; the id lookup only
-        // supplies the numeric id the endpoint needs.
+    /// The `/cam` answer for the model, resolving the numeric id first
+    /// when it is not known. `Err` is the status to report when the id
+    /// cannot be resolved.
+    async fn cam_response(&self) -> Result<(i64, HttpResponse), Status> {
         if self.s.lock().model_id == 0 {
             self.resolve_model_id().await;
         }
@@ -568,20 +569,41 @@ impl StripChat {
             // block or network failure must not stop the bot.
             self.b.set_last_error("Failed to resolve numeric user ID", resolve_status);
             log_warn!(self.b, "Could not resolve ID for {} (HTTP {})", self.b.username(), resolve_status);
-            return match resolve_status {
+            return Err(match resolve_status {
                 404 | 200 => Status::NotExist,
                 0 => Status::ConnectionError,
                 403 | 418 | 503 => Status::Cloudflare,
                 429 => Status::RateLimit,
                 _ => Status::Error,
-            };
+            });
         }
-
         let url = format!(
             "https://stripchat.com/api/front/v2/models/{model_id}/cam?uniq={}",
             generate_uniq()
         );
-        let resp = self.b.http().execute(&api_request(&url, 30)).await;
+        Ok((model_id, self.api_get(&url, 30).await))
+    }
+
+    async fn base_status(&self) -> Status {
+        self.ensure_mouflon_init().await;
+
+        // /cam is still authoritative for status; the id lookup only
+        // supplies the numeric id the endpoint needs.
+        let had_cached_id = self.s.lock().model_id != 0;
+        let (mut model_id, mut resp) = match self.cam_response().await {
+            Ok(found) => found,
+            Err(status) => return status,
+        };
+        // A 404 for a remembered id can mean the room was renamed or
+        // recreated: look the id up again once before giving up.
+        if resp.is_not_found() && had_cached_id {
+            log_info!(self.b, "/cam answered 404 for id {} — resolving the id again", model_id);
+            self.s.lock().model_id = 0;
+            (model_id, resp) = match self.cam_response().await {
+                Ok(found) => found,
+                Err(status) => return status,
+            };
+        }
 
         if resp.is_connection_error() {
             self.b.set_last_error(format!("Connection error: {}", resp.error), 0);
@@ -669,7 +691,7 @@ impl StripChat {
 
         // /cam no longer carries the stream name; the player gets it
         // from /v2/broadcasts/{id}.
-        let mut stream_name = info.stream_name;
+        let mut stream_name = info.stream_name.clone();
         if stream_name.is_empty() && model_id != 0 && (info.live || info.online || status_lower == "public") {
             stream_name = self.fetch_broadcast_stream_name(model_id).await;
         }
@@ -707,7 +729,8 @@ impl StripChat {
 
     /// Master playlist with Mouflon keys: the selected variant, rewritten
     /// to the direct CDN with the key pair.
-    async fn playlist_with_keys(&self, sel: &ResolutionSelect) -> Option<StreamSource> {
+    async fn playlist_with_keys(&self, sel: &ResolutionSelect) -> Result<StreamSource, PlaylistError> {
+        use PlaylistError::Unavailable;
         let mouflon = MouflonKeys::global();
         let stream_name = self.s.lock().hls_stream_name.clone();
         let mut hosts = shuffled_hosts();
@@ -715,13 +738,13 @@ impl StripChat {
         // The model may have just gone live: CDN propagation lags
         for attempt in 0..PLAYLIST_ATTEMPTS {
             if self.b.stop_requested() {
-                return None;
+                return Err(Unavailable);
             }
 
             let mut found: Option<(String, String)> = None;
             for tld in &hosts {
                 if self.b.stop_requested() {
-                    return None;
+                    return Err(Unavailable);
                 }
                 let url = master_url(tld, &stream_name, self.vr);
                 log_debug!(self.b, "Fetching playlist from: {}", url);
@@ -744,16 +767,29 @@ impl StripChat {
                         PLAYLIST_ATTEMPTS
                     );
                     if !self.b.http().sleep(PLAYLIST_RETRY_DELAY).await {
-                        return None;
+                        return Err(Unavailable);
                     }
                     hosts = shuffled_hosts();
                     continue;
                 }
                 log_error!(self.b, "Failed to fetch playlist from any CDN host");
-                return None;
+                return Err(Unavailable);
             };
 
-            let info = mouflon.extract_from_playlist(&doc);
+            let mut info = mouflon.extract_from_playlist(&doc);
+            if info.pkey.is_empty() {
+                // The master announces a key we do not hold. Without it
+                // the CDN only serves its advert clip, so there is no
+                // stream to return.
+                if let Some((_, announced)) = MouflonKeys::announced_pkey(&doc) {
+                    if self.merge_key_url(true).await {
+                        info = mouflon.extract_from_playlist(&doc);
+                    }
+                    if info.pkey.is_empty() {
+                        return Err(PlaylistError::NoKey(announced));
+                    }
+                }
+            }
             log_debug!(
                 self.b,
                 "Mouflon: psch={}, pkey={}, pdkey={}",
@@ -784,7 +820,7 @@ impl StripChat {
             if !m3u8::is_master_playlist(&doc) {
                 // Already a media playlist
                 source.media_url = with_keys(&playlist_url);
-                return Some(source);
+                return Ok(source);
             }
 
             // Kept for orientation monitoring
@@ -793,14 +829,14 @@ impl StripChat {
             let master = m3u8::parse_master(&doc, &playlist_url);
             if master.variants.is_empty() {
                 log_warn!(self.b, "No variants in master playlist");
-                return None;
+                return Err(Unavailable);
             }
             let any_portrait = master.variants.iter().any(|v| m3u8::is_portrait(v.width, v.height));
             self.b.set_master_portrait(any_portrait);
 
             let Some(selected) = m3u8::select_variant(&master, sel.wanted_height, sel.pref) else {
                 log_error!(self.b, "Could not select a resolution variant");
-                return None;
+                return Err(Unavailable);
             };
             log_info!(self.b, "Selected quality: {}x{}", selected.width, selected.height);
             self.b.set_recording_resolution(selected.width, selected.height);
@@ -814,9 +850,32 @@ impl StripChat {
             source.width = selected.width;
             source.height = selected.height;
             source.portrait = any_portrait;
-            return Some(source);
+            return Ok(source);
         }
-        None
+        Err(Unavailable)
+    }
+
+    /// [`playlist_with_keys`](Self::playlist_with_keys) for callers that
+    /// only want a stream; a missing key becomes the model's last error.
+    async fn keyed_stream(&self, sel: &ResolutionSelect) -> Option<StreamSource> {
+        match self.playlist_with_keys(sel).await {
+            Ok(source) => Some(source),
+            Err(PlaylistError::NoKey(pkey)) => {
+                self.report_missing_key(&pkey);
+                None
+            }
+            Err(PlaylistError::Unavailable) => None,
+        }
+    }
+
+    fn report_missing_key(&self, pkey: &str) {
+        let message = format!("no Mouflon key for pkey {pkey}");
+        log_error!(
+            self.b,
+            "{} — add the pair to stripchat_mouflon_keys.json (or set mouflon_keys_url); not recording the advert stream",
+            message
+        );
+        self.b.set_last_error(message, 0);
     }
 
     /// Join a private show as a spy with the configured session cookies.
@@ -872,7 +931,7 @@ impl StripChat {
             Ok((Some(stream_name), _, _)) => {
                 log_info!(self.b, "Spy session started, stream: {}", stream_name);
                 self.s.lock().hls_stream_name = stream_name;
-                self.playlist_with_keys(sel).await
+                self.keyed_stream(sel).await
             }
             Ok((None, Some(url), _)) => {
                 log_info!(self.b, "Got direct spy stream URL");
@@ -883,7 +942,7 @@ impl StripChat {
                 // Success without a URL: the normal CDN URL may now serve
                 // the private stream.
                 log_info!(self.b, "Spy session confirmed, trying CDN with auth cookies");
-                self.playlist_with_keys(sel).await
+                self.keyed_stream(sel).await
             }
             Err(e) => {
                 log_error!(self.b, "Spy response parse error: {}", e);
@@ -974,25 +1033,21 @@ impl Site for StripChat {
             log_warn!(self.b, "Failed to get spy stream URL, falling back to normal URL");
         }
 
-        if let Some(source) = self.playlist_with_keys(sel).await {
-            return Some(source);
-        }
-        if self.b.stop_requested() {
-            return None;
-        }
-
-        // Without keys the CDN serves the advert placeholder segments
-        log_warn!(self.b, "CDN playlist unavailable with mouflon keys, trying unauthenticated fallback");
-        let stream_name = self.s.lock().hls_stream_name.clone();
-        for tld in CDN_TLDS {
-            let url = master_url(tld, &stream_name, self.vr);
-            if self.b.http().get(&url, 10).await.ok() {
-                let mut source = self.b.select_resolution(&url, sel).await;
-                source.needs_playlist_rewrite = true;
-                return Some(source);
+        // There is no fallback to the variant URL without keys (the C++
+        // build had one): the CDN answers it with its advert clip.
+        match self.playlist_with_keys(sel).await {
+            Ok(source) => Some(source),
+            Err(PlaylistError::NoKey(pkey)) => {
+                self.report_missing_key(&pkey);
+                None
+            }
+            Err(PlaylistError::Unavailable) => {
+                if !self.b.stop_requested() {
+                    self.b.set_last_error("Master playlist not available on any CDN host", 0);
+                }
+                None
             }
         }
-        None
     }
 
     fn rewrite_playlist(&self, body: &str) -> String {
@@ -1037,6 +1092,44 @@ mod tests {
     }
 
     #[test]
+    fn live_check_survives_dropped_fields() {
+        // Dec 2026: no isCamActive, isLive missing on some answers
+        let json = json!({"user": {"user": {"id": 7, "status": "public", "isOnline": true}}, "cam": {}});
+        let info = parse_cam(&json).unwrap();
+        assert!(info.online && !info.live && !info.cam_available);
+        assert!(info.broadcasting());
+        let idle = parse_cam(&json!({"user": {"user": {"id": 7, "status": "public"}}})).unwrap();
+        assert!(!idle.broadcasting());
+    }
+
+    #[test]
+    fn id_lookup_shapes() {
+        assert_eq!(id_from_lookup(&json!({"id": 189420462}), "x"), 189420462);
+        assert_eq!(id_from_lookup(&json!({"id": "42"}), "x"), 42);
+        assert_eq!(id_from_lookup(&json!({"user": {"id": 5, "username": "x"}}), "x"), 5);
+        assert_eq!(id_from_lookup(&json!({"user": {"user": {"id": 6}}}), "x"), 6);
+        assert_eq!(id_from_lookup(&json!({"item": {"id": 8}}), "x"), 8);
+        let list = json!({"models": [{"id": 1, "username": "Other"}, {"id": 2, "username": "Some_Model"}]});
+        assert_eq!(id_from_lookup(&list, "some_model"), 2);
+        assert_eq!(id_from_lookup(&list, "missing"), 0);
+        assert_eq!(id_from_lookup(&json!({"models": []}), "x"), 0);
+        assert_eq!(id_from_lookup(&json!({}), "x"), 0);
+    }
+
+    #[test]
+    fn client_refusals() {
+        let resp = |status: u16, body: &str| HttpResponse {
+            status,
+            body: body.as_bytes().to_vec().into(),
+            ..Default::default()
+        };
+        assert!(refused_client(&resp(418, "")));
+        assert!(refused_client(&resp(403, "{\"error\":\"forbidden\"}")));
+        assert!(!refused_client(&resp(403, "<title>Attention Required! | Cloudflare</title>")));
+        assert!(!refused_client(&resp(404, "")) && !refused_client(&resp(200, "")));
+    }
+
+    #[test]
     fn vr_detection() {
         assert!(!is_vr_capable(&Value::Null));
         assert!(is_vr_capable(&json!({"user": {"user": {"isVr": true}}})));
@@ -1078,4 +1171,3 @@ mod tests {
         assert_eq!(hosts, ["com", "live", "media", "net", "org"]);
     }
 }
-                       

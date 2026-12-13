@@ -421,6 +421,8 @@ impl<S: Site> SitePlugin for Plugin<S> {
         let b = self.0.base();
         b.refresh_config();
         let _api = b.api_lock.lock().await;
+        // Only a Retry-After from this check may be reported
+        b.http().take_retry_after();
         self.0.check_status().await
     }
 
@@ -479,6 +481,9 @@ impl<S: Site> SitePlugin for Plugin<S> {
     async fn fresh_stream(&self, sel: &ResolutionSelect) -> Option<StreamSource> {
         let source = self.0.fresh_stream(sel).await.filter(|s| !s.media_url.is_empty())?;
         Some(self.0.base().with_user_headers(source))
+    }
+    fn retry_after(&self) -> Option<std::time::Duration> {
+        self.0.base().http().take_retry_after()
     }
     fn fetcher(&self) -> Option<std::sync::Arc<dyn SegmentFetcher>> {
         // A clone shares settings, proxy, cookie jar and abort flag.
