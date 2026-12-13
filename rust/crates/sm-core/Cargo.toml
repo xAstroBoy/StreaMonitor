@@ -1,0 +1,17 @@
+[package]
+name = "sm-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+parking_lot.workspace = true
+chrono.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+async-trait.workspace = true
+bytes.workspace = true
