@@ -74,6 +74,8 @@ pub struct GuiOptions {
     pub shutdown_on_exit: bool,
     /// Create the tray icon.
     pub tray: bool,
+    /// Start hidden in the tray (`--minimized`, e.g. when launched at login).
+    pub start_minimized: bool,
     pub title: String,
     /// Leave the OS alone: do not open browsers or folders, write the
     /// clipboard or touch the autostart registry key. For tests and demos.
@@ -91,6 +93,7 @@ impl Default for GuiOptions {
             data_dir: None,
             shutdown_on_exit: true,
             tray: true,
+            start_minimized: false,
             title: "StreaMonitor".into(),
             dry_run: false,
             selftest: None,
@@ -116,11 +119,21 @@ pub fn run(ctl: Arc<dyn Control>, rt: tokio::runtime::Handle) -> anyhow::Result<
     run_with(ctl, rt, GuiOptions::default())
 }
 
+/// Blocking native error box, for failures before or outside the window.
+pub fn show_error_dialog(title: &str, text: &str) {
+    rfd::MessageDialog::new()
+        .set_level(rfd::MessageLevel::Error)
+        .set_title(title)
+        .set_description(text)
+        .set_buttons(rfd::MessageButtons::Ok)
+        .show();
+}
+
 pub fn run_with(ctl: Arc<dyn Control>, rt: tokio::runtime::Handle, opts: GuiOptions) -> anyhow::Result<()> {
     use eframe::egui;
 
     let cfg = ctl.config();
-    let start_hidden = cfg.incognito_mode && opts.tray && opts.selftest.is_none();
+    let start_hidden = (cfg.incognito_mode || opts.start_minimized) && opts.tray && opts.selftest.is_none();
     // Window geometry from the last run.
     let geom = opts.data_dir_for(&cfg).and_then(|d| prefs::Prefs::load(&d.join(prefs::FILE_NAME)).window).unwrap_or_default();
     let mut viewport = egui::ViewportBuilder::default()

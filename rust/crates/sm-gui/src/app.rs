@@ -663,7 +663,10 @@ impl App {
             return;
         }
         let registered = crate::tray::autostart_enabled();
-        if registered != self.cfg.auto_start_on_login {
+        // An entry left by another build (e.g. the old C++ exe, or a copy in
+        // another folder) is taken over so login starts *this* exe.
+        let stale = registered && self.cfg.auto_start_on_login && !crate::tray::autostart_is_current();
+        if registered != self.cfg.auto_start_on_login || stale {
             if let Err(e) = crate::tray::set_autostart(crate::tray::AUTOSTART_VALUE, self.cfg.auto_start_on_login) {
                 if cfg!(windows) {
                     self.bridge.toast(format!("Autostart: {e}"), true);

@@ -158,7 +158,8 @@ pub fn set_autostart(value: &str, enable: bool) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     if enable {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        key.set_value(value, &format!("\"{}\"", exe.display())).map_err(|e| e.to_string())
+        // Launched at login: start hidden in the tray.
+        key.set_value(value, &format!("\"{}\" --minimized", exe.display())).map_err(|e| e.to_string())
     } else {
         match key.delete_value(value) {
             Ok(()) => Ok(()),
@@ -179,6 +180,14 @@ pub fn set_autostart(_value: &str, _enable: bool) -> Result<(), String> {
 
 pub fn autostart_enabled() -> bool {
     autostart_command(AUTOSTART_VALUE).is_some()
+}
+
+/// The registered command is exactly what `set_autostart` would write for
+/// this exe (path compared case-insensitively, as Windows does).
+pub fn autostart_is_current() -> bool {
+    let Some(cmd) = autostart_command(AUTOSTART_VALUE) else { return false };
+    let Ok(exe) = std::env::current_exe() else { return true };
+    cmd.eq_ignore_ascii_case(&format!("\"{}\" --minimized", exe.display()))
 }
 
 #[cfg(test)]
@@ -203,7 +212,7 @@ mod tests {
         set_autostart(&name, true).expect("write Run key");
         let cmd = autostart_command(&name).expect("value exists after enabling");
         let exe = std::env::current_exe().unwrap();
-        assert_eq!(cmd, format!("\"{}\"", exe.display()), "quoted path of this executable");
+        assert_eq!(cmd, format!("\"{}\" --minimized", exe.display()), "quoted path of this executable");
         set_autostart(&name, false).expect("delete Run value");
         assert_eq!(autostart_command(&name), None);
         set_autostart(&name, false).expect("disabling twice is fine");

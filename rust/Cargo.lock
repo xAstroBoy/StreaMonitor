@@ -5479,7 +5479,9 @@ dependencies = [
  "socket2 0.5.10",
  "tempfile",
  "tokio",
+ "tray-icon",
  "ureq",
+ "winreg 0.55.0",
 ]
 
 [[package]]
