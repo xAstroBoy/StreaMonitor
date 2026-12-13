@@ -23,3 +23,6 @@ stripchat_mouflon_keys.json
 sm_cert.pem
 sm_key.pem
 Hars/
+
+# scratch output
+diff*.txt
