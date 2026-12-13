@@ -53,6 +53,7 @@ type Emit = Arc<dyn Fn(RecorderEvent) + Send + Sync>;
 type LogFn = Arc<dyn Fn(Level, String) + Send + Sync>;
 
 /// Media kept for a quick start: at most this many chunks / bytes.
+// (with split audio every second chunk is sound only)
 const RECENT_CHUNKS: usize = 4;
 const RECENT_BYTES: usize = 24 * 1024 * 1024;
 
@@ -69,9 +70,10 @@ const REBUFFER_MS: i64 = 1000;
 /// buffering of the audio output.
 const AUDIO_LEAD_MS: i64 = 150;
 /// More than this queued means the view fell behind (source stalled and
-/// caught up): skip ahead.
-const MAX_SPAN_MS: i64 = 8000;
-const KEEP_AFTER_SKIP_MS: i64 = 1000;
+/// caught up): skip ahead. Well above what a start hands over at once
+/// (the last few segments).
+const MAX_SPAN_MS: i64 = 15_000;
+const KEEP_AFTER_SKIP_MS: i64 = 2000;
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum Out {
@@ -645,15 +647,15 @@ mod tests {
     #[test]
     fn falling_far_behind_skips_ahead() {
         let mut p = Pacer::default();
-        // Ten seconds of frames arrive at once (stall, then catch-up).
-        for i in 0..300i64 {
+        // Twenty seconds of frames arrive at once (stall, then catch-up).
+        for i in 0..600i64 {
             p.push_video(0, i * 33, jpeg(0));
         }
         assert!(p.rebuffers >= 1);
         // The oldest seconds are gone; what is shown next is recent.
         let out = p.pop_due(50);
-        assert!(matches!(out.last(), Some(Out::Video { pts_ms, .. }) if *pts_ms > 6500), "{out:?}");
-        assert!(p.video.len() < 100);
+        assert!(matches!(out.last(), Some(Out::Video { pts_ms, .. }) if *pts_ms > 12_000), "{out:?}");
+        assert!(p.video.len() < 250);
     }
 
     #[test]
