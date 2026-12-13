@@ -178,6 +178,10 @@ try
 
     // Run GUI — pass web server pointer so settings can control it
     sm::GuiApp gui(config, configStore, manager, guiLogSink, webServer.get());
+    // /api/update/apply restarts the app by closing the GUI (graceful shutdown follows)
+    if (webServer)
+        webServer->setShutdownRequester([&gui]()
+                                        { gui.requestClose(); });
     int exitCode = gui.run();
 
     // Cleanup — IMPORTANT: join all recording threads BEFORE cleaning up

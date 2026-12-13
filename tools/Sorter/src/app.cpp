@@ -525,6 +525,12 @@ namespace sorter
             ImGui::SeparatorText("Options");
             ImGui::Checkbox("Auto-sort on startup", &cfg_.autoSortOnStartup);
             ImGui::Checkbox("Create symlinks after sorting", &cfg_.createSymlinks);
+            dirInput("VR link name suffix (SKYBOX format tag)", cfg_.vrNameSuffix);
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Added to VR symlink names so SKYBOX detects the format.\n"
+                                  "_180_LR  = 180 equirect side-by-side (Stripchat VR)\n"
+                                  "_f180_LR = 180 fisheye side-by-side\n"
+                                  "empty    = keep original names");
 
             // Shell integration
             ImGui::Spacing();

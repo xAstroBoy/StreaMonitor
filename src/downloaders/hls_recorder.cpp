@@ -39,6 +39,7 @@ extern "C"
 #include <algorithm>
 #include <cstring>
 #include <fstream>
+#include <optional>
 #include <sstream>
 #include <regex>
 #ifdef _WIN32
@@ -372,30 +373,48 @@ namespace sm
         }
 
         // Patch track_id in a moof+mdat segment (moof→traf→tfhd).
+        //
+        // Must patch EVERY moof: CB's LL-HLS full segments are the
+        // concatenation of their parts, i.e. moof+mdat repeated (a 1.6s
+        // audio segment = two 0.8s fragments).  Patching only the first
+        // left the rest on track 1 — FFmpeg dropped them as bogus video,
+        // so recordings lost every other 0.8s of audio.
         static void patchSegmentTrackId(std::string &segment,
                                         uint32_t newTrackId)
         {
             auto data = reinterpret_cast<uint8_t *>(segment.data());
+            const size_t len = segment.size();
 
-            uint32_t moofSz = 0;
-            auto moof = findBox(data, segment.size(), "moof", &moofSz);
-            if (!moof || moofSz < 16)
-                return;
+            size_t pos = 0;
+            while (pos + 8 <= len)
+            {
+                uint32_t sz = readU32(data + pos);
+                if (sz < 8 || pos + sz > len)
+                    break;
 
-            uint32_t trafSz = 0;
-            auto traf = findBox(const_cast<uint8_t *>(moof) + 8,
-                                moofSz - 8, "traf", &trafSz);
-            if (!traf || trafSz < 16)
-                return;
-
-            uint32_t tfhdSz = 0;
-            auto tfhd = findBox(const_cast<uint8_t *>(traf) + 8,
-                                trafSz - 8, "tfhd", &tfhdSz);
-            if (!tfhd || tfhdSz < 16)
-                return;
-
-            // tfhd body: version(1)+flags(3) + track_ID(4)
-            writeU32(const_cast<uint8_t *>(tfhd) + 8 + 4, newTrackId);
+                if (std::memcmp(data + pos + 4, "moof", 4) == 0)
+                {
+                    // Every traf inside this moof
+                    size_t tpos = pos + 8;
+                    const size_t moofEnd = pos + sz;
+                    while (tpos + 8 <= moofEnd)
+                    {
+                        uint32_t tsz = readU32(data + tpos);
+                        if (tsz < 8 || tpos + tsz > moofEnd)
+                            break;
+                        if (std::memcmp(data + tpos + 4, "traf", 4) == 0 && tsz >= 16)
+                        {
+                            uint32_t tfhdSz = 0;
+                            auto tfhd = findBox(data + tpos + 8, tsz - 8, "tfhd", &tfhdSz);
+                            // tfhd body: version(1)+flags(3) + track_ID(4)
+                            if (tfhd && tfhdSz >= 16)
+                                writeU32(const_cast<uint8_t *>(tfhd) + 8 + 4, newTrackId);
+                        }
+                        tpos += tsz;
+                    }
+                }
+                pos += sz;
+            }
         }
     } // namespace fmp4
 
@@ -511,17 +530,68 @@ namespace sm
     // Master playlist orientation check
     //
     // Re-fetches the master m3u8, parses RESOLUTION= from all variants,
-    // and determines if the stream is now portrait or landscape.
-    // If orientation changed from last known state, fires the callback.
+    // and publishes portrait/landscape in masterOrientation.  The
+    // recorder thread acts on it — this runs on the feeder thread, so it
+    // must not touch output files or plugin state directly.
     // ─────────────────────────────────────────────────────────────────
     void HLSRecorder::SegmentFeeder::checkMasterOrientation(HttpClient &http)
     {
-        if (masterUrl.empty() || !orientationCb)
+        if (masterUrl.empty() && !masterUrlProvider)
             return;
 
-        auto resp = http.get(masterUrl, 8);
+        // Which URL to check:
+        //  • stored master — reusable on most sites;
+        //  • a fresh one from the site plugin — when the master is
+        //    single-use (CB tokens) or the stored one stopped working
+        //    (expired signature, or it was never a real master).
+        // The provider re-runs site API calls, so it runs asynchronously
+        // (never stalls segment downloads) and at most every 3rd poll.
+        const bool useProvider = masterUrlProvider &&
+                                 (masterSingleUse || masterUrl.empty() ||
+                                  masterFailures >= kMasterFailuresBeforeProvider);
+        std::string url = masterUrl;
+        if (useProvider)
+        {
+            if (!freshMasterFuture.valid())
+            {
+                if (masterProviderSkip++ % 3 != 0)
+                    return;
+                freshMasterFuture = std::async(std::launch::async, masterUrlProvider);
+                return; // result is picked up on a later poll
+            }
+            if (freshMasterFuture.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+                return;
+            try
+            {
+                url = freshMasterFuture.get();
+            }
+            catch (...)
+            {
+                url.clear();
+            }
+            if (url.empty())
+                return;
+        }
+
+        // A failed check of the STORED master counts toward switching this
+        // recording over to fresh masters from the plugin.
+        auto noteFailure = [&](const char *why)
+        {
+            if (useProvider || !masterUrlProvider)
+                return;
+            if (++masterFailures == kMasterFailuresBeforeProvider)
+                log->info("SegmentFeeder: stored master unusable for orientation checks ({}) — "
+                          "switching to fresh master URLs from the site",
+                          why);
+        };
+
+        auto resp = http.get(url, 8);
         if (!resp.ok())
+        {
+            log->debug("SegmentFeeder: master orientation check HTTP {}", resp.statusCode);
+            noteFailure(("HTTP " + std::to_string(resp.statusCode)).c_str());
             return;
+        }
 
         auto content = resp.body;
         // Decode (mouflon) if needed
@@ -529,65 +599,55 @@ namespace sm
             content = masterDecoder(content);
 
         if (!M3U8Parser::isMasterPlaylist(content))
+        {
+            noteFailure("not a master playlist");
             return;
+        }
 
-        auto master = M3U8Parser::parseMaster(content, masterUrl);
+        auto master = M3U8Parser::parseMaster(content, url);
         if (master.variants.empty())
+        {
+            noteFailure("no variants");
             return;
+        }
+        if (!useProvider)
+            masterFailures = 0;
 
-        // Check ALL variants — if ANY is portrait, the stream is portrait.
         // The broadcaster switched camera → ALL variants flip orientation.
-        bool anyPortrait = false;
-        int bestW = 0, bestH = 0;
+        // Only trust the playlist when every sized variant agrees; a mixed
+        // master would otherwise trigger endless reopen attempts.
+        int portraitCount = 0, sizedCount = 0;
+        int bestW = 0, bestH = 0, bestBw = -1;
         for (const auto &v : master.variants)
         {
-            if (v.width > 0 && v.height > 0)
+            if (v.width <= 0 || v.height <= 0)
+                continue;
+            sizedCount++;
+            if (isPortraitStream(v.width, v.height))
+                portraitCount++;
+            // Track the highest-bandwidth variant for reporting
+            if (v.bandwidth > bestBw)
             {
-                // Use isPortraitStream for consistent detection
-                if (isPortraitStream(v.width, v.height))
-                    anyPortrait = true;
-                // Track the highest-bandwidth variant for reporting
-                if (v.bandwidth > 0 && (bestW == 0 || v.bandwidth > master.variants[0].bandwidth))
-                {
-                    bestW = v.width;
-                    bestH = v.height;
-                }
+                bestBw = v.bandwidth;
+                bestW = v.width;
+                bestH = v.height;
             }
         }
 
-        // Use first variant if we didn't find best by bandwidth
-        if (bestW == 0 && !master.variants.empty())
-        {
-            bestW = master.variants[0].width;
-            bestH = master.variants[0].height;
-        }
+        int orientation = -1;
+        if (sizedCount > 0 && portraitCount == sizedCount)
+            orientation = 1;
+        else if (portraitCount == 0 && sizedCount > 0)
+            orientation = 0;
 
-        // Initialize on first check (no callback — just record baseline)
-        if (!orientationInitialized)
+        int prev = masterOrientation.exchange(orientation);
+        if (prev != orientation)
         {
-            lastOrientationPortrait = anyPortrait;
-            orientationInitialized = true;
-            log->info("SegmentFeeder: master playlist orientation baseline: {} ({}x{})",
-                      anyPortrait ? "PORTRAIT" : "LANDSCAPE", bestW, bestH);
-            return;
-        }
-
-        // Detect orientation change
-        if (anyPortrait != lastOrientationPortrait)
-        {
-            lastOrientationPortrait = anyPortrait;
-            log->info("SegmentFeeder: *** ORIENTATION CHANGED to {} ({}x{}) — "
-                      "detected from master playlist BEFORE video data ***",
-                      anyPortrait ? "PORTRAIT/MOBILE" : "LANDSCAPE/PC",
+            log->info("SegmentFeeder: master playlist orientation: {} ({}x{})",
+                      orientation == 1   ? "PORTRAIT/MOBILE"
+                      : orientation == 0 ? "LANDSCAPE/PC"
+                                         : "UNKNOWN",
                       bestW, bestH);
-
-            // Fire the resolution change callback with master-detected info
-            ResolutionInfo ri;
-            ri.width = bestW;
-            ri.height = bestH;
-            ri.isMobile = anyPortrait;
-            ri.source = ResolutionInfo::Source::MasterPlaylist;
-            orientationCb(ri);
         }
     }
 
@@ -715,12 +775,15 @@ namespace sm
             hasError = false;
             ringBuf.clear();
         }
+        formatChanged = false;
 
         // ── Initial fetch + validation ──────────────────────────────
         HttpClient http;
         http.setDefaultUserAgent(userAgent);
         if (config)
             applyProxyConfig(http, *config);
+        http.setAbortCheck([&cancelToken]()
+                           { return cancelToken.isCancelled(); });
 
         HttpResponse resp;
         for (int attempt = 1; attempt <= 3; attempt++)
@@ -759,14 +822,17 @@ namespace sm
             return false;
         }
 
-        // Download init segment (EXT-X-MAP) first — required for fMP4
+        // Download init segment (EXT-X-MAP) first — required for fMP4.
+        // Seeds come from the tail of the playlist, so use the LAST map:
+        // right after a format switch the window still holds the old one.
         std::string initUrl;
-        for (const auto &seg : playlist.segments)
+        size_t lastMapIdx = 0;
+        for (size_t i = 0; i < playlist.segments.size(); i++)
         {
-            if (seg.isMap)
+            if (playlist.segments[i].isMap)
             {
-                initUrl = fixSegmentUrl(playlistUrl, seg.uri);
-                break;
+                initUrl = fixSegmentUrl(playlistUrl, playlist.segments[i].uri);
+                lastMapIdx = i;
             }
         }
         std::string videoInitData;
@@ -905,11 +971,12 @@ namespace sm
         // Download the last few media segments to seed FFmpeg's probing
         int64_t lastSeq = -1;
         {
-            // Only download the last 2-3 segments (not all of them)
+            // Only download the last 2-3 segments (not all of them), and
+            // only those that belong to the init segment fed above.
             std::vector<const HLSSegment *> mediaSegs;
-            for (const auto &seg : playlist.segments)
-                if (!seg.isMap)
-                    mediaSegs.push_back(&seg);
+            for (size_t i = initUrl.empty() ? 0 : lastMapIdx; i < playlist.segments.size(); i++)
+                if (!playlist.segments[i].isMap)
+                    mediaSegs.push_back(&playlist.segments[i]);
 
             int startIdx = std::max(0, static_cast<int>(mediaSegs.size()) - 3);
             for (int i = startIdx; i < static_cast<int>(mediaSegs.size()); i++)
@@ -973,16 +1040,23 @@ namespace sm
         // ── Background thread: poll → parse → download → feed ───────
         thread = std::thread([this, playlistUrl, userAgent, decoder,
                               lastSeqInit = lastSeq,
-                              audioLastSeqInit = audioLastSeq]()
+                              audioLastSeqInit = audioLastSeq,
+                              initUrlInit = initUrl,
+                              initDataInit = std::move(videoInitData)]()
                              {
             HttpClient threadHttp;
             threadHttp.setDefaultUserAgent(userAgent);
             if (config)
                 applyProxyConfig(threadHttp, *config);
+            // stop() joins this thread — cut off a slow segment/playlist
+            // download instead of waiting out its 10-15s timeout.
+            threadHttp.setAbortCheck([this]()
+                                     { return !running.load() || cancel->isCancelled(); });
 
             int64_t lastSeq = lastSeqInit;
             int64_t audioLastSeq = audioLastSeqInit;
-            std::string lastInitUrl;
+            std::string activeInitUrl = initUrlInit;
+            std::string activeInitData = initDataInit;
             int consecutiveErrors = 0;
             int cpaCount = 0;
             int masterCheckCounter = 0; // master poll every N iterations
@@ -1000,11 +1074,10 @@ namespace sm
                 // ── Periodic master playlist orientation check ───────
                 // Every kMasterPollInterval iterations (~5s at 1s poll),
                 // re-fetch the master m3u8 and check RESOLUTION= tags.
-                // This detects orientation changes 2-4s BEFORE the video
-                // data changes, allowing the recorder to prepare the new
-                // output path immediately.
+                // The recorder thread compares the result with the real
+                // stream and reopens the input on a mismatch.
                 masterCheckCounter++;
-                if (!masterUrl.empty() && orientationCb &&
+                if (!masterUrl.empty() &&
                     masterCheckCounter >= kMasterPollInterval)
                 {
                     masterCheckCounter = 0;
@@ -1086,38 +1159,47 @@ namespace sm
                     // Parse
                     auto playlist = M3U8Parser::parseMedia(content, playlistUrl);
 
-                    // Check for new init segment (rare — format change)
-                    for (const auto &seg : playlist.segments)
-                    {
-                        if (seg.isMap)
-                        {
-                            auto url = fixSegmentUrl(playlistUrl, seg.uri);
-                            if (url != lastInitUrl)
-                            {
-                                auto initResp = threadHttp.get(url, 10);
-                                if (initResp.ok() && !initResp.body.empty())
-                                {
-                                    feedBytes(initResp.body);
-                                    lastInitUrl = url;
-                                    log->debug("SegmentFeeder: new init segment "
-                                               "({} bytes)", initResp.body.size());
-                                }
-                            }
-                            break;
-                        }
-                    }
-
                     // ── Collect new video segments ─────────────────
+                    // Track which EXT-X-MAP each segment belongs to.  A
+                    // segment under a different init segment is a format
+                    // switch (phone ↔ PC camera): the fMP4 demuxer would
+                    // ignore the new moov and mux new-resolution frames
+                    // with stale codec params, so stop right before it.
                     struct PendingSeg
                     {
                         std::string url;
                         int64_t seq;
                     };
                     std::vector<PendingSeg> newVideoSegs;
+                    std::string segMapUrl;
+                    bool formatBoundary = false;
                     for (const auto &seg : playlist.segments)
                     {
-                        if (seg.isMap || seg.sequenceNumber <= lastSeq)
+                        if (seg.isMap)
+                        {
+                            segMapUrl = fixSegmentUrl(playlistUrl, seg.uri);
                             continue;
+                        }
+                        if (seg.sequenceNumber <= lastSeq)
+                            continue;
+                        if (detectFormatChanges.load() && !segMapUrl.empty() &&
+                            segMapUrl != activeInitUrl)
+                        {
+                            auto initResp = threadHttp.get(segMapUrl, 10);
+                            if (!initResp.ok() || initResp.body.empty())
+                                break; // retry this segment on the next poll
+                            if (!activeInitData.empty() && initResp.body != activeInitData)
+                            {
+                                log->info("SegmentFeeder: init segment changed at seq={} "
+                                          "(format switch) — draining for input reopen",
+                                          seg.sequenceNumber);
+                                formatBoundary = true;
+                                break;
+                            }
+                            // Same content under a rotated URL — keep going
+                            activeInitUrl = segMapUrl;
+                            activeInitData = std::move(initResp.body);
+                        }
                         if (seg.uri.find("/cpa/") != std::string::npos)
                             continue;
                         if (seg.uri == "media.mp4")
@@ -1179,6 +1261,15 @@ namespace sm
                             }
                             audioLastSeq = newAudioSegs[i].seq;
                         }
+                    }
+
+                    // Everything before the boundary is fed — end the
+                    // stream so the demuxer drains to EOF, then the
+                    // recorder reopens with the new init segment.
+                    if (formatBoundary && !cancel->isCancelled() && running.load())
+                    {
+                        formatChanged = true;
+                        break;
                     }
                 }
                 catch (const std::exception &ex)
@@ -1747,11 +1838,18 @@ namespace sm
         // Rate control
         if (encCfg.usesHardware())
         {
-            // NVENC: use CQ (constant quality) mode
-            av_opt_set(state.videoEncCtx->priv_data, "rc", "constqp", 0);
-            av_opt_set_int(state.videoEncCtx->priv_data, "qp", encCfg.crf, 0);
-            av_opt_set(state.videoEncCtx->priv_data, "preset", "p4", 0); // balanced
+            // NVENC: constant-quality VBR.  The old fixed-QP mode (constqp)
+            // spends the same bits on static and busy frames and could
+            // produce files as large as the source stream.  VBR + cq with
+            // adaptive quantization spends bits only where they show.
+            av_opt_set(state.videoEncCtx->priv_data, "rc", "vbr", 0);
+            av_opt_set_int(state.videoEncCtx->priv_data, "cq", encCfg.crf, 0);
+            state.videoEncCtx->bit_rate = 0; // let cq drive the bitrate
+            av_opt_set(state.videoEncCtx->priv_data, "preset", "p5", 0); // slower = smaller, GPU has headroom
             av_opt_set(state.videoEncCtx->priv_data, "tune", "hq", 0);
+            av_opt_set_int(state.videoEncCtx->priv_data, "spatial_aq", 1, 0);
+            av_opt_set_int(state.videoEncCtx->priv_data, "temporal_aq", 1, 0);
+            av_opt_set(state.videoEncCtx->priv_data, "multipass", "qres", 0);
 
             // Attach hardware device
             if (state.hwDeviceCtx)
@@ -1875,13 +1973,14 @@ namespace sm
                 EncodingConfig activeCfg = encCfg;
 
                 // If CUDA requested, try NVENC first
-                if (activeCfg.enableCuda && !activeCfg.usesHardware())
+                if (activeCfg.enableCuda)
                 {
-                    // User wants CUDA but picked a software encoder — override to NVENC
+                    // A software encoder picked with CUDA on maps to its NVENC twin
                     EncodingConfig nvencCfg = activeCfg;
-                    nvencCfg.encoder = (activeCfg.encoder == EncoderType::X264)
-                                           ? EncoderType::NVENC_H264
-                                           : EncoderType::NVENC_HEVC;
+                    if (!activeCfg.usesHardware())
+                        nvencCfg.encoder = (activeCfg.encoder == EncoderType::X264)
+                                               ? EncoderType::NVENC_H264
+                                               : EncoderType::NVENC_HEVC;
                     if (setupVideoEncoder(state, nvencCfg))
                     {
                         encoderReady = true;
@@ -1889,8 +1988,19 @@ namespace sm
                     }
                 }
 
+                // NVENC requested but unavailable for this stream — most often
+                // the driver's concurrent-session limit with many recordings.
+                // Falling back to CPU x265 for every extra stream would swamp
+                // the CPU and stall ALL recordings, so record an exact copy.
+                bool hwOnly = activeCfg.enableCuda;
+                if (!encoderReady && hwOnly)
+                {
+                    log_->warn("NVENC unavailable for this stream (GPU session limit?) — "
+                               "recording an exact copy instead of CPU encoding");
+                }
+
                 // If NVENC not used/failed, try the configured software encoder
-                if (!encoderReady)
+                if (!encoderReady && !hwOnly)
                 {
                     // Make sure we use software encoder variant
                     if (activeCfg.usesHardware() && !activeCfg.enableCuda)
@@ -1908,7 +2018,7 @@ namespace sm
                 }
 
                 // Last resort: try the other software encoder
-                if (!encoderReady)
+                if (!encoderReady && !hwOnly)
                 {
                     EncoderType fallback = (activeCfg.encoder == EncoderType::X264 ||
                                             activeCfg.encoder == EncoderType::NVENC_H264)
@@ -2475,6 +2585,42 @@ namespace sm
         {
             pkt->pts += state.audioRestartOffset;
             pkt->dts += state.audioRestartOffset;
+        }
+
+        // ── Audio timeline repair (split A/V, e.g. Chaturbate LL-HLS) ─
+        // The separate audio rendition can jump on its own timeline (a packet
+        // far ahead of / behind the rest). The muxer then rejects every later
+        // audio packet as non-monotonic and drops it — hours of silent video
+        // that players stall on, waiting for audio. Re-anchor audio to the video
+        // clock whenever it drifts > 15s from it (more than the segment-sized
+        // lead/lag the HLS demuxer normally has) or jumps backwards; small
+        // overlaps (a re-fetched segment) are duplicates and are dropped.
+        if (outStreamIdx == state.outAudioIdx && state.outVideoIdx >= 0 &&
+            state.lastVideoOutDts >= 0 && pkt->dts != AV_NOPTS_VALUE)
+        {
+            AVStream *vOut = state.outputCtx->streams[state.outVideoIdx];
+            const int64_t vNow = av_rescale_q(state.lastVideoOutDts, vOut->time_base, outStream->time_base);
+            const int64_t drift = av_rescale_q(15, AVRational{1, 1}, outStream->time_base);
+            const bool backwards = state.lastAudioOutDts >= 0 && pkt->dts <= state.lastAudioOutDts;
+            if (backwards && state.lastAudioOutDts - pkt->dts <= drift &&
+                std::llabs(state.lastAudioOutDts - vNow) <= drift)
+            {
+                packetsDropped++;
+                return true; // overlap with audio already written (re-fetched segment)
+            }
+            if (backwards || std::llabs(pkt->dts - vNow) > drift)
+            {
+                int64_t target = vNow;
+                if (state.lastAudioOutDts >= 0)
+                    target = std::max(target, state.lastAudioOutDts + std::max<int64_t>(1, state.lastAudioDuration));
+                const int64_t shift = target - pkt->dts;
+                pkt->pts += shift;
+                pkt->dts += shift;
+                // fold into the input-side offset so the following packets line up too
+                state.audioTsOffset -= av_rescale_q(shift, outStream->time_base, inStream->time_base);
+                log_->info("Audio timeline jump of {:.1f}s re-anchored to video",
+                           (double)shift * av_q2d(outStream->time_base));
+            }
         }
 
         // NOTE: Do NOT clamp PTS or force PTS >= DTS here!
@@ -3463,15 +3609,15 @@ namespace sm
 
             // ── Master playlist monitoring for orientation detection ──
             // If a masterUrl is provided, the feeder's background thread
-            // will periodically re-fetch the master m3u8 and parse
-            // RESOLUTION= tags.  When orientation flips, it fires the
-            // resolution change callback 2-4s BEFORE the actual video
-            // data changes — the earliest possible detection.
+            // periodically re-fetches the master m3u8 and publishes the
+            // RESOLUTION= orientation.  The packet loop below reopens the
+            // input when it disagrees with the stream being recorded.
             if (!masterUrl.empty() && resChangeCb_)
             {
                 feeder.masterUrl = masterUrl;
+                feeder.masterUrlProvider = masterUrlProvider_;
+                feeder.masterSingleUse = masterSingleUse_;
                 feeder.masterDecoder = feederDecoder; // share mouflon decoder
-                feeder.orientationCb = resChangeCb_;
                 log_->info("Master playlist monitoring enabled: {}", masterUrl);
             }
 
@@ -3510,6 +3656,16 @@ namespace sm
         // (EOF, stall max-out, probe failure, feeder error), the pause
         // handler below it gets a chance to keep the file open.
         bool sessionContinue = false;
+
+        // ── Orientation reopen tracking ─────────────────────────────
+        // Reopening the input is how a phone ↔ PC switch reaches the
+        // "Resolution changed" file split.  Budgeted so a master playlist
+        // that never matches the stream cannot cause a reopen loop.
+        int orientationReopenBudget = 3;
+        int lastMasterOrientation = -1;
+        TimePoint lastOrientationReopen{};
+        bool pendingFormatReopen = false;
+        int noopFormatReopens = 0;
 
         // RAII guard: ensure closeAll() ALWAYS runs, even if an exception
         // is thrown during recording. Without this, any uncaught exception
@@ -3689,6 +3845,28 @@ namespace sm
                         auto *par = vstream->codecpar;
                         int newW = par->width;
                         int newH = par->height;
+
+                        // An init segment change that keeps the resolution is
+                        // a cheap no-op reopen; if it keeps happening, the
+                        // CDN is just regenerating inits — stop reacting.
+                        if (pendingFormatReopen)
+                        {
+                            pendingFormatReopen = false;
+                            if (newW == state.outputWidth && newH == state.outputHeight)
+                            {
+                                if (++noopFormatReopens >= 2)
+                                {
+                                    feeder.detectFormatChanges = false;
+                                    log_->warn("Init segment changes kept the same resolution "
+                                               "twice — ignoring them for this recording");
+                                }
+                            }
+                            else
+                            {
+                                noopFormatReopens = 0;
+                            }
+                        }
+
                         if (newW > 0 && newH > 0 &&
                             (newW != state.outputWidth || newH != state.outputHeight))
                         {
@@ -3837,6 +4015,8 @@ namespace sm
                     uint32_t packetsDropped = 0;
                     auto recordStart = Clock::now();
                     bool needRestart = false;
+                    bool orientationReopen = false; // expected reopen, not a failure
+                    std::optional<TimePoint> orientationMismatchSince;
 
                     {
                         std::lock_guard lock(statsMutex_);
@@ -3864,6 +4044,17 @@ namespace sm
                                 // is empty and `finished` is true — stream really ended
                                 // (went offline / 404 / too many errors).
                                 // With direct HLS URL: normal HLS EOF behavior.
+                                if (useFeeder && feeder.formatChanged.exchange(false) &&
+                                    !cancel.isCancelled())
+                                {
+                                    // Feeder stopped at an init segment switch and the
+                                    // old-format data is fully drained into this file.
+                                    log_->info("Stream format changed — reopening input");
+                                    orientationReopen = true;
+                                    pendingFormatReopen = true;
+                                    needRestart = true;
+                                    break;
+                                }
                                 if (useFeeder)
                                 {
                                     // SegmentFeeder sets finished=true only when the
@@ -3924,6 +4115,52 @@ namespace sm
                             }
                             log_->info("Stream appears to have ended");
                             break;
+                        }
+
+                        // ── Master playlist vs stream orientation ───────────
+                        // When the broadcaster switches phone ↔ PC without a
+                        // new init segment (in-band SPS change), the demuxer
+                        // keeps reporting the old dimensions.  If the master
+                        // playlist disagrees with what we are recording for a
+                        // while, reopen the input at a keyframe so the new
+                        // codec params are probed and the file is split.
+                        if (useFeeder && pkt->stream_index == state.videoIdx &&
+                            (pkt->flags & AV_PKT_FLAG_KEY))
+                        {
+                            int masterOri = feeder.masterOrientation.load();
+                            if (masterOri != lastMasterOrientation)
+                            {
+                                lastMasterOrientation = masterOri;
+                                orientationReopenBudget = 3;
+                            }
+
+                            auto *vs = state.inputCtx->streams[state.videoIdx];
+                            bool streamPortrait = isPortraitStream(vs->codecpar->width,
+                                                                   vs->codecpar->height, vs);
+                            auto now = Clock::now();
+                            if (masterOri >= 0 && (masterOri == 1) != streamPortrait)
+                            {
+                                if (!orientationMismatchSince)
+                                    orientationMismatchSince = now;
+                                else if (orientationReopenBudget > 0 &&
+                                         now - *orientationMismatchSince >= std::chrono::seconds(8) &&
+                                         now - lastOrientationReopen >= std::chrono::seconds(30))
+                                {
+                                    log_->info("Master playlist is {} but stream is {}x{} — "
+                                               "reopening input to pick up the switch",
+                                               masterOri == 1 ? "PORTRAIT" : "LANDSCAPE",
+                                               vs->codecpar->width, vs->codecpar->height);
+                                    orientationReopenBudget--;
+                                    lastOrientationReopen = now;
+                                    orientationReopen = true;
+                                    needRestart = true;
+                                    break;
+                                }
+                            }
+                            else
+                            {
+                                orientationMismatchSince.reset();
+                            }
                         }
 
                         // ── Process packet (transcoding or stream copy) ─────
@@ -4073,10 +4310,15 @@ namespace sm
                     // ── Handle restart ──────────────────────────────────────
                     if (needRestart && !cancel.isCancelled())
                     {
-                        restartCount++;
-                        result.restartsPerformed++;
+                        // Orientation/format reopens are expected events, not
+                        // failures — they don't consume the restart budget.
+                        if (!orientationReopen)
+                        {
+                            restartCount++;
+                            result.restartsPerformed++;
+                        }
 
-                        if (restartCount <= maxRestarts)
+                        if (orientationReopen || restartCount <= maxRestarts)
                         {
                             // Flush decoder to clear stale reference frames
                             if (state.transcoding && state.videoDecCtx)
@@ -4135,7 +4377,12 @@ namespace sm
                             }
 
                             // Delay before restart (stall cooldown)
-                            if (restartCount >= config_.ffmpeg.cooldownAfterStalls)
+                            if (orientationReopen)
+                            {
+                                // No extra delay — the feeder re-seeds from the
+                                // playlist tail, so nothing is lost.
+                            }
+                            else if (restartCount >= config_.ffmpeg.cooldownAfterStalls)
                             {
                                 log_->info("Cooldown for {}s after {} stalls",
                                            config_.ffmpeg.cooldownSleepSec, restartCount);

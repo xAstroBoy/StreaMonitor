@@ -209,9 +209,15 @@ namespace sm
 
         POINT pt;
         GetCursorPos(&pt);
+        // TrackPopupMenu runs a modal loop on the UI thread until the menu
+        // closes; the callback keeps the app rendering in the meantime.
+        if (modalCb_)
+            modalCb_(true);
         int cmd = (int)TrackPopupMenu(hMenu,
                                       TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
                                       pt.x, pt.y, 0, hwnd_, nullptr);
+        if (modalCb_)
+            modalCb_(false);
         DestroyMenu(hMenu);
 
         if (cmd > 0 && menuCb_)

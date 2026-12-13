@@ -45,8 +45,12 @@ namespace sm
         // Attach a ring buffer sink for /api/logs
         void setLogRingBuffer(std::shared_ptr<spdlog::sinks::ringbuffer_sink_mt> sink) { logRingBuffer_ = std::move(sink); }
 
+        // How /api/update/apply makes the app exit (the GUI closes its window)
+        void setShutdownRequester(std::function<void()> fn) { shutdownRequester_ = std::move(fn); }
+
     private:
         void setupRoutes();
+        void setupFileRoutes(); // recording file management (web_files.cpp)
         void setupStaticFiles();
         void setupCORS();
         std::string getLocalIP() const;
@@ -64,6 +68,7 @@ namespace sm
         std::unique_ptr<H2Server> server_;
         std::atomic<bool> running_{false};
         std::shared_ptr<spdlog::sinks::ringbuffer_sink_mt> logRingBuffer_;
+        std::function<void()> shutdownRequester_;
     };
 
 } // namespace sm

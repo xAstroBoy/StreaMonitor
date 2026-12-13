@@ -284,6 +284,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int)
         std::string toProcessPath;
         bool autoStart = false;
         bool cliMode = false;
+        bool background = false;
         bool showHelp = false;
     } cli;
 
@@ -348,6 +349,13 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int)
             if (a == "--cli")
             {
                 cli.cliMode = true;
+                continue;
+            }
+            // Unattended run (StreaMonitor's web API uses this): start the given
+            // folder right away, keep the window minimised, exit when finished.
+            if (a == "--background")
+            {
+                cli.background = true;
                 continue;
             }
 
@@ -472,6 +480,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int)
             "Options:\n"
             "  --help, -h                 Show this help\n"
             "  --cli                      Run in CLI mode (no GUI)\n"
+            "  --background               Start minimised, process the folder, exit when done\n"
             "  --threads, -t <N>          Worker thread count (1-32)\n"
             "  --symlinks / --no-symlinks Create symlinks (default: off)\n"
             "  --repair-pts / --no-repair-pts  PTS timestamp repair (default: on)\n"
@@ -536,7 +545,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int)
         g_pSwapChain->Present(0, 0);
     }
 
-    ShowWindow(hwnd, SW_SHOWDEFAULT);
+    ShowWindow(hwnd, cli.background ? SW_SHOWMINNOACTIVE : SW_SHOWDEFAULT);
     UpdateWindow(hwnd);
 
     // Dark title bar (Windows 10/11)
@@ -612,6 +621,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int)
         app.setPath(cli.folderPath);
         app.setAutoStart(true);
     }
+    if (cli.background)
+        app.setAutoClose(true);
 
     // Push final settings (from JSON + CLI overrides) → config.h globals
     app.syncSettingsToGlobals();

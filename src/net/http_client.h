@@ -66,6 +66,11 @@ namespace sm
         void setVerifySsl(bool verify);
         void setDefaultHeaders(const std::map<std::string, std::string> &headers);
 
+        // Cancellation: when the check returns true, requests fail fast with
+        // an "Aborted" error and in-flight transfers are cut off within ~1s
+        // instead of running to their timeout.  Set it once, before use.
+        void setAbortCheck(std::function<bool()> check);
+
         // Proxy configuration — use ProxyType enum
         void setProxy(const std::string &proxyUrl, ProxyType proxyType = ProxyType::HTTP);
         void setProxy(const ProxyEntry &proxy);
@@ -100,6 +105,11 @@ namespace sm
         // Global init/cleanup (call once at program start/end)
         static void globalInit();
         static void globalCleanup();
+
+        // True when requests go out through libcurl-impersonate with a real
+        // browser TLS/HTTP2 fingerprint (required by Chaturbate's CDN).
+        static bool browserImpersonationActive();
+        static std::string impersonationTarget(); // e.g. "chrome154", "" when off
 
         // Get current proxy URL (for health reporting)
         std::string currentProxyUrl() const;

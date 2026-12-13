@@ -5,6 +5,7 @@
 // ─────────────────────────────────────────────────────────────────
 
 #include "web/web_server.h"
+#include "core/updater.h"
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
 #include <filesystem>
@@ -117,7 +118,11 @@ namespace sm
     {
         server_->set_default_headers({{"access-control-allow-origin", "*"},
                                       {"access-control-allow-methods", "GET, POST, PUT, DELETE, OPTIONS"},
-                                      {"access-control-allow-headers", "Content-Type, Authorization"}});
+                                      {"access-control-allow-headers", "Content-Type, Authorization"},
+                                      // Chromium's private-network access check: a browser on a public
+                                      // page (or an extension) may only preflight to a LAN address when
+                                      // the server opts in.
+                                      {"access-control-allow-private-network", "true"}});
 
         // Handle preflight OPTIONS requests
         server_->Options(".*", [](const H2Request &, H2Response &res)
@@ -242,6 +247,12 @@ namespace sm
             if (validateToken(token))
                 return true;
         }
+
+        // Check "?token=" (lets clients avoid a CORS preflight; the value is the
+        // same session token as the header form)
+        auto qt = req.params.find("token");
+        if (qt != req.params.end() && !qt->second.empty() && validateToken(qt->second))
+            return true;
 
         // Check cookie
         auto cookieHeader = req.get_header_value("cookie");
@@ -402,6 +413,8 @@ namespace sm
             auto disk = manager_.getDiskUsage();
             json j = {
                 {"version", "2.0.0"},
+                {"build", updater::buildStamp()},
+                {"updatePending", updater::check().available},
                 {"totalModels", states.size()},
                 {"onlineModels", online},
                 {"recordingModels", recording},
@@ -557,6 +570,19 @@ namespace sm
                             else
                                 jsonError(res, "Model not found", 404);
                         });
+
+        // ── POST /api/models/:username/:site/remove ────────────────
+        // Same as DELETE; POST needs no CORS preflight from browser clients.
+        server_->Post(R"(/api/models/([^/]+)/([^/]+)/remove)",
+                      [this](const H2Request &req, H2Response &res)
+                      {
+                          if (!checkAuth(req, res))
+                              return;
+                          if (manager_.removeBot(req.matches[1], req.matches[2]))
+                              jsonResponse(res, {{"success", true}, {"message", "Model removed"}});
+                          else
+                              jsonError(res, "Model not found", 404);
+                      });
 
         // ── POST /api/models/:username/:site/start ────────────────
         server_->Post(R"(/api/models/([^/]+)/([^/]+)/start)",
@@ -1087,6 +1113,32 @@ namespace sm
                 }
             }
             jsonResponse(res, arr); });
+
+        // ── GET /api/update — is a new build waiting next to the exe? ──
+        server_->Get("^/api/update$", [this](const H2Request &req, H2Response &res)
+                     {
+            if (!checkAuth(req, res)) return;
+            auto p = updater::check();
+            jsonResponse(res, {{"build", updater::buildStamp()}, {"exe", updater::exePath().string()},
+                               {"pending", p.available}, {"newExe", p.newExe.string()}, {"bytes", p.bytes},
+                               {"modified", p.modified}, {"stripHelper", p.stripHelper},
+                               {"canRestart", static_cast<bool>(shutdownRequester_)}}); });
+
+        // ── POST /api/update/apply — swap in the new build and restart ──
+        server_->Post("^/api/update/apply$", [this](const H2Request &req, H2Response &res)
+                      {
+            if (!checkAuth(req, res)) return;
+            if (!shutdownRequester_) { jsonError(res, "This build cannot restart itself", 501); return; }
+            std::string err;
+            // reply first, then shut down: the client must get its answer
+            auto requester = shutdownRequester_;
+            bool ok = updater::applyAndRestart([requester]() {
+                std::thread([requester]() { std::this_thread::sleep_for(std::chrono::milliseconds(700)); requester(); }).detach();
+            }, err);
+            if (ok) jsonResponse(res, {{"success", true}, {"message", "Restarting with the new build"}});
+            else jsonError(res, err, 400); });
+
+        setupFileRoutes();
     }
 
     // ─────────────────────────────────────────────────────────────────

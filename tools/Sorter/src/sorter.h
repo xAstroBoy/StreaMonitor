@@ -36,6 +36,12 @@ namespace sorter
         // Options
         bool autoSortOnStartup = false;
         bool createSymlinks = true;
+
+        // Optional suffix for VR symlink names (VR view + New Videos) for
+        // players that only detect the format from the filename, e.g.
+        // "_180_LR" (180° equirect SBS) or "_f180_LR" (fisheye) for SKYBOX.
+        // Empty (default) keeps the original names.
+        std::string vrNameSuffix;
     };
 
     // ── Sort result for a single file ──────────────────────────────

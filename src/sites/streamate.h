@@ -28,6 +28,8 @@ namespace sm
 
     private:
         std::string selectBestEncoding();
+        // 404 from the manifest server = "not live"; this decides offline vs gone.
+        Status checkPerformerExists();
 
         nlohmann::json lastInfo_;
     };

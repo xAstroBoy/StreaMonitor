@@ -266,12 +266,34 @@ namespace sm
         return sslWriteAll(ssl, reinterpret_cast<const uint8_t *>(data.data()), data.size());
     }
 
+    // Block until the socket has data, giving up as soon as the server stops.
+    // Idle keep-alive connections used to pin shutdown until the next request.
+    bool H2Server::waitReadable(sm_socket_t fd)
+    {
+        while (running_.load())
+        {
+            fd_set rfds;
+            FD_ZERO(&rfds);
+            FD_SET(fd, &rfds);
+            timeval tv{0, 250000};
+            int sel = ::select(static_cast<int>(fd) + 1, &rfds, nullptr, nullptr, &tv);
+            if (sel < 0)
+                return false;
+            if (sel > 0)
+                return true;
+        }
+        return false;
+    }
+
     std::string H2Server::sslReadLine(SSL *ssl)
     {
         std::string line;
         char ch;
+        sm_socket_t fd = static_cast<sm_socket_t>(SSL_get_fd(ssl));
         while (true)
         {
+            if (SSL_pending(ssl) <= 0 && !waitReadable(fd))
+                break;
             int n = SSL_read(ssl, &ch, 1);
             if (n <= 0)
                 break;
@@ -338,6 +360,8 @@ namespace sm
         char ch;
         while (true)
         {
+            if (!waitReadable(fd))
+                break;
             int n = ::recv(fd, &ch, 1, 0);
             if (n <= 0)
                 break;

@@ -91,6 +91,11 @@ namespace sm
         std::map<std::string, std::string> keys_;
         bool initialized_ = false;
 
+        // Serializes initialize()/reinitialize().  The network fetch runs
+        // under this lock only — never under mutex_, which every recorder
+        // and the GUI need for key lookups.
+        std::mutex initMutex_;
+
         // Doppio JS content (kept for dynamic key lookups)
         std::string doppioJsData_;
 
@@ -102,9 +107,10 @@ namespace sm
         std::string getCachePath() const;
 
         // Fetch initial data: static config → MMP version → main.js → Doppio JS
-        // Retries up to 3 times on failure
-        bool fetchDoppioJs(HttpClient &http);
-        bool fetchDoppioJsOnce(HttpClient &http);
+        // Retries up to 3 times on failure.  Touches no members — call
+        // without holding mutex_.
+        bool fetchDoppioJs(HttpClient &http, std::string &jsOut);
+        bool fetchDoppioJsOnce(HttpClient &http, std::string &jsOut);
 
         // Extract keys from Doppio JS
         void parseKeys();

@@ -1288,14 +1288,23 @@ namespace sm
     // ─────────────────────────────────────────────────────────────────
     void BotManager::saveConfig()
     {
-        std::lock_guard lock(mutex_);
-        for (const auto &entry : bots_)
+        // Snapshot under the lock; query bots and write the file outside it
+        // (ModelConfigStore has its own mutex).  Holding mutex_ across disk
+        // I/O stalled the GUI, which takes mutex_ every frame.
+        std::vector<std::shared_ptr<SitePlugin>> plugins;
         {
-            auto state = entry.plugin->getState();
+            std::lock_guard lock(mutex_);
+            plugins.reserve(bots_.size());
+            for (const auto &entry : bots_)
+                plugins.push_back(entry.plugin);
+        }
+        for (const auto &plugin : plugins)
+        {
+            auto state = plugin->getState();
             configStore_.updateStatus(state.username, state.siteSlug,
                                       state.status, state.recording);
             configStore_.updateRunning(state.username, state.siteSlug,
-                                       entry.plugin->isRunning());
+                                       plugin->isRunning());
         }
         configStore_.save();
     }
@@ -1871,8 +1880,16 @@ namespace sm
     bool BotManager::consumePreview(const std::string &username, const std::string &site,
                                     PreviewFrame &out, uint64_t &lastVersion)
     {
-        std::lock_guard lock(mutex_);
-        auto *bot = findBot(username, site);
+        // Called by the GUI every frame — never wait for mutex_ (another
+        // thread may hold it while stopping a bot/group).  Missing one
+        // preview frame is harmless; the next frame tries again.
+        std::shared_ptr<SitePlugin> bot;
+        {
+            std::unique_lock lock(mutex_, std::try_to_lock);
+            if (!lock.owns_lock())
+                return false;
+            bot = findBotShared(username, site);
+        }
         if (!bot)
             return false;
         return bot->consumePreview(out, lastVersion);

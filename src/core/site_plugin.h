@@ -192,6 +192,9 @@ namespace sm
         // video dimensions (portrait = mobile).  Always starts false and
         // is updated automatically — NEVER trust the site API.
         virtual bool isMobile() const;
+        // Also called by ModelGroup, which records pairings with its own
+        // recorder and reports the detected orientation back here.
+        void setMobile(bool mobile);
 
         // API mobile hint — sites (like StripChat) may report isMobile
         // from the broadcaster's device.  This is ONLY used as a trigger
@@ -219,6 +222,27 @@ namespace sm
         // prefers the external tool (when available). Default: false.
         virtual bool preferExternalRecorder() const { return false; }
 
+        // False when the site's CDN only accepts our own (browser-
+        // impersonating) HttpClient: selectResolution() then never writes a
+        // local master playlist for FFmpeg's HLS demuxer to fetch from, and
+        // split audio/video goes through the SegmentFeeder instead.
+        virtual bool allowFfmpegNetworkFetch() const { return true; }
+
+        // A freshly obtained master playlist URL, for the recorder's
+        // periodic orientation (phone ↔ PC) check.  Used for every site as
+        // the fallback when the stored master stops working (expired /
+        // signed token, or it was a media playlist), and always for sites
+        // whose master is single-use (CB).  The default re-runs this
+        // site's own checkStatus() + getVideoUrl() and returns the master
+        // URL that recorded; sites can override with something lighter.
+        // Called from a recorder worker thread.
+        virtual std::string freshMasterUrl();
+        virtual bool masterUrlIsSingleUse() const { return false; }
+
+        // Serialises site-API calls made from recorder threads (status
+        // checks + fresh-master lookups) — both mutate lastInfo_ etc.
+        std::mutex &recorderApiMutex() { return recorderApiMutex_; }
+
         // Fetch a fresh master/stream URL with a new auth token.
         // Called from the external recorder thread so that N_m3u8DL-RE
         // gets its own session token (CB tokens are session-bound).
@@ -235,13 +259,15 @@ namespace sm
     protected:
         HttpClient &http() { return http_; }
 
+        // True while the bot is being stopped — long retry loops should bail out
+        bool stopRequested() const { return stopRequested_.load(); }
+
         // Select best resolution from master playlist (uses config)
         std::string selectResolution(const std::string &masterUrl);
 
         // State helpers
         void setState(Status status);
         void setRecording(bool rec);
-        void setMobile(bool mobile);
         void setMasterPortrait(bool v) { lastMasterPortrait_.store(v); }
         void setLastError(const std::string &err, int httpCode = 0);
         void setLastApiResponse(const std::string &json);
@@ -278,6 +304,11 @@ namespace sm
         std::unique_ptr<std::jthread> thread_;
         std::atomic<bool> running_{false};
         std::atomic<bool> quitting_{false};
+        // Set while stop()/requestQuit() is tearing the bot down: aborts the
+        // plugin's HTTP requests so the thread join doesn't wait out a 30s
+        // timeout.  Separate from running_, which is also false for stopped
+        // bots that the UI/web still query on demand.
+        std::atomic<bool> stopRequested_{false};
         std::atomic<bool> resyncPending_{false};      // Force immediate status check
         std::atomic<bool> streamMobile_{false};       // Stream-detected portrait (h > w)
         std::atomic<bool> lastMasterPortrait_{false}; // Portrait variants in last parsed master m3u8
@@ -296,6 +327,7 @@ namespace sm
         std::condition_variable sleepCv_;
 
         mutable std::mutex stateMutex_;
+        std::mutex recorderApiMutex_; // see recorderApiMutex()
         BotState state_;
         StateChangeCallback stateCallback_;
 

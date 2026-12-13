@@ -378,6 +378,15 @@ def package(args):
         print("[X] No executables found in build output")
         sys.exit(1)
 
+    # libcurl-impersonate: runtime-loaded browser TLS fingerprint (Chaturbate's
+    # CDN rejects plain libcurl).  Needed for static builds too.
+    imp_name = "libcurl-impersonate.dll" if IS_WINDOWS else "libcurl-impersonate.so"
+    for candidate in (BUILD_DIR / imp_name, ROOT / "third_party" / "curl-impersonate" / imp_name):
+        if candidate.is_file():
+            shutil.copy2(candidate, dist / imp_name)
+            print(f"  [OK] {imp_name}")
+            break
+
     # Copy libraries (only for shared builds on Windows)
     lib_count = 0
     if IS_WINDOWS and args.shared:
@@ -519,6 +528,16 @@ def deploy(args):
             web_dst = runtime_dir / "web"
             shutil.copytree(web_src, web_dst, dirs_exist_ok=True)
             print(f"  [OK] web/ dashboard")
+
+        # Browser-TLS libcurl (runtime-loaded from the exe's folder)
+        for imp in ("libcurl-impersonate.dll", "libcurl-impersonate.so"):
+            imp_src = dist / imp
+            if imp_src.is_file():
+                try:
+                    shutil.copy2(imp_src, runtime_dir / imp)
+                    print(f"  [OK] {imp}")
+                except PermissionError:
+                    print(f"  [!] {imp} locked (in use) — keeping existing copy")
 
         # Keep the optional Chaturbate split A/V recorder beside the main
         # executable so the default relative config path resolves after deploy.

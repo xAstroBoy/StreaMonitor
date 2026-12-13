@@ -1003,7 +1003,10 @@ namespace sh
         {
             for (auto &e : fs::directory_iterator(folder))
             {
-                if (e.path().extension() == ".mkv" && e.path().filename().string().ends_with(".norm.mkv"))
+                auto fname = e.path().filename().string();
+                // .fixing.mkv = interrupted fixMkvPart output (original part is intact)
+                if (e.path().extension() == ".mkv" &&
+                    (fname.ends_with(".norm.mkv") || fname.ends_with(".fixing.mkv")))
                 {
                     std::error_code ec;
                     fs::remove(e.path(), ec);
@@ -1515,7 +1518,86 @@ namespace sh
         return false; // repair failed — let normal path try
     }
 
-    // repairPtsIfNeeded removed — .ts files are fixed at source by fixTsPts.
+    // ── Smart .mkv part check (recorder output) ─────────────────────────────────
+    // Same "fix only what's broken" rule as fixTsPts, applied to .mkv parts so
+    // recordings no longer have to be renamed to .ts to get repaired:
+    //  - no Duration (recording ended without a trailer) → stream-copy remux
+    //  - PTS jumps                                       → re-encode that file
+    //  - otherwise                                       → left untouched
+    // Repaired output replaces the part in place; a failed repair keeps the original.
+
+    static void fixMkvPart(const fs::path &folder, const fs::path &mkv, NoteCb note, GuiCb gui)
+    {
+        auto full = folder / mkv.filename();
+        std::error_code ec;
+        auto size = (int64_t)fs::file_size(full, ec);
+        if (ec || size < PTS_CHECK_MIN_BYTES)
+            return;
+
+        const auto name = mkv.filename().string();
+        const auto tmp = folder / (mkv.stem().string() + ".fixing.mkv");
+
+        auto adoptTmp = [&](const std::string &what) -> bool
+        {
+            std::error_code e;
+            if (!fs::exists(tmp, e) || fs::file_size(tmp, e) == 0)
+            {
+                fs::remove(tmp, e);
+                return false;
+            }
+            fs::rename(tmp, full, e); // replaces the original part
+            if (e)
+            {
+                fs::remove(tmp, e);
+                if (note)
+                    note(what + " could not replace " + name + " — keeping original");
+                return false;
+            }
+            if (note)
+                note(what + " OK: " + name);
+            return true;
+        };
+
+        if (nativeProbeDuration(full) <= 0.0)
+        {
+            if (note)
+                note("no duration (unfinished recording): " + name + " -> remux, no re-encode");
+            try
+            {
+                mkvStreamcopyPostprocess(folder, mkv.filename(), tmp.filename(), note, gui);
+                adoptTmp("duration repair");
+            }
+            catch (const std::exception &ex)
+            {
+                if (g_stopRequested.load())
+                    throw;
+                fs::remove(tmp, ec);
+                if (note)
+                    note("duration repair failed for " + name + ": " + ex.what());
+            }
+        }
+
+        double maxJump = detectMaxPtsJump(full, folder);
+        if (maxJump <= PTS_JUMP_THRESHOLD_SEC)
+        {
+            if (note)
+                note("PTS clean (max gap " + humanSecs(maxJump) + ") — " + name + " untouched");
+            return;
+        }
+
+        if (note)
+            note("PTS BROKEN (max gap " + humanSecs(maxJump) + ") in " + name + " -> re-encode");
+        if (repairTimestamps(folder, mkv.filename(), tmp.filename(), note, gui))
+            adoptTmp("PTS repair");
+        else
+        {
+            fs::remove(tmp, ec);
+            if (note)
+                note("PTS repair FAILED for " + name + " — keeping original");
+        }
+    }
+
+    // .ts files are fixed at source by fixTsPts, .mkv parts by fixMkvPart.
     // The merged 0.mkv is NEVER re-encoded post-hoc.
 
     // ── Main merge pipeline ─────────────────────────────────────────────────────
@@ -1728,6 +1810,36 @@ namespace sh
             if (gui)
                 gui(100, 0, 0, 0);
             throw PipelineError(folder, "conversion", "One or more files failed to convert");
+        }
+
+        // Phase 1b: check .mkv parts (recorder output) — repair only if broken
+        if (fixPts)
+        {
+            std::vector<fs::path> parts;
+            try
+            {
+                for (auto &e : fs::directory_iterator(folder))
+                {
+                    auto name = e.path().filename().string();
+                    auto ext = e.path().extension().string();
+                    std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
+                    if (!e.is_regular_file() || ext != ".mkv" || name == "0.mkv" ||
+                        name.ends_with(".norm.mkv") || name.ends_with(".remux.mkv") ||
+                        name.ends_with(".fixing.mkv") || name.rfind("0~", 0) == 0)
+                        continue;
+                    parts.push_back(e.path());
+                }
+            }
+            catch (...)
+            {
+            }
+            for (size_t idx = 0; idx < parts.size(); ++idx)
+            {
+                if (note)
+                    note("check [" + std::to_string(idx + 1) + "/" + std::to_string(parts.size()) + "] " +
+                         parts[idx].filename().string());
+                fixMkvPart(folder, parts[idx].filename(), note, gui);
+            }
         }
 
         // Phase 2: Collect media, remux TS → MKV, concat

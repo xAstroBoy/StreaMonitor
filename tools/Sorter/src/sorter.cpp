@@ -106,6 +106,7 @@ namespace sorter
             j["normalDir"] = cfg.normalDir;
             j["autoSortOnStartup"] = cfg.autoSortOnStartup;
             j["createSymlinks"] = cfg.createSymlinks;
+            j["vrNameSuffix"] = cfg.vrNameSuffix;
             std::ofstream f(path);
             f << j.dump(2);
             return true;
@@ -144,6 +145,8 @@ namespace sorter
                 cfg.autoSortOnStartup = j["autoSortOnStartup"].get<bool>();
             if (j.contains("createSymlinks"))
                 cfg.createSymlinks = j["createSymlinks"].get<bool>();
+            if (j.contains("vrNameSuffix"))
+                cfg.vrNameSuffix = j["vrNameSuffix"].get<std::string>();
             return true;
         }
         catch (...)
@@ -242,8 +245,67 @@ namespace sorter
         return ext == ".mp4" || ext == ".mkv" || ext == ".ts" || ext == ".avi";
     }
 
+    // Link name for a VR video: "18.mkv" → "18_180_LR.mkv".  SKYBOX picks the
+    // projection from filename tokens, and a DLNA client only sees the name.
+    static fs::path vrLinkName(const fs::path &file, const SorterConfig &cfg)
+    {
+        if (cfg.vrNameSuffix.empty())
+            return file.filename();
+        return fs::path(file.stem().string() + cfg.vrNameSuffix + file.extension().string());
+    }
+
+    // Empty a symlink view folder (New Videos / Mobile / VR / Normal) and
+    // recreate it.  Only symlinks and the folders that become empty are
+    // removed — a real video that somehow ended up in a view folder is kept
+    // (fs::remove_all would have deleted it).
+    static void clearLinkDir(const std::string &dirStr, LogCallback logCb)
+    {
+        fs::path dir(dirStr);
+        std::error_code ec;
+        if (fs::exists(dir, ec))
+        {
+            std::vector<fs::path> dirs;
+            int kept = 0;
+            for (auto it = fs::recursive_directory_iterator(
+                     dir, fs::directory_options::skip_permission_denied, ec);
+                 it != fs::recursive_directory_iterator(); it.increment(ec))
+            {
+                if (ec)
+                    break;
+                const auto &p = it->path();
+                // symlink_status: classify the entry itself, never its target
+                const auto type = it->symlink_status(ec).type();
+                if (type == fs::file_type::symlink)
+                {
+                    it.disable_recursion_pending(); // never walk into a linked folder
+                    fs::remove(p, ec);
+                }
+                else if (type == fs::file_type::directory)
+                    dirs.push_back(p);
+                else
+                {
+                    // Real file, or a junction (MSVC reports those separately):
+                    // leave it and don't descend into it
+                    it.disable_recursion_pending();
+                    kept++;
+                }
+            }
+            // Deepest first, so parents are empty by the time we reach them
+            std::sort(dirs.begin(), dirs.end(), [](const fs::path &a, const fs::path &b)
+                      { return a.native().size() > b.native().size(); });
+            for (const auto &d : dirs)
+                if (fs::is_empty(d, ec))
+                    fs::remove(d, ec);
+            if (kept > 0 && logCb)
+                logCb("[WARNING] " + dirStr + ": kept " + std::to_string(kept) +
+                      " real file(s) — only symlinks are cleared");
+        }
+        fs::create_directories(dir, ec);
+    }
+
     static void sortRecursive(const fs::path &dir, const SorterConfig &cfg,
-                              std::vector<SortResult> &results, LogCallback logCb)
+                              std::vector<SortResult> &results, LogCallback logCb,
+                              bool &newVideosCleared)
     {
         if (!fs::exists(dir))
             return;
@@ -252,7 +314,7 @@ namespace sorter
         {
             if (entry.is_directory())
             {
-                sortRecursive(entry.path(), cfg, results, logCb);
+                sortRecursive(entry.path(), cfg, results, logCb, newVideosCleared);
                 continue;
             }
 
@@ -378,6 +440,7 @@ namespace sorter
                 }
             }
 
+            const bool isVr = (sr.folderType == "VR"); // sr is moved-from below
             results.push_back(std::move(sr));
 
             // Clean up empty parent directories
@@ -409,6 +472,16 @@ namespace sorter
             // Create symlink in New Videos
             if (sr.success && cfg.createSymlinks)
             {
+                // New Videos shows only this sort's videos: wipe it on the
+                // first file actually moved (a sort that finds nothing new
+                // leaves the previous list alone).
+                if (!newVideosCleared)
+                {
+                    newVideosCleared = true;
+                    clearLinkDir(cfg.newVideosDir, logCb);
+                    if (logCb)
+                        logCb("[INFO] Cleared " + cfg.newVideosDir);
+                }
                 try
                 {
                     // Replace sorted dir prefix with new videos dir prefix
@@ -418,6 +491,8 @@ namespace sorter
                     {
                         fs::path symlinkPath = fs::path(cfg.newVideosDir) /
                                                destStr.substr(sortedPrefix.size() + 1);
+                        if (isVr)
+                            symlinkPath.replace_filename(vrLinkName(symlinkPath, cfg));
                         fs::create_directories(symlinkPath.parent_path());
                         if (!fs::exists(symlinkPath))
                             fs::create_symlink(targetPath, symlinkPath);
@@ -446,7 +521,14 @@ namespace sorter
         if (logCb)
             logCb("[INFO] Sorting files from " + cfg.unsortedDir + " ...");
 
-        sortRecursive(fs::path(cfg.unsortedDir), cfg, results, logCb);
+        bool newVideosCleared = false;
+        sortRecursive(fs::path(cfg.unsortedDir), cfg, results, logCb, newVideosCleared);
+
+        // Regenerate the Mobile / VR / Normal views so they always match
+        // the sorted library (previously only the "Create Symlinks" button
+        // did this, so views went stale after every sort).
+        if (cfg.createSymlinks)
+            createViewSymlinks(cfg, logCb);
 
         if (logCb)
         {
@@ -470,7 +552,8 @@ namespace sorter
     // ── View symlinks ──────────────────────────────────────────────
 
     static void createSymlinksForView(const fs::path &sortedDir, const fs::path &viewDir,
-                                      const std::string &subdir, LogCallback logCb)
+                                      const std::string &subdir, const SorterConfig &cfg,
+                                      LogCallback logCb)
     {
         if (!fs::is_directory(sortedDir))
             return;
@@ -503,7 +586,7 @@ namespace sorter
 
                         fs::path dst = viewDir / model.path().filename() /
                                        year.path().filename() / month.path().filename() /
-                                       f.path().filename();
+                                       (subdir == "VR" ? vrLinkName(f.path(), cfg) : f.path().filename());
                         try
                         {
                             fs::create_directories(dst.parent_path());
@@ -523,28 +606,13 @@ namespace sorter
     {
         fs::path sorted(cfg.sortedDir);
 
-        // Clear and recreate symlink directories
-        auto clearAndCreate = [&](const std::string &dir)
-        {
-            if (fs::exists(dir))
-            {
-                try
-                {
-                    fs::remove_all(dir);
-                }
-                catch (...)
-                {
-                }
-            }
-            fs::create_directories(dir);
-        };
-
         if (logCb)
             logCb("[INFO] Creating view symlinks...");
 
-        clearAndCreate(cfg.mobileDir);
-        clearAndCreate(cfg.vrDir);
-        clearAndCreate(cfg.normalDir);
+        // Clear and recreate symlink directories (symlinks only — see clearLinkDir)
+        clearLinkDir(cfg.mobileDir, logCb);
+        clearLinkDir(cfg.vrDir, logCb);
+        clearLinkDir(cfg.normalDir, logCb);
 
         // Mobile: NO VR/Mobile/
         // Need special handling — traverse into NO VR/Mobile subdirectory
@@ -588,7 +656,7 @@ namespace sorter
         }
 
         // VR
-        createSymlinksForView(sorted, fs::path(cfg.vrDir), "VR", logCb);
+        createSymlinksForView(sorted, fs::path(cfg.vrDir), "VR", cfg, logCb);
 
         // Normal (NO VR, excluding Mobile subfolder — handled by direct file listing)
         if (fs::is_directory(sorted))

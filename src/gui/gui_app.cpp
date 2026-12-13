@@ -8,6 +8,7 @@
 #include "net/proxy_pool.h"
 #include "net/mouflon.h"
 #include "web/web_server.h"
+#include "core/updater.h"
 
 #include <imgui.h>
 #include <imgui_impl_glfw.h>
@@ -22,6 +23,7 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <sstream>
@@ -1053,56 +1055,87 @@ namespace sm
         ImGuiStyle &style = ImGui::GetStyle();
         ImVec4 *colors = style.Colors;
 
-        colors[ImGuiCol_WindowBg] = COL_BG_DARK;
-        colors[ImGuiCol_ChildBg] = COL_BG_PANEL;
-        colors[ImGuiCol_PopupBg] = {0.08f, 0.08f, 0.10f, 0.96f};
-        colors[ImGuiCol_Border] = {0.18f, 0.18f, 0.20f, 0.50f};
-        colors[ImGuiCol_FrameBg] = {0.14f, 0.14f, 0.16f, 1.0f};
-        colors[ImGuiCol_FrameBgHovered] = {0.20f, 0.20f, 0.24f, 1.0f};
-        colors[ImGuiCol_FrameBgActive] = {0.26f, 0.26f, 0.30f, 1.0f};
-        colors[ImGuiCol_TitleBg] = {0.08f, 0.08f, 0.10f, 1.0f};
-        colors[ImGuiCol_TitleBgActive] = {0.12f, 0.12f, 0.14f, 1.0f};
-        colors[ImGuiCol_MenuBarBg] = {0.08f, 0.08f, 0.10f, 1.0f};
-        colors[ImGuiCol_Header] = {0.18f, 0.18f, 0.22f, 1.0f};
-        colors[ImGuiCol_HeaderHovered] = COL_ACCENT;
-        colors[ImGuiCol_HeaderActive] = COL_ACCENT_HOVER;
-        colors[ImGuiCol_Button] = {0.18f, 0.18f, 0.22f, 1.0f};
-        colors[ImGuiCol_ButtonHovered] = COL_ACCENT;
-        colors[ImGuiCol_ButtonActive] = COL_ACCENT_HOVER;
-        colors[ImGuiCol_Tab] = {0.12f, 0.12f, 0.14f, 1.0f};
-        colors[ImGuiCol_TabHovered] = COL_ACCENT;
-        colors[ImGuiCol_TabSelected] = {0.22f, 0.35f, 0.60f, 1.0f};
-        colors[ImGuiCol_ScrollbarBg] = {0.06f, 0.06f, 0.08f, 0.5f};
-        colors[ImGuiCol_ScrollbarGrab] = {0.28f, 0.28f, 0.32f, 1.0f};
-        colors[ImGuiCol_TableHeaderBg] = {0.12f, 0.12f, 0.14f, 1.0f};
-        colors[ImGuiCol_TableBorderStrong] = {0.18f, 0.18f, 0.20f, 1.0f};
-        colors[ImGuiCol_TableBorderLight] = {0.14f, 0.14f, 0.16f, 1.0f};
-        colors[ImGuiCol_TableRowBg] = {0.00f, 0.00f, 0.00f, 0.00f};
-        colors[ImGuiCol_TableRowBgAlt] = {0.08f, 0.08f, 0.10f, 0.40f};
+        // Neutral, slightly warm dark surfaces with one accent; hovers tint
+        // rather than flood, selections are readable, borders stay quiet.
+        const ImVec4 surface0 = {0.071f, 0.071f, 0.082f, 1.0f}; // window
+        const ImVec4 surface1 = {0.102f, 0.102f, 0.118f, 1.0f}; // panels, menubar
+        const ImVec4 surface2 = {0.137f, 0.137f, 0.157f, 1.0f}; // frames, buttons
+        const ImVec4 surface3 = {0.180f, 0.180f, 0.204f, 1.0f}; // hover
+        const ImVec4 surface4 = {0.224f, 0.224f, 0.251f, 1.0f}; // active
+        const ImVec4 accentSoft = {COL_ACCENT.x, COL_ACCENT.y, COL_ACCENT.z, 0.28f};
+        const ImVec4 accentMid = {COL_ACCENT.x, COL_ACCENT.y, COL_ACCENT.z, 0.55f};
+
+        colors[ImGuiCol_WindowBg] = surface0;
+        colors[ImGuiCol_ChildBg] = surface1;
+        colors[ImGuiCol_PopupBg] = {0.09f, 0.09f, 0.105f, 0.98f};
+        colors[ImGuiCol_Border] = {1.0f, 1.0f, 1.0f, 0.07f};
+        colors[ImGuiCol_BorderShadow] = {0, 0, 0, 0};
+        colors[ImGuiCol_FrameBg] = surface2;
+        colors[ImGuiCol_FrameBgHovered] = surface3;
+        colors[ImGuiCol_FrameBgActive] = surface4;
+        colors[ImGuiCol_TitleBg] = surface1;
+        colors[ImGuiCol_TitleBgActive] = surface1;
+        colors[ImGuiCol_TitleBgCollapsed] = surface1;
+        colors[ImGuiCol_MenuBarBg] = surface1;
+        colors[ImGuiCol_Header] = accentSoft;
+        colors[ImGuiCol_HeaderHovered] = accentMid;
+        colors[ImGuiCol_HeaderActive] = COL_ACCENT;
+        colors[ImGuiCol_Button] = surface2;
+        colors[ImGuiCol_ButtonHovered] = surface3;
+        colors[ImGuiCol_ButtonActive] = surface4;
+        colors[ImGuiCol_CheckMark] = COL_ACCENT;
+        colors[ImGuiCol_SliderGrab] = COL_ACCENT;
+        colors[ImGuiCol_SliderGrabActive] = COL_ACCENT_HOVER;
+        colors[ImGuiCol_Tab] = surface1;
+        colors[ImGuiCol_TabHovered] = surface3;
+        colors[ImGuiCol_TabSelected] = surface2;
+        colors[ImGuiCol_TabSelectedOverline] = COL_ACCENT;
+        colors[ImGuiCol_TabDimmed] = surface1;
+        colors[ImGuiCol_TabDimmedSelected] = surface2;
+        colors[ImGuiCol_ScrollbarBg] = {0, 0, 0, 0};
+        colors[ImGuiCol_ScrollbarGrab] = {1.0f, 1.0f, 1.0f, 0.12f};
+        colors[ImGuiCol_ScrollbarGrabHovered] = {1.0f, 1.0f, 1.0f, 0.22f};
+        colors[ImGuiCol_ScrollbarGrabActive] = {1.0f, 1.0f, 1.0f, 0.30f};
+        colors[ImGuiCol_TableHeaderBg] = surface1;
+        colors[ImGuiCol_TableBorderStrong] = {1.0f, 1.0f, 1.0f, 0.08f};
+        colors[ImGuiCol_TableBorderLight] = {1.0f, 1.0f, 1.0f, 0.04f};
+        colors[ImGuiCol_TableRowBg] = {0, 0, 0, 0};
+        colors[ImGuiCol_TableRowBgAlt] = {1.0f, 1.0f, 1.0f, 0.02f};
         colors[ImGuiCol_Text] = COL_TEXT;
         colors[ImGuiCol_TextDisabled] = COL_TEXT_DIM;
-        colors[ImGuiCol_SeparatorHovered] = COL_ACCENT;
-        colors[ImGuiCol_SeparatorActive] = COL_ACCENT_HOVER;
-        colors[ImGuiCol_ResizeGrip] = {0.20f, 0.20f, 0.24f, 0.5f};
-        colors[ImGuiCol_ResizeGripHovered] = COL_ACCENT;
-        colors[ImGuiCol_ResizeGripActive] = COL_ACCENT_HOVER;
+        colors[ImGuiCol_TextSelectedBg] = accentSoft;
+        colors[ImGuiCol_Separator] = {1.0f, 1.0f, 1.0f, 0.08f};
+        colors[ImGuiCol_SeparatorHovered] = accentMid;
+        colors[ImGuiCol_SeparatorActive] = COL_ACCENT;
+        colors[ImGuiCol_ResizeGrip] = {0, 0, 0, 0};
+        colors[ImGuiCol_ResizeGripHovered] = accentMid;
+        colors[ImGuiCol_ResizeGripActive] = COL_ACCENT;
+        colors[ImGuiCol_NavCursor] = accentMid;
+        colors[ImGuiCol_ModalWindowDimBg] = {0, 0, 0, 0.55f};
 
         float s = dpiScale_;
-        style.WindowRounding = 6.0f * s;
-        style.FrameRounding = 4.0f * s;
-        style.GrabRounding = 4.0f * s;
-        style.TabRounding = 4.0f * s;
-        style.ScrollbarRounding = 4.0f * s;
-        style.ChildRounding = 4.0f * s;
-        style.PopupRounding = 4.0f * s;
-        style.WindowPadding = {10 * s, 10 * s};
-        style.FramePadding = {8 * s, 5 * s};
+        style.WindowRounding = 8.0f * s;
+        style.FrameRounding = 6.0f * s;
+        style.GrabRounding = 6.0f * s;
+        style.TabRounding = 6.0f * s;
+        style.ScrollbarRounding = 8.0f * s;
+        style.ChildRounding = 8.0f * s;
+        style.PopupRounding = 8.0f * s;
+        style.WindowPadding = {12 * s, 12 * s};
+        style.FramePadding = {10 * s, 6 * s};
         style.ItemSpacing = {8 * s, 6 * s};
-        style.ScrollbarSize = 14.0f * s;
+        style.ItemInnerSpacing = {6 * s, 4 * s};
+        style.CellPadding = {8 * s, 5 * s};
+        style.ScrollbarSize = 12.0f * s;
         style.GrabMinSize = 12.0f * s;
         style.WindowBorderSize = 1.0f;
         style.ChildBorderSize = 0.0f;
+        style.PopupBorderSize = 1.0f;
+        style.FrameBorderSize = 0.0f;
         style.TabBorderSize = 0.0f;
+        style.TabBarBorderSize = 1.0f;
+        style.SeparatorTextBorderSize = 1.0f;
+        style.WindowTitleAlign = {0.0f, 0.5f};
         style.ScaleAllSizes(1.0f); // apply internally
     }
 
@@ -1162,9 +1195,9 @@ namespace sm
         // Active:  30 fps (user interacting / recent state changes)
         // Idle:     4 fps (nothing happening — minimal CPU usage)
         constexpr double kPreviewFrameTime = 1.0 / 60.0; // 16ms
-        constexpr double kActiveFrameTime = 1.0 / 30.0;  // 33ms
-        constexpr double kIdleFrameTime = 1.0 / 4.0;     // 250ms
-        constexpr double kIdleTimeout = 2.0;             // seconds before going idle
+        constexpr double kActiveFrameTime = 1.0 / 60.0;  // 16ms — 30 fps felt sluggish while interacting
+        constexpr double kIdleFrameTime = 1.0 / 10.0;    // 100ms — 4 fps looked frozen when something moved
+        constexpr double kIdleTimeout = 3.0;             // seconds before going idle
 
         lastInputTime_ = glfwGetTime();
 
@@ -1246,6 +1279,17 @@ namespace sm
                 } });
         };
         buildTrayMenu(); // initial build
+        // Keep drawing while the tray right-click menu is open (it runs a
+        // modal loop) — same render timer used during window drag/resize.
+        tray_.setModalLoopCallback([this](bool active)
+                                   {
+            HWND hwnd = glfwGetWin32Window(window_);
+            if (active && !minimizedToTray_)
+                SetTimer(hwnd, TIMER_RENDER_DURING_DRAG, 16, nullptr);
+            else if (!active)
+                KillTimer(hwnd, TIMER_RENDER_DURING_DRAG); });
+        std::wstring lastTrayTip;
+        std::array<int, 4> lastTraySig{-1, -1, -1, -1};
 #endif
 
         // Periodic auto-save timer — saves config every 5 minutes
@@ -1266,15 +1310,18 @@ namespace sm
                 if (std::chrono::duration_cast<std::chrono::seconds>(now2 - lastAutoSave).count() >= kAutoSaveIntervalSec)
                 {
                     lastAutoSave = now2;
-                    try
-                    {
-                        manager_.saveConfig();
-                        spdlog::debug("Auto-saved config (periodic)");
-                    }
-                    catch (const std::exception &e)
-                    {
-                        spdlog::warn("Auto-save failed: {}", e.what());
-                    }
+                    // Disk write + per-bot state queries — keep off the UI thread
+                    safeDetach([this]()
+                               {
+                        try
+                        {
+                            manager_.saveConfig();
+                            spdlog::debug("Auto-saved config (periodic)");
+                        }
+                        catch (const std::exception &e)
+                        {
+                            spdlog::warn("Auto-save failed: {}", e.what());
+                        } }, "auto-save");
                 }
 
                 // Determine frame rate tier
@@ -1312,20 +1359,37 @@ namespace sm
                     markActive();
                 }
 
-                // Update tray tooltip with live status
+                // Update tray tooltip / menu only when the status changes.
+                // Shell_NotifyIconW is a synchronous call into Explorer —
+                // at 60 fps it stalls the UI whenever Explorer is busy
+                // (e.g. re-laying out the taskbar after a display change).
                 {
-                    int rec = 0;
+                    int rec = 0, online = 0, errors = 0;
                     for (auto &s : cachedStates_)
+                    {
                         if (s.recording)
                             rec++;
+                        if (s.status == Status::Public || s.status == Status::Online)
+                            online++;
+                        if (s.status == Status::Error || s.status == Status::ConnectionError)
+                            errors++;
+                    }
                     std::wstring tip = L"StreaMonitor";
                     if (rec > 0)
                         tip += L" - Recording " + std::to_wstring(rec) + L" model(s)";
-                    tray_.setTooltip(tip);
-                }
+                    if (tip != lastTrayTip)
+                    {
+                        lastTrayTip = tip;
+                        tray_.setTooltip(tip);
+                    }
 
-                // Rebuild tray menu periodically (state changes)
-                buildTrayMenu();
+                    std::array<int, 4> traySig{rec, online, errors, (int)cachedStates_.size()};
+                    if (traySig != lastTraySig)
+                    {
+                        lastTraySig = traySig;
+                        buildTrayMenu();
+                    }
+                }
 #endif
 
                 auto now = Clock::now();
@@ -1389,25 +1453,46 @@ namespace sm
                 // may become invalid.  Skip ALL GL operations (not just
                 // texture uploads) for a grace period so the driver can
                 // reinitialise — glClear/glSwapBuffers can hang otherwise.
+                // Monitors waking/sleeping send bursts of WM_DISPLAYCHANGE;
+                // each event extends the quiet period, but a burst can never
+                // freeze the UI for longer than kDisplayChangeMaxGraceSec.
                 {
                     int changeCount = sDisplayChangeCount_.load(std::memory_order_relaxed);
                     if (changeCount != lastDisplayChangeCount_)
                     {
                         lastDisplayChangeCount_ = changeCount;
-                        lastDisplayChangeTime_ = glfwGetTime();
+                        double t = glfwGetTime();
+                        if (!displayChangePending_)
+                        {
+                            displayChangeBurstStart_ = t;
+                            spdlog::warn("Display change — suspending GL for {:.1f}s",
+                                         kDisplayChangeGraceSec);
+                        }
+                        lastDisplayChangeTime_ = t;
                         displayChangePending_ = true;
-                        spdlog::warn("Display change — suspending ALL GL for {:.1f}s",
-                                     kDisplayChangeGraceSec);
                     }
                     if (displayChangePending_)
                     {
-                        double elapsed = glfwGetTime() - lastDisplayChangeTime_;
-                        if (elapsed >= kDisplayChangeGraceSec)
+                        double t = glfwGetTime();
+                        if (t - lastDisplayChangeTime_ >= kDisplayChangeGraceSec ||
+                            t - displayChangeBurstStart_ >= kDisplayChangeMaxGraceSec)
                         {
                             displayChangePending_ = false;
                             // Re-assert the GL context on the main window
                             glfwMakeContextCurrent(window_);
+                            if (glfwGetCurrentContext() != window_)
+                                spdlog::warn("Display change: main GL context not current yet");
                             needFontRebuild_ = true; // rebuild font atlas with fresh GL state
+
+                            // Secondary viewport windows may hold GL handles the
+                            // driver invalidated ("WGL: The handle is invalid").
+                            // Drop them for one frame so ImGui recreates them.
+                            ImGuiIO &ioDc = ImGui::GetIO();
+                            if (ioDc.ConfigFlags & ImGuiConfigFlags_ViewportsEnable)
+                            {
+                                ioDc.ConfigFlags &= ~ImGuiConfigFlags_ViewportsEnable;
+                                restoreViewportsAfterFrame_ = true;
+                            }
                             spdlog::info("Display change grace period ended — GL resumed");
                         }
                         else
@@ -1566,6 +1651,15 @@ namespace sm
                     }
 #endif
                 }
+
+                // One frame without viewports after a display change has
+                // destroyed the stale platform windows — bring them back.
+                if (restoreViewportsAfterFrame_)
+                {
+                    restoreViewportsAfterFrame_ = false;
+                    if (!minimizedToTray_)
+                        io.ConfigFlags |= ImGuiConfigFlags_ViewportsEnable;
+                }
                 // No secondary sleep — glfwWaitEventsTimeout at top of loop
                 // is the sole rate limiter.
             }
@@ -1674,6 +1768,7 @@ namespace sm
         ImGui::PopStyleVar(2);
 
         renderMenuBar();
+        renderUpdateBanner();
         renderToolbar();
 
         // Main content area split: top = table, bottom = log
@@ -1774,6 +1869,58 @@ namespace sm
     }
 
     // ─────────────────────────────────────────────────────────────────
+    // Update banner: a new build was dropped next to the exe as
+    // StreaMonitor.exe.new — offer to swap it in and restart.
+    // ─────────────────────────────────────────────────────────────────
+    void GuiApp::requestClose()
+    {
+        shuttingDown_.store(true);
+        if (window_)
+        {
+            glfwSetWindowShouldClose(window_, GLFW_TRUE);
+            glfwPostEmptyEvent();
+        }
+    }
+
+    void GuiApp::renderUpdateBanner()
+    {
+        // The filesystem check is cheap but not free: once every 5 s is plenty.
+        static updater::Pending pending;
+        static double lastCheck = -100.0;
+        double now = glfwGetTime();
+        if (now - lastCheck > 5.0)
+        {
+            lastCheck = now;
+            pending = updater::check();
+        }
+        if (!pending.available)
+            return;
+        const float s = dpiScale_;
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4{0.16f, 0.30f, 0.18f, 1.0f});
+        ImGui::BeginChild("##update-banner", ImVec2(0, 34.0f * s), false, ImGuiWindowFlags_NoScrollbar);
+        ImGui::SetCursorPos(ImVec2(10 * s, 8 * s));
+        ImGui::TextColored(ImVec4{0.85f, 1.0f, 0.85f, 1.0f}, "Update ready:");
+        ImGui::SameLine();
+        ImGui::Text("new StreaMonitor.exe from %s (%.1f MB)%s", pending.modified.c_str(),
+                    pending.bytes / 1048576.0, pending.stripHelper ? " + StripHelper" : "");
+        ImGui::SameLine();
+        ImGui::SetCursorPosY(4 * s);
+        if (ImGui::Button("Restart && update"))
+        {
+            std::string err;
+            if (!updater::applyAndRestart([this]()
+                                          { requestClose(); }, err))
+                addLog("error", "system", "Update failed: " + err);
+            else
+                addLog("info", "system", "Restarting with the new build...");
+        }
+        ImGui::SameLine();
+        ImGui::TextColored(COL_TEXT_DIM, "running build %s", updater::buildStamp().c_str());
+        ImGui::EndChild();
+        ImGui::PopStyleColor();
+    }
+
+    // ─────────────────────────────────────────────────────────────────
     // Menu bar
     // ─────────────────────────────────────────────────────────────────
     void GuiApp::renderMenuBar()
@@ -1787,7 +1934,8 @@ namespace sm
                 showAddModel_ = true;
             ImGui::Separator();
             if (ImGui::MenuItem("Save Config", "Ctrl+S"))
-                manager_.saveConfig();
+                safeDetach([this]()
+                           { manager_.saveConfig(); addLog("info", "system", "Config saved"); }, "menu-save");
             ImGui::Separator();
             if (ImGui::MenuItem("Exit", "Alt+F4"))
             {
@@ -1881,76 +2029,144 @@ namespace sm
     // ─────────────────────────────────────────────────────────────────
     // Toolbar
     // ─────────────────────────────────────────────────────────────────
+    // Status as a rounded pill: tinted background, coloured dot, readable text.
+    // `pulse` (0..1) breathes the dot for live recordings.
+    static void StatusPill(const char *text, ImVec4 col, float s, float pulse = -1.0f, const char *suffix = nullptr)
+    {
+        ImVec2 textSize = ImGui::CalcTextSize(text);
+        ImVec2 sufSize = suffix ? ImGui::CalcTextSize(suffix) : ImVec2(0, 0);
+        ImVec2 pad = {8 * s, 2 * s};
+        float h = textSize.y + pad.y * 2;
+        float w = textSize.x + pad.x * 2 + 12 * s + (suffix ? sufSize.x + 4 * s : 0);
+        ImVec2 p = ImGui::GetCursorScreenPos();
+        p.y += 1 * s;
+        ImDrawList *dl = ImGui::GetWindowDrawList();
+        ImVec4 bg = {col.x, col.y, col.z, 0.16f};
+        dl->AddRectFilled(p, {p.x + w, p.y + h}, ImGui::GetColorU32(bg), h / 2);
+        ImVec4 dot = col;
+        float r = 3.2f * s;
+        if (pulse >= 0.0f)
+        {
+            dot.w = 0.55f + 0.45f * pulse;
+            r = (3.0f + 1.2f * pulse) * s;
+        }
+        dl->AddCircleFilled({p.x + pad.x + 3 * s, p.y + h / 2}, r, ImGui::GetColorU32(dot));
+        dl->AddText({p.x + pad.x + 12 * s, p.y + pad.y}, ImGui::GetColorU32(col), text);
+        if (suffix)
+            dl->AddText({p.x + pad.x + 12 * s + textSize.x + 4 * s, p.y + pad.y}, ImGui::GetColorU32(ImGuiCol_TextDisabled), suffix);
+        ImGui::Dummy({w, h + 2 * s});
+    }
+
+    // A toolbar button with a tinted background: `tint` is the base colour,
+    // hover and press brighten it rather than switching to the accent.
+    static bool TintedButton(const char *label, ImVec4 tint, const ImVec2 &size = {0, 0})
+    {
+        ImGui::PushStyleColor(ImGuiCol_Button, tint);
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, {tint.x * 1.25f, tint.y * 1.25f, tint.z * 1.25f, 1.0f});
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, {tint.x * 1.45f, tint.y * 1.45f, tint.z * 1.45f, 1.0f});
+        bool pressed = ImGui::Button(label, size);
+        ImGui::PopStyleColor(3);
+        return pressed;
+    }
+
+    // Small rounded chip: "● 12 recording"
+    static void StatChip(const char *label, int value, ImVec4 col, float s)
+    {
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "%d %s", value, label);
+        ImVec2 textSize = ImGui::CalcTextSize(buf);
+        ImVec2 pad = {9 * s, 4 * s};
+        ImVec2 p = ImGui::GetCursorScreenPos();
+        float h = textSize.y + pad.y * 2;
+        float w = textSize.x + pad.x * 2 + 12 * s;
+        ImDrawList *dl = ImGui::GetWindowDrawList();
+        ImVec4 bg = {col.x, col.y, col.z, 0.14f};
+        dl->AddRectFilled(p, {p.x + w, p.y + h}, ImGui::GetColorU32(bg), h / 2);
+        dl->AddCircleFilled({p.x + pad.x + 3 * s, p.y + h / 2}, 3 * s, ImGui::GetColorU32(col));
+        dl->AddText({p.x + pad.x + 12 * s, p.y + pad.y}, ImGui::GetColorU32(ImGuiCol_Text), buf);
+        ImGui::Dummy({w, h});
+    }
+
     void GuiApp::renderToolbar()
     {
-        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {12 * dpiScale_, 6 * dpiScale_});
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {6 * dpiScale_, 6 * dpiScale_});
+        const float s = dpiScale_;
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {12 * s, 7 * s});
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {6 * s, 6 * s});
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 8 * s);
 
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 8 * s);
         ImGui::Spacing();
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 8 * s);
 
-        // Add button (green)
-        ImGui::PushStyleColor(ImGuiCol_Button, {0.15f, 0.45f, 0.15f, 1.0f});
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, {0.20f, 0.55f, 0.20f, 1.0f});
-        if (ImGui::Button(" + Add Model "))
+        // Primary action
+        if (TintedButton("+  Add model", {0.16f, 0.42f, 0.22f, 1.0f}))
             showAddModel_ = true;
-        ImGui::PopStyleColor(2);
 
-        ImGui::SameLine();
-        if (ImGui::Button(" Start All "))
-        {
+        // Run control group
+        ImGui::SameLine(0, 14 * s);
+        if (TintedButton("Start all", {0.16f, 0.16f, 0.19f, 1.0f}))
             safeDetach([this]()
                        {
                 manager_.startAllBots();
                 manager_.startAllGroups(); }, "toolbar-start-all");
-        }
         ImGui::SameLine();
-        if (ImGui::Button(" Stop All "))
-        {
+        if (TintedButton("Stop all", {0.16f, 0.16f, 0.19f, 1.0f}))
             safeDetach([this]()
                        {
                 manager_.stopAll();
                 manager_.stopAllGroups(); }, "toolbar-stop-all");
-        }
         ImGui::SameLine();
-        ImGui::PushStyleColor(ImGuiCol_Button, {0.45f, 0.30f, 0.10f, 1.0f});
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, {0.55f, 0.38f, 0.15f, 1.0f});
-        if (ImGui::Button(" Move to Unprocessed "))
-        {
-            safeDetach([this]()
-                       { manager_.moveAllFilesToUnprocessed(); }, "toolbar-move-all");
-        }
-        ImGui::PopStyleColor(2);
-        ImGui::SameLine();
-        ImGui::PushStyleColor(ImGuiCol_Button, {0.10f, 0.45f, 0.55f, 1.0f});
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, {0.15f, 0.55f, 0.65f, 1.0f});
-        if (ImGui::Button(" Resync All "))
-        {
+        if (TintedButton("Resync", {0.16f, 0.16f, 0.19f, 1.0f}))
             safeDetach([this]()
                        { manager_.resyncAll(); }, "toolbar-resync-all");
-        }
-        ImGui::PopStyleColor(2);
-        ImGui::SameLine();
-        ImGui::TextColored(COL_TEXT_DIM, "(auto-saved)");
 
-        // Right side: search bar + filter
-        float searchFilterWidth = (200 + 150 + 12) * dpiScale_;
-        float rightX = ImGui::GetWindowWidth() - searchFilterWidth;
+        // Files group
+        ImGui::SameLine(0, 14 * s);
+        if (TintedButton("Move finished to unprocessed", {0.40f, 0.27f, 0.10f, 1.0f}))
+            safeDetach([this]()
+                       { manager_.moveAllFilesToUnprocessed(); }, "toolbar-move-all");
+
+        // Live counters
+        int rec = 0, online = 0, errors = 0;
+        for (const auto &st : cachedStates_)
+        {
+            if (st.recording)
+                rec++;
+            else if (st.status == Status::Public || st.status == Status::Online)
+                online++;
+            if (st.status == Status::Error || st.status == Status::Cloudflare || st.status == Status::RateLimit)
+                errors++;
+        }
+        ImGui::SameLine(0, 16 * s);
+        StatChip("recording", rec, COL_RECORDING, s);
+        ImGui::SameLine();
+        StatChip("online", online, COL_GREEN, s);
+        if (errors)
+        {
+            ImGui::SameLine();
+            StatChip("errors", errors, COL_ORANGE, s);
+        }
+
+        // Right side: search + status filter
+        const float searchW = 220 * s, filterW = 140 * s;
+        float rightX = ImGui::GetWindowWidth() - (searchW + filterW + 6 * s + 12 * s);
         float curX = ImGui::GetCursorPosX();
-        if (rightX > curX + 20 * dpiScale_)
+        if (rightX > curX + 20 * s)
             ImGui::SameLine(rightX);
         else
             ImGui::SameLine();
-        ImGui::SetNextItemWidth(200 * dpiScale_);
-        ImGui::InputTextWithHint("##Search", "Search models...", searchBuf_, sizeof(searchBuf_));
+        ImGui::SetNextItemWidth(searchW);
+        ImGui::InputTextWithHint("##Search", "Search models (name, site, group)", searchBuf_, sizeof(searchBuf_));
 
         ImGui::SameLine();
-        ImGui::SetNextItemWidth(150 * dpiScale_);
-        const char *statusFilters[] = {"All Status", "Public", "Recording", "Private",
+        ImGui::SetNextItemWidth(filterW);
+        const char *statusFilters[] = {"All", "Public", "Recording", "Private",
                                        "Offline", "Error", "Paused"};
         ImGui::Combo("##StatusFilter", &filterStatus_, statusFilters,
                      IM_ARRAYSIZE(statusFilters));
 
-        ImGui::PopStyleVar(2);
+        ImGui::PopStyleVar(3);
+        ImGui::Spacing();
         ImGui::Separator();
     }
 
@@ -2490,8 +2706,9 @@ namespace sm
         }
 
         // ── Table ──────────────────────────────────────────────────
+        // Quiet grid: horizontal bands only, no vertical rules between cells.
         ImGuiTableFlags tableFlags = ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY |
-                                     ImGuiTableFlags_BordersOuter | ImGuiTableFlags_BordersInnerV |
+                                     ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_PadOuterX |
                                      ImGuiTableFlags_Resizable | ImGuiTableFlags_SizingStretchProp |
                                      ImGuiTableFlags_Sortable | ImGuiTableFlags_SortTristate |
                                      ImGuiTableFlags_Reorderable | ImGuiTableFlags_Hideable;
@@ -2501,7 +2718,7 @@ namespace sm
 
         ImGui::TableSetupScrollFreeze(0, 1);
         ImGui::TableSetupColumn("##Chk", ImGuiTableColumnFlags_WidthFixed | ImGuiTableColumnFlags_NoResize | ImGuiTableColumnFlags_NoSort | ImGuiTableColumnFlags_NoHide | ImGuiTableColumnFlags_NoReorder, 28.0f * s);
-        ImGui::TableSetupColumn("Status", ImGuiTableColumnFlags_WidthFixed | ImGuiTableColumnFlags_NoResize | ImGuiTableColumnFlags_NoSort | ImGuiTableColumnFlags_NoHide, 110.0f * s);
+        ImGui::TableSetupColumn("Status", ImGuiTableColumnFlags_WidthFixed | ImGuiTableColumnFlags_NoResize | ImGuiTableColumnFlags_NoSort | ImGuiTableColumnFlags_NoHide, 124.0f * s);
         ImGui::TableSetupColumn("Username", ImGuiTableColumnFlags_DefaultSort | ImGuiTableColumnFlags_NoHide, 3.5f);
         ImGui::TableSetupColumn("Sites", 0, 2.0f);
         ImGui::TableSetupColumn("Group", 0, 2.0f);
@@ -2662,21 +2879,13 @@ namespace sm
                 }
             }
 
-            // ── Status (readable text) ──────────────────────────────
+            // ── Status pill ─────────────────────────────────────────
             ImGui::TableNextColumn();
             {
-                ImVec4 col = statusColor(grp.bestStatus);
                 if (grp.anyRecording)
-                {
-                    float pulse = (std::sin(animTime_ * 4.0f) + 1.0f) * 0.5f;
-                    col = {1.0f, 0.1f + pulse * 0.3f, 0.1f + pulse * 0.1f, 1.0f};
-                }
-                ImGui::TextColored(col, "%s", statusToString(grp.bestStatus));
-                if (grp.anyMobile)
-                {
-                    ImGui::SameLine();
-                    ImGui::TextColored(COL_ORANGE, "(M)");
-                }
+                    StatusPill("REC", COL_RECORDING, s, (std::sin(animTime_ * 4.0f) + 1.0f) * 0.5f, grp.anyMobile ? "M" : nullptr);
+                else
+                    StatusPill(statusToString(grp.bestStatus), statusColor(grp.bestStatus), s, -1.0f, grp.anyMobile ? "M" : nullptr);
             }
 
             // ── Username (TreeNode for multi-site, Selectable for single) ──
@@ -2761,14 +2970,16 @@ namespace sm
                     {
                         ImGui::PushStyleColor(ImGuiCol_Text, COL_RED);
                         if (ImGui::MenuItem("Stop Group"))
-                            manager_.stopGroup(grp.groupName);
+                            safeDetach([this, gn = grp.groupName]()
+                                       { manager_.stopGroup(gn); }, "ctx-stop-group");
                         ImGui::PopStyleColor();
                     }
                     else
                     {
                         ImGui::PushStyleColor(ImGuiCol_Text, COL_GREEN);
                         if (ImGui::MenuItem("Start Group"))
-                            manager_.startGroup(grp.groupName);
+                            safeDetach([this, gn = grp.groupName]()
+                                       { manager_.startGroup(gn); }, "ctx-start-group");
                         ImGui::PopStyleColor();
                     }
                 }
@@ -2799,7 +3010,11 @@ namespace sm
                     {
                         ImGui::PushStyleColor(ImGuiCol_Text, COL_GREEN);
                         if (ImGui::MenuItem("Start"))
-                            manager_.startBot(b.username, b.siteName);
+                        {
+                            std::string u = b.username, s = b.siteName;
+                            safeDetach([this, u, s]()
+                                       { manager_.startBot(u, s); }, "ctx-start-bot");
+                        }
                         ImGui::PopStyleColor();
                     }
                 }
@@ -2824,7 +3039,11 @@ namespace sm
                         {
                             ImGui::PushStyleColor(ImGuiCol_Text, COL_GREEN);
                             if (ImGui::MenuItem(("Start [" + b.siteName + "]").c_str()))
-                                manager_.startBot(b.username, b.siteName);
+                            {
+                                std::string u = b.username, s = b.siteName;
+                                safeDetach([this, u, s]()
+                                           { manager_.startBot(u, s); }, "ctx-start-site");
+                            }
                             ImGui::PopStyleColor();
                         }
                     }
@@ -2945,12 +3164,16 @@ namespace sm
                             }
                             // Use the username as the group name
                             std::string gname = grp.username;
-                            // Stop individual bots first (group will cycle them)
-                            for (auto &[site, user] : members)
-                                manager_.stopBot(user, site);
-                            manager_.createCrossRegisterGroup(gname, members);
-                            // Auto-start the new group
-                            manager_.startGroup(gname);
+                            // Stopping bots joins their threads (possibly mid-HTTP
+                            // or finalizing a recording) — never on the UI thread.
+                            safeDetach([this, gname, members]()
+                                       {
+                                // Stop individual bots first (group will cycle them)
+                                for (auto &[site, user] : members)
+                                    manager_.stopBot(user, site);
+                                manager_.createCrossRegisterGroup(gname, members);
+                                // Auto-start the new group
+                                manager_.startGroup(gname); }, "create-group");
                         }
                     }
 
@@ -3082,8 +3305,8 @@ namespace sm
                 {
                     ImGui::PushStyleColor(ImGuiCol_Text, COL_RED);
                     if (ImGui::MenuItem("Remove"))
-                        manager_.removeBot(cachedStates_[grp.indices[0]].username,
-                                           cachedStates_[grp.indices[0]].siteName);
+                        removeBotAsync(cachedStates_[grp.indices[0]].username,
+                                       cachedStates_[grp.indices[0]].siteName);
                     ImGui::PopStyleColor();
                 }
                 else
@@ -3094,13 +3317,13 @@ namespace sm
                         {
                             const auto &b = cachedStates_[idx];
                             if (ImGui::MenuItem((b.siteName + " (" + b.siteSlug + ")").c_str()))
-                                manager_.removeBot(b.username, b.siteName);
+                                removeBotAsync(b.username, b.siteName);
                         }
                         ImGui::Separator();
                         ImGui::PushStyleColor(ImGuiCol_Text, COL_RED);
                         if (ImGui::MenuItem("Remove All"))
                             for (int idx : grp.indices)
-                                manager_.removeBot(cachedStates_[idx].username, cachedStates_[idx].siteName);
+                                removeBotAsync(cachedStates_[idx].username, cachedStates_[idx].siteName);
                         ImGui::PopStyleColor();
                         ImGui::EndMenu();
                     }
@@ -3215,21 +3438,13 @@ namespace sm
                         }
                     }
 
-                    // Status (readable text)
+                    // Status pill
                     ImGui::TableNextColumn();
                     {
-                        ImVec4 col = statusColor(b.status);
                         if (b.recording)
-                        {
-                            float pulse = (std::sin(animTime_ * 4.0f) + 1.0f) * 0.5f;
-                            col = {1.0f, 0.1f + pulse * 0.3f, 0.1f + pulse * 0.1f, 1.0f};
-                        }
-                        ImGui::TextColored(col, "%s", statusToString(b.status));
-                        if (b.mobile)
-                        {
-                            ImGui::SameLine();
-                            ImGui::TextColored(COL_ORANGE, "(M)");
-                        }
+                            StatusPill("REC", COL_RECORDING, s, (std::sin(animTime_ * 4.0f) + 1.0f) * 0.5f, b.mobile ? "M" : nullptr);
+                        else
+                            StatusPill(statusToString(b.status), statusColor(b.status), s, -1.0f, b.mobile ? "M" : nullptr);
                     }
 
                     // Username (indented, shows site tag)
@@ -3291,7 +3506,11 @@ namespace sm
                         {
                             ImGui::PushStyleColor(ImGuiCol_Text, COL_GREEN);
                             if (ImGui::MenuItem("Start"))
-                                manager_.startBot(b.username, b.siteName);
+                            {
+                                std::string u = b.username, s = b.siteName;
+                                safeDetach([this, u, s]()
+                                           { manager_.startBot(u, s); }, "sub-ctx-start");
+                            }
                             ImGui::PopStyleColor();
                         }
                         ImGui::Separator();
@@ -3319,7 +3538,7 @@ namespace sm
                         ImGui::Separator();
                         ImGui::PushStyleColor(ImGuiCol_Text, COL_RED);
                         if (ImGui::MenuItem("Remove"))
-                            manager_.removeBot(b.username, b.siteName);
+                            removeBotAsync(b.username, b.siteName);
                         ImGui::PopStyleColor();
                         ImGui::EndPopup();
                     }
@@ -3616,15 +3835,28 @@ namespace sm
                                  ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoScrollbar |
                                  ImGuiWindowFlags_NoDocking;
 
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {10, 4});
-        ImGui::PushStyleColor(ImGuiCol_WindowBg, {0.06f, 0.06f, 0.08f, 1.0f});
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {12 * dpiScale_, 4 * dpiScale_});
+        ImGui::PushStyleColor(ImGuiCol_WindowBg, {0.102f, 0.102f, 0.118f, 1.0f});
         ImGui::Begin("##StatusBar", nullptr, flags);
 
-        // Left: disk usage summary
-        ImGui::TextColored(COL_TEXT_DIM, "Disk: %s free | Downloads: %s (%d files)",
-                           formatBytesHuman(cachedDiskUsage_.freeBytes).c_str(),
-                           formatBytesHuman(cachedDiskUsage_.downloadDirBytes).c_str(),
-                           cachedDiskUsage_.fileCount);
+        // Left: disk — a small bar plus numbers
+        {
+            const float s = dpiScale_;
+            double used = cachedDiskUsage_.totalBytes > 0 ? 1.0 - (double)cachedDiskUsage_.freeBytes / cachedDiskUsage_.totalBytes : 0.0;
+            ImVec2 p = ImGui::GetCursorScreenPos();
+            float barW = 90 * s, barH = 6 * s;
+            float y = p.y + (ImGui::GetTextLineHeight() - barH) * 0.5f;
+            ImDrawList *dl = ImGui::GetWindowDrawList();
+            dl->AddRectFilled({p.x, y}, {p.x + barW, y + barH}, ImGui::GetColorU32(ImVec4{1, 1, 1, 0.10f}), barH / 2);
+            ImVec4 fill = used > 0.92 ? COL_RED : used > 0.80 ? COL_ORANGE : COL_ACCENT;
+            dl->AddRectFilled({p.x, y}, {p.x + barW * (float)used, y + barH}, ImGui::GetColorU32(fill), barH / 2);
+            ImGui::Dummy({barW, ImGui::GetTextLineHeight()});
+            ImGui::SameLine(0, 8 * s);
+            ImGui::TextColored(COL_TEXT_DIM, "%s free  ·  downloads %s, %d files",
+                               formatBytesHuman(cachedDiskUsage_.freeBytes).c_str(),
+                               formatBytesHuman(cachedDiskUsage_.downloadDirBytes).c_str(),
+                               cachedDiskUsage_.fileCount);
+        }
 
         // Log toggle button — shows error count when hidden
         ImGui::SameLine();
@@ -3670,10 +3902,13 @@ namespace sm
                 ImGui::SetTooltip("Click to copy web dashboard URL");
         }
 
-        // Right: version
-        float versionWidth = ImGui::CalcTextSize("StreaMonitor v2.0 C++").x;
-        ImGui::SameLine(ImGui::GetWindowWidth() - versionWidth - 20);
-        ImGui::TextColored(COL_TEXT_DIM, "StreaMonitor v2.0 C++");
+        // Right: version + build stamp (the build is what an update changes)
+        {
+            static const std::string ver = "StreaMonitor 2.0 · build " + updater::buildStamp();
+            float versionWidth = ImGui::CalcTextSize(ver.c_str()).x;
+            ImGui::SameLine(ImGui::GetWindowWidth() - versionWidth - 20 * dpiScale_);
+            ImGui::TextColored(COL_TEXT_DIM, "%s", ver.c_str());
+        }
 
         ImGui::End();
         ImGui::PopStyleColor();
@@ -3959,11 +4194,13 @@ namespace sm
                 cachedLanUrl_ = "http://" + detectLanIP() + ":" + std::to_string(config_.webPort);
             }
 
-            // Auto-save to disk
+            // Auto-save to disk (file writes + per-bot state queries: off the UI thread)
             config_.saveToFile("app_config.json");
-            manager_.saveConfig();
+            safeDetach([this]()
+                       {
+                manager_.saveConfig();
+                addLog("info", "system", "Settings applied & saved to disk"); }, "settings-save");
             editDirtyFlag_ = false;
-            addLog("info", "system", "Settings applied & saved to disk");
         }
         ImGui::SameLine();
         if (ImGui::Button("Cancel", {100, 0}))
@@ -4846,9 +5083,13 @@ namespace sm
                         break;
                     }
                 }
-                // Auto-add — only the detected site (no automatic counterpart)
-                manager_.addBot(parsedUser, parsedSite, true);
-                addLog("info", "system", "Added from URL: " + parsedUser + " on " + parsedSite);
+                // Auto-add — only the detected site (no automatic counterpart).
+                // addBot locks the manager, writes the config and starts a thread:
+                // never on the UI thread.
+                safeDetach([this, parsedUser, parsedSite]()
+                           {
+                    manager_.addBot(parsedUser, parsedSite, true);
+                    addLog("info", "system", "Added from URL: " + parsedUser + " on " + parsedSite); }, "add-from-url");
                 std::memset(addUrlInput_, 0, sizeof(addUrlInput_));
                 std::memset(addUsername_, 0, sizeof(addUsername_));
                 addAlsoCounterpart_ = false;
@@ -4954,11 +5195,13 @@ namespace sm
                     sitesToAdd.push_back("StripChat");
             }
 
-            for (const auto &site : sitesToAdd)
-            {
-                manager_.addBot(cleanUsername, site, true);
-                addLog("info", "system", std::string("Added & saved: ") + cleanUsername + " on " + site);
-            }
+            safeDetach([this, cleanUsername, sitesToAdd]()
+                       {
+                for (const auto &site : sitesToAdd)
+                {
+                    manager_.addBot(cleanUsername, site, true);
+                    addLog("info", "system", std::string("Added & saved: ") + cleanUsername + " on " + site);
+                } }, "add-model");
             std::memset(addUsername_, 0, sizeof(addUsername_));
             std::memset(addUrlInput_, 0, sizeof(addUrlInput_));
             addAlsoCounterpart_ = false;
@@ -5255,14 +5498,16 @@ namespace sm
                 {
                     ImGui::PushStyleColor(ImGuiCol_Button, {0.50f, 0.15f, 0.15f, 1.0f});
                     if (ImGui::SmallButton("Stop Group"))
-                        manager_.stopGroup(group.groupName);
+                        safeDetach([this, gn = group.groupName]()
+                                   { manager_.stopGroup(gn); }, "stop-group");
                     ImGui::PopStyleColor();
                 }
                 else
                 {
                     ImGui::PushStyleColor(ImGuiCol_Button, {0.15f, 0.40f, 0.15f, 1.0f});
                     if (ImGui::SmallButton("Start Group"))
-                        manager_.startGroup(group.groupName);
+                        safeDetach([this, gn = group.groupName]()
+                                   { manager_.startGroup(gn); }, "start-group");
                     ImGui::PopStyleColor();
                 }
                 ImGui::SameLine();
@@ -5318,14 +5563,17 @@ namespace sm
                         ImGui::PushStyleColor(ImGuiCol_Button, {0.25f, 0.25f, 0.12f, 1.0f});
                         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, {0.40f, 0.40f, 0.15f, 1.0f});
                         if (ImGui::SmallButton("Set as primary"))
-                            manager_.setPrimaryPairing(group.groupName, mi);
+                            safeDetach([this, gn = group.groupName, mi]()
+                                       { manager_.setPrimaryPairing(gn, mi); }, "set-primary");
                         ImGui::PopStyleColor(2);
                         if (ImGui::IsItemHovered())
                             ImGui::SetTooltip("Set as primary (checked first)");
                         ImGui::SameLine();
                     }
                     if (ImGui::SmallButton("Remove"))
-                        manager_.removeFromCrossRegisterGroup(group.groupName, site, user);
+                        safeDetach([this, gn = group.groupName, s = site, u = user]()
+                                   { manager_.removeFromCrossRegisterGroup(gn, s, u); },
+                                   "group-remove-member");
                     ImGui::PopID();
                 }
 
@@ -5404,7 +5652,8 @@ namespace sm
                 ImGui::PushStyleColor(ImGuiCol_Button, {0.50f, 0.15f, 0.15f, 1.0f});
                 ImGui::PushStyleColor(ImGuiCol_ButtonHovered, {0.65f, 0.20f, 0.20f, 1.0f});
                 if (ImGui::SmallButton("Delete Group"))
-                    manager_.removeCrossRegisterGroup(group.groupName);
+                    safeDetach([this, gn = group.groupName]()
+                               { manager_.removeCrossRegisterGroup(gn); }, "delete-group");
                 ImGui::PopStyleColor(2);
                 ImGui::Spacing();
             }
@@ -6067,7 +6316,11 @@ namespace sm
             {
                 ImGui::PushStyleColor(ImGuiCol_Button, {0.15f, 0.40f, 0.15f, 1.0f});
                 if (ImGui::Button("Start", {btnW, 0}))
-                    manager_.startBot(bot.username, bot.siteName);
+                {
+                    std::string u = bot.username, s = bot.siteName;
+                    safeDetach([this, u, s]()
+                               { manager_.startBot(u, s); }, "detail-start");
+                }
                 ImGui::PopStyleColor();
             }
             ImGui::SameLine();
@@ -6081,7 +6334,7 @@ namespace sm
             ImGui::PushStyleColor(ImGuiCol_Button, {0.5f, 0.15f, 0.15f, 1.0f});
             if (ImGui::Button("Remove", {btnW, 0}))
             {
-                manager_.removeBot(bot.username, bot.siteName);
+                removeBotAsync(bot.username, bot.siteName);
                 showBotDetail_ = false;
             }
             ImGui::PopStyleColor();
@@ -6160,7 +6413,11 @@ namespace sm
                                           : editModelOrigSite_;
                 if (!newUser.empty())
                 {
-                    manager_.editBot(editModelOrigUser_, editModelOrigSite_, newUser, newSite);
+                    // editBot stops the old bot (joins its thread) — run it off the UI thread
+                    safeDetach([this, oldUser = editModelOrigUser_, oldSite = editModelOrigSite_,
+                                newUser, newSite]()
+                               { manager_.editBot(oldUser, oldSite, newUser, newSite); },
+                               "edit-bot");
                     addLog("info", "system", "Edited model: " + editModelOrigUser_ + " [" + editModelOrigSite_ + "] -> " + newUser + " [" + newSite + "]");
                     showEditModel_ = false;
                 }

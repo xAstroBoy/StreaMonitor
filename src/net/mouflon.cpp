@@ -58,14 +58,23 @@ namespace sm
 
     void MouflonKeys::initialize(HttpClient &http)
     {
-        std::lock_guard lock(mutex_);
-        if (initialized_)
-            return;
+        std::lock_guard initLock(initMutex_);
+        {
+            std::lock_guard lock(mutex_);
+            if (initialized_)
+                return;
+        }
 
         spdlog::info("[Mouflon] Initializing key extraction...");
 
-        if (fetchDoppioJs(http))
+        // Up to 3 × 15s HTTP — must not hold mutex_ (key lookups wait on it)
+        std::string js;
+        bool fetched = fetchDoppioJs(http, js);
+
+        std::lock_guard lock(mutex_);
+        if (fetched)
         {
+            doppioJsData_ = std::move(js);
             parseKeys();
             saveToCache();
             spdlog::info("[Mouflon] Keys extracted successfully ({} keys)", keys_.size());
@@ -80,13 +89,18 @@ namespace sm
 
     void MouflonKeys::reinitialize(HttpClient &http)
     {
-        std::lock_guard lock(mutex_);
-        initialized_ = false;
+        std::lock_guard initLock(initMutex_);
 
         spdlog::info("[Mouflon] Re-initializing key extraction...");
 
-        if (fetchDoppioJs(http))
+        // Existing keys stay usable while the fetch runs
+        std::string js;
+        bool fetched = fetchDoppioJs(http, js);
+
+        std::lock_guard lock(mutex_);
+        if (fetched)
         {
+            doppioJsData_ = std::move(js);
             parseKeys();
             saveToCache();
             spdlog::info("[Mouflon] Keys re-extracted successfully ({} keys)", keys_.size());
@@ -513,7 +527,7 @@ namespace sm
     // Fetch Doppio JS from MMP CDN
     // ─────────────────────────────────────────────────────────────────
 
-    bool MouflonKeys::fetchDoppioJs(HttpClient &http)
+    bool MouflonKeys::fetchDoppioJs(HttpClient &http, std::string &jsOut)
     {
         // Retry up to 3 times (matches Python's Retry(total=2) + initial attempt)
         constexpr int maxRetries = 3;
@@ -526,7 +540,7 @@ namespace sm
                 std::this_thread::sleep_for(std::chrono::seconds(delaySec));
             }
 
-            bool ok = fetchDoppioJsOnce(http);
+            bool ok = fetchDoppioJsOnce(http, jsOut);
             if (ok)
                 return true;
         }
@@ -535,7 +549,7 @@ namespace sm
         return false;
     }
 
-    bool MouflonKeys::fetchDoppioJsOnce(HttpClient &http)
+    bool MouflonKeys::fetchDoppioJsOnce(HttpClient &http, std::string &jsOut)
     {
         try
         {
@@ -687,7 +701,7 @@ namespace sm
                 return false;
             }
 
-            doppioJsData_ = resp.body;
+            jsOut = std::move(resp.body);
             return true;
         }
         catch (const std::exception &e)

@@ -749,11 +749,23 @@ namespace sm
         // on the first packet and move the mobile view to Mobile/.
         // VR sites also always start here (VR is never mobile).
         std::string outputPath = generateNextPath(false);
+        pairing.plugin->setMobile(false);
         spdlog::info("[Group:{}] Recording {} [{}] to: {}",
                      groupName_, pairing.username, pairing.site, outputPath);
 
         // Record using HLS recorder
         HLSRecorder recorder(config);
+
+        // Fresh master for orientation (mobile ↔ PC) checks — all sites;
+        // the only source for single-use masters (CB).
+        {
+            auto *plugin = pairing.plugin.get();
+            recorder.setMasterUrlProvider([plugin]() -> std::string
+                                          {
+                std::lock_guard lock(plugin->recorderApiMutex());
+                return plugin->freshMasterUrl(); },
+                                          plugin->masterUrlIsSingleUse());
+        }
 
         // Resolution change callback — when stream resolution changes
         // (model switched mobile↔desktop), close current file and start
@@ -769,6 +781,8 @@ namespace sm
                          ri.width, ri.height, mobile,
                          ri.source == ResolutionInfo::Source::MasterPlaylist
                              ? "master-playlist" : "codec-params");
+            // Keeps the Mobile→PC transition check after the download honest
+            pairing.plugin->setMobile(mobile);
             return generateNextPath(mobile); });
 
         // Pass masterUrl for SegmentFeeder orientation monitoring

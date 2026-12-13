@@ -57,6 +57,10 @@ namespace sm
         using MenuCallback = std::function<void(int index)>;
         void setMenuItems(const std::vector<TrayMenuItem> &items, MenuCallback cb);
 
+        // Called with true right before the popup menu's modal loop starts
+        // and false when it ends — lets the app keep rendering meanwhile.
+        void setModalLoopCallback(std::function<void(bool active)> cb) { modalCb_ = std::move(cb); }
+
         // ── Auto-start (Windows startup) ────────────────────────────
         static bool isAutoStartEnabled();
         static void setAutoStart(bool enable);
@@ -80,6 +84,7 @@ namespace sm
 
         std::vector<TrayMenuItem> menuItems_;
         MenuCallback menuCb_;
+        std::function<void(bool)> modalCb_;
 
         static constexpr UINT WM_TRAYICON = WM_USER + 1;
         static constexpr UINT IDI_TRAY = 1;

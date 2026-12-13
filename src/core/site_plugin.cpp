@@ -99,14 +99,34 @@ namespace sm
 
         const auto &sinks = spdlog::default_logger()->sinks();
 
-        // Unique registry name (pointer suffix) — logName used for display
-        std::string registryName = logName + "_" +
-                                   std::to_string(reinterpret_cast<uintptr_t>(this));
-        logger_ = std::make_shared<spdlog::logger>(registryName, sinks.begin(), sinks.end());
+        // The sinks print the logger name ([%n]), so name the logger after
+        // the model.  Do NOT call logger_->set_pattern(): patterns live on
+        // the sinks, which are shared by every logger — that call rewrote
+        // the file/console format for everyone, tagging all lines with the
+        // last-created model and dropping the date and level columns.
+        // Registry names must be unique (an old plugin may still be shutting
+        // down in the background), so add "#N" on a collision.
+        for (int n = 1;; n++)
+        {
+            std::string registryName = n == 1 ? logName : logName + "#" + std::to_string(n);
+            if (spdlog::get(registryName))
+                continue;
+            logger_ = std::make_shared<spdlog::logger>(registryName, sinks.begin(), sinks.end());
+            try
+            {
+                spdlog::register_logger(logger_);
+                break;
+            }
+            catch (const spdlog::spdlog_ex &)
+            {
+                // Registered concurrently by another thread — try the next name
+            }
+        }
         logger_->set_level(spdlog::get_level()); // inherit global log level
         logger_->flush_on(spdlog::level::info);
-        logger_->set_pattern("[%H:%M:%S] [" + logName + "] %v");
-        spdlog::register_logger(logger_);
+
+        http_.setAbortCheck([this]()
+                            { return stopRequested_.load(); });
 
         state_.username = username;
         state_.siteName = siteName;
@@ -167,6 +187,7 @@ namespace sm
         config_ = &config;
         running_.store(true);
         quitting_.store(false);
+        stopRequested_.store(false);
         cancelToken_.reset();
 
         // getWebsiteUrl() is virtual and calls username() which locks stateMutex_
@@ -208,6 +229,7 @@ namespace sm
     void SitePlugin::stop()
     {
         running_.store(false);
+        stopRequested_.store(true); // abort in-flight HTTP so the join is quick
         cancelToken_.cancel();
         sleepCv_.notify_all(); // Wake sleepInterruptible immediately
 
@@ -218,6 +240,8 @@ namespace sm
             thread_->join();
         }
         thread_.reset();
+        // Thread is gone — on-demand requests (status checks of a stopped bot) work again
+        stopRequested_.store(false);
 
         StateChangeCallback cb;
         BotState stateCopy;
@@ -239,6 +263,7 @@ namespace sm
     {
         quitting_.store(true);
         running_.store(false);
+        stopRequested_.store(true);
         cancelToken_.cancel();
         sleepCv_.notify_all(); // Wake sleepInterruptible immediately
     }
@@ -351,6 +376,24 @@ namespace sm
     {
         std::lock_guard lock(masterUrlMutex_);
         lastMasterUrl_ = url;
+    }
+
+    std::string SitePlugin::freshMasterUrl()
+    {
+        // Generic: redo the site's normal lookup.  getVideoUrl() of every
+        // plugin ends in selectResolution()/setMasterUrl(), so masterUrl()
+        // afterwards is a newly issued master.  Only a remote URL is
+        // useful here (not CB's legacy local temp playlist).
+        if (stopRequested())
+            return "";
+        auto status = checkStatus();
+        if (!statusIsRecordable(status))
+            return "";
+        getVideoUrl();
+        auto url = masterUrl();
+        if (url.rfind("http", 0) != 0)
+            return "";
+        return url;
     }
 
     void SitePlugin::setGender(Gender g)
@@ -669,8 +712,10 @@ namespace sm
         {
             // Build a filtered master playlist with absolute URLs containing
             // only the selected video variant and its matching audio group.
-            std::string filteredMaster = M3U8Parser::buildFilteredMaster(
-                master, *selected, masterUrl);
+            // Skipped when FFmpeg must not fetch from this CDN itself.
+            std::string filteredMaster = allowFfmpegNetworkFetch()
+                                             ? M3U8Parser::buildFilteredMaster(master, *selected, masterUrl)
+                                             : std::string{};
 
             if (!filteredMaster.empty())
             {
@@ -1543,6 +1588,11 @@ namespace sm
         }
         previewCv_.notify_all();
 
+        // Every session starts in the desktop folder.  The mobile flag is
+        // left over from the previous session (or a stale master-playlist
+        // check) and would put a PC stream into Mobile/ — the recorder's
+        // first-open check only moves portrait streams INTO Mobile/.
+        setMobile(false);
         std::string outputPath = generateOutputPath(config);
         logger_->info("Started downloading show → {}", outputPath);
 
@@ -1638,10 +1688,20 @@ namespace sm
 
         // Set pause/resume callback
         bool pauseNotified = false;
-        recorder.setPauseResumeCallback([this, &config, &pauseNotified]() -> PauseResumeResult
+        // Ambiguous-failure tracking (Cloudflare / rate limit / network).  The
+        // recorder polls this every ~5s; hammering a blocked API at that rate
+        // keeps the IP challenged and the recording stuck open forever.
+        TimePoint ambiguousSince{};
+        TimePoint nextStatusCheck{};
+        recorder.setPauseResumeCallback([this, &config, &pauseNotified,
+                                         &ambiguousSince, &nextStatusCheck]() -> PauseResumeResult
                                         {
             if (!running_.load() || quitting_.load() || cancelToken_.isCancelled())
                 return {PauseAction::Stop, ""};
+
+            // Backing off after a Cloudflare/rate-limit answer
+            if (Clock::now() < nextStatusCheck)
+                return {PauseAction::Wait, ""};
 
             Status status;
             try
@@ -1665,6 +1725,7 @@ namespace sm
 
             if (status == Status::Public)
             {
+                ambiguousSince = TimePoint{};
                 try
                 {
                     std::string url = getVideoUrl();
@@ -1700,12 +1761,28 @@ namespace sm
 
             // Ambiguous transport failures are not proof that the broadcast
             // ended. Keep the existing file alive briefly so a transient
-            // network/rate-limit event does not split or lose a recording.
+            // network/rate-limit event does not split or lose a recording —
+            // but only briefly: after kMaxAmbiguousWait the file is finalized
+            // and the bot loop (with its own back-off) takes over.
             if (status == Status::RateLimit || status == Status::Cloudflare ||
                 status == Status::Error || status == Status::ConnectionError)
             {
+                constexpr auto kMaxAmbiguousWait = std::chrono::minutes(10);
+                auto now = Clock::now();
+                if (ambiguousSince == TimePoint{})
+                    ambiguousSince = now;
+                if (now - ambiguousSince >= kMaxAmbiguousWait)
+                {
+                    logger_->warn("Still {} after {} min while paused — finalizing recording",
+                                  statusToString(status),
+                                  std::chrono::duration_cast<std::chrono::minutes>(kMaxAmbiguousWait).count());
+                    return {PauseAction::Stop, ""};
+                }
+                if (status == Status::RateLimit || status == Status::Cloudflare)
+                    nextStatusCheck = now + std::chrono::seconds(std::min(sleepOnRateLimit_, 60));
                 return {PauseAction::Wait, ""};
             }
+            ambiguousSince = TimePoint{};
 
             if (status == Status::NotExist || status == Status::Deleted)
                 return {PauseAction::Stop, ""};
@@ -1714,7 +1791,18 @@ namespace sm
 
         // ── Status check for SegmentFeeder early abort ────────────
         recorder.setStatusCheckCallback([this]() -> Status
-                                        { return checkStatus(); });
+                                        {
+            std::lock_guard lock(recorderApiMutex_);
+            return checkStatus(); });
+
+        // ── Fresh master for orientation (mobile ↔ PC) checks ───────
+        // Every site: fallback when the stored master stops working;
+        // the only source for single-use masters (CB).
+        recorder.setMasterUrlProvider([this]() -> std::string
+                                      {
+            std::lock_guard lock(recorderApiMutex_);
+            return freshMasterUrl(); },
+                                      masterUrlIsSingleUse());
 
         cancelToken_.reset();
         chunkReached_.store(false);

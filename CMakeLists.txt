@@ -370,6 +370,18 @@ if(NOT ENABLE_GUI)
     target_compile_definitions(StreaMonitor PRIVATE SM_HEADLESS=1)
 endif()
 
+# Optional libcurl-impersonate (browser TLS fingerprint, needed by CB's CDN).
+# Loaded at runtime by src/net/http_client.cpp from the executable's folder.
+if(WIN32 AND EXISTS "${CMAKE_SOURCE_DIR}/third_party/curl-impersonate/libcurl-impersonate.dll")
+    add_custom_command(TARGET StreaMonitor POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_SOURCE_DIR}/third_party/curl-impersonate/libcurl-impersonate.dll"
+            "$<TARGET_FILE_DIR:StreaMonitor>")
+endif()
+if(UNIX)
+    target_link_libraries(sm_engine PUBLIC ${CMAKE_DL_LIBS})
+endif()
+
 # Include paths for GUI-only dependencies (miniaudio)
 if(ENABLE_GUI)
     target_include_directories(StreaMonitor PRIVATE

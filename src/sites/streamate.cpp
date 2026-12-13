@@ -38,7 +38,11 @@ namespace sm
 
         auto &mp4hls = formats["mp4-hls"];
         if (!mp4hls.contains("encodings") || !mp4hls["encodings"].is_array())
-            return "";
+        {
+            // Newer responses always carry a master playlist too; let the
+            // generic selectResolution() pick from it.
+            return mp4hls.value("manifest", std::string{});
+        }
 
         // Build variant list from API encodings (like Python's getPlaylistVariants)
         struct EncodingVariant
@@ -163,8 +167,12 @@ namespace sm
 
         if (resp.isNotFound())
         {
-            setLastError("Not found (404)", resp.statusCode);
-            return Status::NotExist;
+            // The manifest server now answers 404 for EVERY performer that
+            // isn't streaming — offline accounts included — so 404 alone
+            // must not mean "doesn't exist" (that stops / auto-removes the
+            // bot).  The player's setupstream call tells them apart:
+            // 200 + config.performer for a real account, 400 for unknown.
+            return checkPerformerExists();
         }
         if (resp.statusCode == 403)
         {
@@ -182,12 +190,86 @@ namespace sm
         return Status::Unknown;
     }
 
+    Status StreaMate::checkPerformerExists()
+    {
+        nlohmann::json body = {
+            {"performerName", username()},
+            {"version", "32.15.22"},
+            {"platform", "scp"},
+            {"sakey", ""},
+            {"sabasic", ""},
+            {"sk", "streamate.com"},
+            {"clientUrl", getWebsiteUrl()},
+            {"isGoldOnly", false}};
+
+        HttpRequest req;
+        req.url = "https://hybridclient.naiadsystems.com/api/v3/setupstream/";
+        req.method = "POST";
+        req.body = body.dump();
+        req.contentType = "application/json";
+        req.timeoutSec = 20;
+        req.headers = {{"Origin", "https://streamate.com"},
+                       {"Referer", "https://streamate.com/"}};
+
+        auto resp = http().execute(req);
+        if (resp.isConnectionError())
+        {
+            setLastError("Connection error: " + resp.error, 0);
+            return Status::ConnectionError;
+        }
+        if (resp.ok())
+        {
+            try
+            {
+                auto j = nlohmann::json::parse(resp.body);
+                auto performer = j.value("config", nlohmann::json::object())
+                                     .value("performer", nlohmann::json::object());
+                if (performer.contains("id"))
+                {
+                    // Not on the manifest server but the account exists:
+                    // offline, or in a private/exclusive show.
+                    setLastError("", 0);
+                    return Status::Offline;
+                }
+            }
+            catch (const std::exception &e)
+            {
+                logger_->debug("setupstream parse error: {}", e.what());
+            }
+            return Status::Offline; // 200 without performer: don't risk a false removal
+        }
+        if (resp.statusCode == 400 || resp.isNotFound())
+        {
+            setLastError("Performer not found", resp.statusCode);
+            return Status::NotExist;
+        }
+        if (resp.isRateLimit())
+            return Status::RateLimit;
+
+        // Unknown answer from the lookup — offline is the safe default.
+        return Status::Offline;
+    }
+
     std::string StreaMate::getVideoUrl()
     {
         std::string url = selectBestEncoding();
         if (url.empty())
             return "";
-        return selectResolution(url);
+        auto selected = selectResolution(url);
+
+        // selectResolution() stored the chosen *variant* as the master, so
+        // orientation monitoring had no RESOLUTION= tags to read.  The API
+        // also returns a real multi-variant master — monitor that.
+        try
+        {
+            auto manifest = lastInfo_.at("formats").at("mp4-hls").value("manifest", std::string{});
+            if (!manifest.empty())
+                setMasterUrl(manifest);
+        }
+        catch (...)
+        {
+        }
+        return selected;
     }
 
 } // namespace sm

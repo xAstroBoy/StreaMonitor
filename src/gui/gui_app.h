@@ -53,6 +53,8 @@ namespace sm
 
         // Run the main loop (blocks until window is closed)
         int run();
+        // Ask the main loop to close the window and exit (safe from any thread).
+        void requestClose();
 
         // Add log entry (thread-safe, called from any thread)
         void addLog(const std::string &level, const std::string &source,
@@ -347,8 +349,11 @@ namespace sm
         static inline std::atomic<int> sDisplayChangeCount_{0}; // bumped by glfwMonitorCallback
         int lastDisplayChangeCount_ = 0;    // local snapshot to detect changes
         double lastDisplayChangeTime_ = 0.0; // glfwGetTime() when last change was seen
+        double displayChangeBurstStart_ = 0.0; // glfwGetTime() of the first change in a burst
         bool displayChangePending_ = false;  // true = skip GL ops for grace period
-        static constexpr double kDisplayChangeGraceSec = 3.0; // seconds to skip ALL GL after display change
+        bool restoreViewportsAfterFrame_ = false; // viewports dropped for one frame after a display change
+        static constexpr double kDisplayChangeGraceSec = 1.0;    // quiet time after the LAST change event
+        static constexpr double kDisplayChangeMaxGraceSec = 3.0; // hard cap for a whole burst
 
         /// Returns false when the GL context is suspect (display change in progress).
         /// Call this before any glTexImage/glTexSubImage/glGenTextures operation.
@@ -363,6 +368,14 @@ namespace sm
         std::mutex bgTaskMutex_;
         std::vector<std::thread> bgTasks_;
         void drainBackgroundTasks();
+
+        // removeBot() destroys the plugin, which joins its thread — that can
+        // take seconds (HTTP timeout, finalizing/remuxing a recording).
+        void removeBotAsync(const std::string &user, const std::string &site)
+        {
+            safeDetach([this, user, site]()
+                       { manager_.removeBot(user, site); }, "remove-bot");
+        }
 
         // ── Tracked background task launcher ────────────────────────
         // Replaces fire-and-forget std::thread::detach() with tracked
@@ -419,6 +432,7 @@ namespace sm
         static void glfwCharCallback(GLFWwindow *w, unsigned int);
         static void glfwWindowFocusCallback(GLFWwindow *w, int);
         void markActive();
+        void renderUpdateBanner();
     };
 
 } // namespace sm

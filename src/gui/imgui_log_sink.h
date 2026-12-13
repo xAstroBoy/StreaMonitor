@@ -11,6 +11,7 @@
 #include <string>
 #include <vector>
 #include <deque>
+#include <iterator>
 #include <mutex>
 
 namespace sm
@@ -37,10 +38,13 @@ namespace sm
         /// Returns the entries accumulated since the last drain.
         std::vector<Entry> drain()
         {
-            std::lock_guard<std::mutex> lock(bufMutex_);
-            std::vector<Entry> result;
-            result.swap(buffer_);
-            return result;
+            std::deque<Entry> taken;
+            {
+                std::lock_guard<std::mutex> lock(bufMutex_);
+                taken.swap(buffer_);
+            }
+            return {std::make_move_iterator(taken.begin()),
+                    std::make_move_iterator(taken.end())};
         }
 
         /// How many entries are currently buffered (approximate).
@@ -84,9 +88,11 @@ namespace sm
 
             std::lock_guard<std::mutex> lock(bufMutex_);
             buffer_.push_back(std::move(e));
-            // Cap the buffer so we don't eat RAM if the GUI isn't draining
+            // Cap the buffer so we don't eat RAM if the GUI isn't draining.
+            // deque: O(1) pop — a vector erase(begin()) shifted 20k entries
+            // on EVERY log call from every thread while the panel was hidden.
             while (buffer_.size() > kMaxBuffer)
-                buffer_.erase(buffer_.begin());
+                buffer_.pop_front();
         }
 
         void flush_() override {}
@@ -94,7 +100,7 @@ namespace sm
     private:
         static constexpr size_t kMaxBuffer = 20000;
         mutable std::mutex bufMutex_;
-        std::vector<Entry> buffer_;
+        std::deque<Entry> buffer_;
         static inline std::shared_ptr<ImGuiLogSink> instance_;
     };
 

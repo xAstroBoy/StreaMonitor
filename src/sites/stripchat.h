@@ -47,9 +47,13 @@ namespace sm
         // username lookup endpoint.  This no longer depends on the /cam
         // response containing user.user.id.
         bool resolveModelId();
+        // HLS stream name from /v2/broadcasts/{id} (falls back to the ID)
+        std::string fetchBroadcastStreamName();
+        void logBlockedResponse(const HttpResponse &resp);
 
         nlohmann::json lastInfo_;
         int64_t modelId_ = 0;
+        long lastResolveStatus_ = 0; // HTTP status of the last resolveModelId() call
         std::string hlsStreamName_;
         bool apiMobileHint_ = false;  // API-reported mobile (broadcaster device), NOT trusted for folders
         bool isVr_ = false;           // for VR subclass

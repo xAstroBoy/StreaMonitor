@@ -78,6 +78,10 @@ namespace sm
         {
             for (int attempt = 0; attempt < maxRetries; attempt++)
             {
+                // Bot is being stopped — don't sit through retries/backoff
+                if (stopRequested())
+                    return Status::ConnectionError;
+
                 // Exponential backoff with jitter
                 if (attempt > 0)
                 {
@@ -206,6 +210,38 @@ namespace sm
             url = lastInfo_["_cmaf_url"].get<std::string>();
 
         return selectResolution(url);
+    }
+
+    std::string Chaturbate::freshMasterUrl()
+    {
+        // Lightweight single POST (no retry ladder): runs on the feeder
+        // thread every ~15s while recording.  Uses its own client so it
+        // never contends with the plugin's main HTTP handle, and leaves
+        // lastInfo_/status untouched.
+        HttpClient client;
+        HttpRequest req;
+        req.url = backupEndpoints_.front();
+        req.method = "POST";
+        req.body = "room_slug=" + username() + "&bandwidth=high";
+        req.contentType = "application/x-www-form-urlencoded";
+        req.timeoutSec = 10;
+        req.headers = {{"X-Requested-With", "XMLHttpRequest"},
+                       {"Accept", "application/json, text/plain, */*"}};
+
+        auto resp = client.execute(req);
+        if (!resp.ok())
+            return "";
+        try
+        {
+            auto json = nlohmann::json::parse(resp.body);
+            if (json.value("room_status", "") != "public")
+                return "";
+            return json.value("url", "");
+        }
+        catch (...)
+        {
+            return "";
+        }
     }
 
     std::string Chaturbate::getFreshStreamUrl()

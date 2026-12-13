@@ -128,6 +128,21 @@ namespace sm
         }
     }
 
+    // "Cloudflare" here is a label for several different blocks (403 page,
+    // StripChat's own 418, 5xx).  Log what actually came back so a
+    // per-model block can be told apart from a real Cloudflare challenge.
+    void StripChat::logBlockedResponse(const HttpResponse &resp)
+    {
+        std::string snippet = resp.body.substr(0, 200);
+        for (char &c : snippet)
+            if (c == '\n' || c == '\r')
+                c = ' ';
+        auto it = resp.headers.find("server");
+        logger_->warn("Blocked response for model {}: HTTP {} server={} body: {}",
+                      modelId_, resp.statusCode,
+                      it != resp.headers.end() ? it->second : "?", snippet);
+    }
+
     Status StripChat::checkStatus()
     {
         // Lazy mouflon init — runs once, on first status check (not in constructor)
@@ -145,9 +160,21 @@ namespace sm
         // endpoint instead.
         if (modelId_ == 0)
         {
-            setLastError("Failed to resolve numeric user ID", 0);
-            logger_->warn("Could not resolve ID for {}", username());
-            return Status::NotExist;
+            // Only a real "not found" means the model doesn't exist.  A
+            // Cloudflare/418/429/5xx/network failure here used to report
+            // NotExist, which stops (or auto-removes!) the bot.
+            const long code = lastResolveStatus_;
+            setLastError("Failed to resolve numeric user ID", static_cast<int>(code));
+            logger_->warn("Could not resolve ID for {} (HTTP {})", username(), code);
+            if (code == 404 || code == 200)
+                return Status::NotExist;
+            if (code == 0)
+                return Status::ConnectionError;
+            if (code == 403 || code == 418 || code == 503)
+                return Status::Cloudflare;
+            if (code == 429)
+                return Status::RateLimit;
+            return Status::Error;
         }
 
         // ✅ CORRECT ENDPOINT: use the numeric ID, not the username
@@ -177,6 +204,7 @@ namespace sm
                 resp.body.find("Cloudflare") != std::string::npos)
             {
                 setLastError("Cloudflare challenge detected", resp.statusCode);
+                logBlockedResponse(resp);
                 return Status::Cloudflare;
             }
             setLastError("Forbidden (403)", resp.statusCode);
@@ -191,6 +219,7 @@ namespace sm
         if (resp.statusCode == 418)
         {
             setLastError("Blocked as bot/teapot (418)", resp.statusCode);
+            logBlockedResponse(resp);
             return Status::Cloudflare;  // Treat like rate limit with backoff
         }
         if (resp.isRateLimit())
@@ -204,6 +233,7 @@ namespace sm
                 resp.body.find("Cloudflare") != std::string::npos)
             {
                 setLastError("Cloudflare 5xx error", resp.statusCode);
+                logBlockedResponse(resp);
                 return Status::Cloudflare;
             }
             setLastError("Server error: " + std::to_string(resp.statusCode), resp.statusCode);
@@ -300,6 +330,16 @@ namespace sm
             hlsStreamName_ = (cam.contains("streamName") && cam["streamName"].is_string())
                             ? cam["streamName"].get<std::string>()
                             : "";
+            // Dec 2026: /cam no longer carries cam.streamName (only an empty
+            // userStreamName + webRTCAppKey) — the player now gets it from
+            // /v2/broadcasts/{id}.  Without this every recording failed with
+            // "Missing stream name".
+            if (hlsStreamName_.empty() && userInner.contains("streamName") &&
+                userInner["streamName"].is_string())
+                hlsStreamName_ = userInner["streamName"].get<std::string>();
+            if (hlsStreamName_.empty() && modelId_ != 0 &&
+                (userInner.value("isLive", false) || statusLower == "public"))
+                hlsStreamName_ = fetchBroadcastStreamName();
 
             // Availability flags
             bool isCamAvailable = (cam.contains("isCamAvailable") && cam["isCamAvailable"].is_boolean())
@@ -345,6 +385,7 @@ namespace sm
         const auto url = "https://stripchat.com/api/front/users/user-ids/" +
                          HttpClient::urlEncode(currentUsername);
         const auto resp = getStripChatApi(http(), url, 30);
+        lastResolveStatus_ = resp.statusCode; // 0 = network failure; read by checkStatus()
 
         if (resp.isConnectionError())
         {
@@ -386,6 +427,38 @@ namespace sm
         }
     }
 
+    std::string StripChat::fetchBroadcastStreamName()
+    {
+        const std::string id = std::to_string(modelId_);
+        auto resp = getStripChatApi(http(),
+                                    "https://stripchat.com/api/front/v2/broadcasts/" + id, 15);
+        if (resp.ok())
+        {
+            try
+            {
+                auto j = nlohmann::json::parse(resp.body);
+                auto item = j.value("item", nlohmann::json::object());
+                if (item.value("isMobile", false))
+                    apiMobileHint_ = true;
+                std::string name = item.value("streamName", std::string{});
+                if (!name.empty())
+                    return name;
+            }
+            catch (const std::exception &e)
+            {
+                logger_->debug("broadcasts parse error: {}", e.what());
+            }
+        }
+        else
+        {
+            logger_->debug("broadcasts lookup HTTP {} — using model ID as stream name",
+                           resp.statusCode);
+        }
+        // The HLS stream name has always equalled the numeric model ID for
+        // regular public shows (edge-hls…/hls/<id>/master/<id>_auto.m3u8).
+        return id;
+    }
+
     std::string StripChat::getVideoUrl()
     {
         ensureMouflonInit();
@@ -417,9 +490,13 @@ namespace sm
         logger_->warn("CDN playlist unavailable with mouflon keys, trying unauthenticated fallback");
 
         std::string vr = isVr_ ? "_vr" : "";
-        std::string autoSuffix = isVr_ ? "" : "_auto";
+        // The VR master carries "_auto" exactly like the flat one does. Captured
+        // from the site's own VR player, which asks for
+        //   https://edge-hls.doppiocdn.media/hls/<id>_vr/master/<id>_vr_auto.m3u8
+        // Leaving it off here made every VR fallback 404.
+        std::string autoSuffix = "_auto";
 
-        static const std::vector<std::string> tlds = {"org", "com", "net", "live"};
+        static const std::vector<std::string> tlds = {"media", "org", "com", "net", "live"};
         for (const auto &tld : tlds)
         {
             std::string masterUrl = "https://edge-hls.doppiocdn." + tld +
@@ -438,10 +515,13 @@ namespace sm
         auto &mouflon = MouflonKeys::instance();
 
         std::string vr = isVr_ ? "_vr" : "";
-        std::string autoSuffix = isVr_ ? "" : "_auto";
+        // "_auto" for VR too — see the note on the fallback path above.
+        std::string autoSuffix = "_auto";
 
         // CDN hosts to try (Python shuffles these)
-        std::vector<std::string> cdnHosts = {"doppiocdn.org", "doppiocdn.com", "doppiocdn.net", "doppiocdn.live"};
+        // doppiocdn.media is what the site itself uses now (hlsPlaylist fields)
+        std::vector<std::string> cdnHosts = {"doppiocdn.media", "doppiocdn.org", "doppiocdn.com",
+                                             "doppiocdn.net", "doppiocdn.live"};
         {
             thread_local std::mt19937 rng(std::random_device{}());
             std::shuffle(cdnHosts.begin(), cdnHosts.end(), rng);
@@ -453,11 +533,16 @@ namespace sm
 
         for (int attempt = 0; attempt < maxAttempts; attempt++)
         {
+            if (stopRequested())
+                return "";
+
             HttpResponse result;
             std::string playlistUrl;
 
             for (const auto &host : cdnHosts)
             {
+                if (stopRequested())
+                    return "";
                 playlistUrl = "https://edge-hls." + host +
                               "/hls/" + hlsStreamName_ + vr +
                               "/master/" + hlsStreamName_ + vr + autoSuffix + ".m3u8";

@@ -54,6 +54,7 @@ namespace sh
         void setPath(const std::string &p); // set initial folder path
         void setSymlinks(bool v) { mkLinks_ = v; }
         void setAutoStart(bool v) { autoStart_ = v; }
+        void setAutoClose(bool v) { autoClose_ = v; } // exit when the batch finishes (used by --background)
 
         // CLI setters — all configurable options can be overridden
         void setThreads(int v) { threads_ = std::clamp(v, 1, 32); }

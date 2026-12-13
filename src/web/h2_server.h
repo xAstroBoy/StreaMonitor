@@ -252,13 +252,14 @@ namespace sm
         // SSL I/O helpers
         static bool sslWriteAll(SSL *ssl, const uint8_t *data, size_t len);
         static bool sslWriteAll(SSL *ssl, const std::string &data);
-        static std::string sslReadLine(SSL *ssl);
+        bool waitReadable(sm_socket_t fd);
+        std::string sslReadLine(SSL *ssl);
         static bool sslReadN(SSL *ssl, std::string &out, size_t n);
 
         // Plain socket I/O helpers (for HTTP without TLS)
         static bool plainWriteAll(sm_socket_t fd, const uint8_t *data, size_t len);
         static bool plainWriteAll(sm_socket_t fd, const std::string &data);
-        static std::string plainReadLine(sm_socket_t fd);
+        std::string plainReadLine(sm_socket_t fd);
         static bool plainReadN(sm_socket_t fd, std::string &out, size_t n);
     };
 

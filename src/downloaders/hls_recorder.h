@@ -13,6 +13,7 @@
 #include <spdlog/spdlog.h>
 #include <string>
 #include <functional>
+#include <future>
 #include <memory>
 #include <atomic>
 #include <mutex>
@@ -145,8 +146,9 @@ namespace sm
         // Records HLS stream to file. Blocks until cancelled or error.
         // masterUrl: optional master playlist URL for orientation monitoring.
         //   If set, the SegmentFeeder periodically re-fetches the master
-        //   m3u8 and detects portrait↔landscape changes from RESOLUTION=
-        //   tags BEFORE the video data changes (2-4s early detection).
+        //   m3u8 and tracks portrait/landscape from RESOLUTION= tags.  When
+        //   it disagrees with the stream being recorded, the input is
+        //   reopened so the resolution change callback can split the file.
         RecordingResult record(const std::string &hlsUrl,
                                const std::string &outputPath,
                                CancellationToken &cancel,
@@ -194,6 +196,21 @@ namespace sm
         using StatusCheckCallback = std::function<Status()>;
         void setStatusCheckCallback(StatusCheckCallback cb) { statusCheckCb_ = std::move(cb); }
 
+        // ── Fresh master URL provider (orientation monitoring) ──────
+        // For sites whose master URL is single-use (CB: the token is
+        // burned by the first fetch → "403 session_duplicated"), the
+        // feeder asks this for a newly-tokenized master on every
+        // orientation check instead of re-fetching the stale one.
+        // Returning "" skips that check.
+        // Set for every site: it is the fallback when the stored master
+        // stops working; singleUse (CB) makes it the only source.
+        using MasterUrlProvider = std::function<std::string()>;
+        void setMasterUrlProvider(MasterUrlProvider cb, bool singleUse = false)
+        {
+            masterUrlProvider_ = std::move(cb);
+            masterSingleUse_ = singleUse;
+        }
+
         // ── Logger (optional — defaults to global spdlog) ───────────
         void setLogger(std::shared_ptr<spdlog::logger> lg) { log_ = std::move(lg); }
 
@@ -210,6 +227,8 @@ namespace sm
         PauseResumeCallback pauseResumeCb_;
         ResolutionChangeCallback resChangeCb_;
         StatusCheckCallback statusCheckCb_;
+        MasterUrlProvider masterUrlProvider_;
+        bool masterSingleUse_ = false;
         mutable std::mutex statsMutex_;
         RecordingStats stats_;
 
@@ -437,15 +456,28 @@ namespace sm
             // ── Master playlist monitoring (orientation detection) ──
             // When masterUrl is set, the feeder periodically re-fetches
             // the master m3u8 and parses RESOLUTION= tags from all
-            // variants.  If any variant's orientation flips (portrait ↔
-            // landscape), the orientation callback fires IMMEDIATELY —
-            // before FFmpeg even sees the new segment data.
+            // variants.  The result is published in masterOrientation;
+            // the recorder compares it against the actual stream and
+            // reopens the input when they disagree (phone ↔ PC switch).
             std::string masterUrl;
+            MasterUrlProvider masterUrlProvider; // fresh master from the site plugin
+            bool masterSingleUse = false;        // CB: never re-fetch the stored master
+            int masterFailures = 0;              // consecutive failed checks of the stored master
+            static constexpr int kMasterFailuresBeforeProvider = 2;
+            int masterProviderSkip = 0;               // provider runs every 3rd poll (~15s)
+            std::future<std::string> freshMasterFuture; // async provider call in flight
             PlaylistDecoder masterDecoder; // mouflon decoder for master
-            ResolutionChangeCallback orientationCb;
-            bool lastOrientationPortrait = false;
-            bool orientationInitialized = false;
+            // -1 = unknown / variants disagree, 0 = landscape, 1 = portrait
+            std::atomic<int> masterOrientation{-1};
             static constexpr int kMasterPollInterval = 5; // seconds between master checks
+
+            // ── Format change (EXT-X-MAP switch) ──
+            // A new init segment means the broadcaster changed camera /
+            // encoder (e.g. phone ↔ PC).  The fMP4 demuxer ignores a second
+            // moov, so the feeder stops feeding at the boundary, sets this
+            // flag, and lets the recorder drain + reopen the input.
+            std::atomic<bool> formatChanged{false};
+            std::atomic<bool> detectFormatChanges{true};
 
             bool isStale(int stallSec = 30) const
             {
