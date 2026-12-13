@@ -10,7 +10,10 @@ serde_json.workspace = true
 clap.workspace = true
 image.workspace = true
 parking_lot.workspace = true
-eframe = "0.34"
+# Same backend/features as sm-gui: with the `glow` feature `App::on_exit`
+# takes the GL context, so the feature set must not depend on which other
+# workspace crates are built alongside.
+eframe = { version = "0.34", default-features = false, features = ["glow", "default_fonts"] }
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.52"

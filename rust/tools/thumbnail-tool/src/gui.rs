@@ -1151,7 +1151,7 @@ impl eframe::App for GuiApp {
         }
     }
 
-    fn on_exit(&mut self) {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.engine.shutdown();
     }
 }
