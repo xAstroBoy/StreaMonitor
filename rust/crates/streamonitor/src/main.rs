@@ -7,7 +7,7 @@
 //!
 //! Both modes serve the web dashboard when `web_enabled` is set.
 
-#![cfg_attr(windows, windows_subsystem = "windows")]
+#![cfg_attr(all(windows, feature = "gui"), windows_subsystem = "windows")]
 
 use futures::future::BoxFuture;
 use sm_app::cli::{self, WebHandle, WebStarter};
@@ -18,7 +18,8 @@ use tokio_util::sync::CancellationToken;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let cli_mode = args.iter().any(|a| a == "--cli" || a == "-c" || a == "--help" || a == "-h");
+    // Without the desktop app (server builds) every run is headless.
+    let cli_mode = !cfg!(feature = "gui") || args.iter().any(|a| a == "--cli" || a == "-c" || a == "--help" || a == "-h");
     if cli_mode {
         attach_console();
     }
@@ -43,6 +44,12 @@ fn main() {
 
 /// Desktop mode: same bootstrap as the CLI, then the egui window on the
 /// main thread while the monitor and web server run on the runtime.
+#[cfg(not(feature = "gui"))]
+fn run_gui(_rt: &tokio::runtime::Runtime, _args: &[String]) -> i32 {
+    unreachable!("built without the desktop app")
+}
+
+#[cfg(feature = "gui")]
 fn run_gui(rt: &tokio::runtime::Runtime, args: &[String]) -> i32 {
     sm_app::crash::install_crash_handler("crashes");
     cli::chdir_to_exe_dir();
@@ -112,11 +119,13 @@ fn run_gui(rt: &tokio::runtime::Runtime, args: &[String]) -> i32 {
 
 /// Site preview images through the app's own HTTP stack (proxy, browser
 /// fingerprint), instead of the GUI's plain client.
+#[cfg(feature = "gui")]
 struct NetImages {
     http: sm_net::HttpClient,
     rt: tokio::runtime::Handle,
 }
 
+#[cfg(feature = "gui")]
 impl sm_gui::ImageFetcher for NetImages {
     fn fetch(&self, url: &str) -> anyhow::Result<Vec<u8>> {
         let resp = self.rt.block_on(self.http.get(url, 15));
@@ -193,12 +202,8 @@ fn attach_console() {
     }
 }
 
+#[cfg(feature = "gui")]
 fn message_box(text: &str) {
     tracing::error!("{text}");
-    let _ = rfd_message(text);
-}
-
-fn rfd_message(text: &str) -> Option<()> {
     sm_gui::show_error_dialog("StreaMonitor", text);
-    Some(())
 }

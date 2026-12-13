@@ -13,12 +13,17 @@ sm-core.workspace = true
 sm-net.workspace = true
 sm-app.workspace = true
 sm-web.workspace = true
-sm-gui = { path = "../sm-gui" }
+sm-gui = { path = "../sm-gui", optional = true }
 tokio.workspace = true
 tokio-util.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
 futures.workspace = true
+
+[features]
+# Desktop app. Off for servers/Docker: the binary then always runs headless.
+default = ["gui"]
+gui = ["dep:sm-gui"]
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_System_Console"] }

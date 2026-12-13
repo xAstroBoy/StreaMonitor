@@ -602,6 +602,13 @@ impl Console {
 /// Work from the executable's folder: config files are relative to it, and
 /// a start from the Windows "Run" key begins in System32.
 pub fn chdir_to_exe_dir() {
+    // Containers/services keep their data elsewhere: work in the config dir.
+    if let Some(dir) = std::env::var_os("STRMNTR_CONFIG_DIR").filter(|d| !d.is_empty()) {
+        let _ = std::fs::create_dir_all(&dir);
+        if std::env::set_current_dir(&dir).is_ok() {
+            return;
+        }
+    }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             let _ = std::env::set_current_dir(dir);

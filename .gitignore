@@ -1,77 +1,25 @@
 # ── Build ──
-build/
-build_*/
-cmake-build-*/
-out/
-dist/
+target/
+target-*/
+**/node_modules/
 *.zip
 *.tar.gz
-
-# ── vcpkg ──
-vcpkg_installed/
 
 # ── IDE / Editor ──
 .idea/
 .vscode/
-*.user
-*.suo
-*.ncb
-*.sdf
-*.opensdf
-*.VC.db
-*.VC.opendb
 .cache/
-compile_commands.json
 
-# ── Compiled objects ──
-*.exe
-*.dll
-*.so
-*.dylib
-*.a
-*.lib
-*.pdb
-*.ilk
-*.exp
-*.obj
-*.o
-
-# ── Logs ──
+# ── Runtime data (never commit) ──
 *.log
-build_log.txt
-
-# ── Secrets ──
 .env
-
-# ── User / runtime config ──
-app_config.json
-config.json
-stripchat_mouflon_keys.json
-imgui_layout.ini
-
-# ── Downloads / data ──
 downloads/
-
-# ── Runtime generated ──
 crashes/
-ssl/
-*.pem
-*.dmp
-
-# ── OS junk ──
-.DS_Store
-Thumbs.db
-desktop.ini
-
-# ── Python ──
-__pycache__/
-*.pyc
-
-# ── Temp ──
-*.tmp
-*.temp
-*~
-
-# ── Node (web-dashboard) ──
-web-dashboard/node_modules/
-web-dashboard/.next/
+config/
+app_config.json*
+config.json*
+gui_prefs.json
+stripchat_mouflon_keys.json
+sm_cert.pem
+sm_key.pem
+Hars/

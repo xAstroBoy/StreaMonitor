@@ -1,0 +1,16 @@
+services:
+  streamonitor:
+    build: .
+    image: streamonitor:latest
+    container_name: streamonitor
+    restart: unless-stopped
+    stdin_open: true   # `docker attach streamonitor` for the console
+    tty: true
+    ports:
+      - "5000:5000"
+    env_file:
+      - path: .env
+        required: false
+    volumes:
+      - ./config:/config
+      - ./downloads:/downloads
