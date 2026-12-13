@@ -25,3 +25,5 @@ font8x8 = "0.3"
 
 [dev-dependencies]
 tempfile = "3"
+# examples/record_site.rs: live check through a real site plugin
+sm-sites = { path = "../sm-sites" }

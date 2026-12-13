@@ -156,7 +156,9 @@ impl Scenario {
         Self {
             playlists: HashMap::new(),
             pace: Duration::from_millis(pace_ms),
-            window: 6,
+            // 2.5 s of playlist at the usual 4x pace: a poll delayed by a
+            // busy machine must not miss segments
+            window: 10,
             initial: 3,
             pause: None,
             missing: Vec::new(),

@@ -472,6 +472,17 @@ async fn run_part(
     if let Some(task) = outage.and_then(|o| o.task) {
         task.abort();
     }
+    // Stopped by the user: what is already downloaded still belongs in
+    // the file (a slow muxer may be a few segments behind).
+    if let (PartEnd::Cancelled, Some(f)) = (&end, feeder.as_mut()) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while let Ok(bytes) = f.rx.try_recv() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() || !session.write(&bytes, left).await {
+                break;
+            }
+        }
+    }
 
     // Close the file: end of input lets FFmpeg write index + duration.
     let grace = Duration::from_secs(cfg.ffmpeg.graceful_quit_timeout_sec.max(3) as u64);

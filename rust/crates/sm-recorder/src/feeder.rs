@@ -208,7 +208,7 @@ const AUDIO_TRACK_ID: u32 = 2;
 
 /// CPA / Mouflon advert playlist: served when the playlist keys expired.
 pub fn is_cpa_advert(body: &str) -> bool {
-    body.contains("#EXT-X-MOUFLON-ADVERT") || body.contains("/cpa/v")
+    sm_net::is_cpa_advert(body)
 }
 
 /// `https://media-hls.doppiocdn.X/b-hls-NN/path` -> `https://b-hls-NN.doppiocdn.live/hls/path`
