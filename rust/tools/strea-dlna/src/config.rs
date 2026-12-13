@@ -112,6 +112,16 @@ pub struct Config {
     /// Folder roles chosen by hand (normalised path -> role). Folders without
     /// an entry are classified automatically, see [`crate::roles`].
     pub roles: BTreeMap<String, Role>,
+    /// Password for the web admin page (`/`, `/admin/*`, `/api/status`),
+    /// user name `admin`. Empty: the admin page only answers on this PC.
+    pub admin_password: String,
+    /// Secret that authorises `/favorite` and `/delete` from any device
+    /// (`?token=...`). Empty: no token access.
+    pub action_token: String,
+    /// Let a device that has browsed this server recently (a real DLNA
+    /// player, e.g. the headset) call `/favorite` and `/delete` without a
+    /// token. Other machines on the network are refused.
+    pub trust_browsing_clients: bool,
 }
 
 /// Top level of the browse tree.
@@ -186,6 +196,9 @@ impl Default for Config {
             emoji: true,
             titles: TitleStyle::Friendly,
             roles: BTreeMap::new(),
+            admin_password: String::new(),
+            action_token: String::new(),
+            trust_browsing_clients: true,
         }
     }
 }

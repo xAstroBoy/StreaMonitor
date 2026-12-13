@@ -441,7 +441,15 @@ async fn growing_file_is_followed_until_the_writer_stops() {
     tokio::time::sleep(Duration::from_millis(1500)).await;
     let r = get(url).await;
     assert_eq!(r.header("content-length"), Some(expected.len().to_string().as_str()));
-    let x = didl(&browse(&s.base, &dir_id, "BrowseDirectChildren", 0, 0).await);
+    // the folder is refreshed asynchronously (watcher / live poll): wait for it
+    let mut x = String::new();
+    for _ in 0..30 {
+        x = didl(&browse(&s.base, &dir_id, "BrowseDirectChildren", 0, 0).await);
+        if x.contains("recording.ts</res>") && !x.contains("LIVE") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
     assert!(x.contains("recording.ts</res>") && !x.contains("LIVE"), "{x}");
     assert!(s.engine.library.update_id() > during, "players are told when a recording ends");
     let x = didl(&browse(&s.base, "!live", "BrowseDirectChildren", 0, 0).await);

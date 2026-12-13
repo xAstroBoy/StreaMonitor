@@ -76,12 +76,20 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .route("/media/{id}/{name}", get(media_named).head(media_named))
         .route("/thumb/{id}", get(thumb).head(thumb))
         // Called by the headset mod when a video is favorited / deleted in the player.
-        .route("/favorite/{id}", get(favorite))
-        .route("/delete/{id}", get(delete))
-        .route("/", get(admin))
-        .route("/admin/add", post(admin_add))
-        .route("/admin/remove", post(admin_remove))
-        .route("/api/status", get(api_status))
+        .merge(
+            Router::new()
+                .route("/favorite/{id}", get(favorite))
+                .route("/delete/{id}", get(delete))
+                .layer(axum::middleware::from_fn_with_state(engine.clone(), guard_actions)),
+        )
+        .merge(
+            Router::new()
+                .route("/", get(admin))
+                .route("/admin/add", post(admin_add))
+                .route("/admin/remove", post(admin_remove))
+                .route("/api/status", get(api_status))
+                .layer(axum::middleware::from_fn_with_state(engine.clone(), guard_admin)),
+        )
         .layer(axum::middleware::from_fn_with_state(engine.clone(), request_log))
         .with_state(engine)
 }
@@ -95,6 +103,61 @@ pub async fn serve(engine: Arc<Engine>, listener: tokio::net::TcpListener) -> st
         let _ = socket2::SockRef::from(&*tcp).set_keepalive(true);
     });
     axum::serve(listener, router(engine).into_make_service_with_connect_info::<SocketAddr>()).await
+}
+
+// ── access control ──────────────────────────────────────────────────────────
+
+/// Constant-time comparison, so the secret cannot be guessed byte by byte
+/// from response timings.
+fn secret_eq(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// `Authorization: Basic` with user `admin` and the configured password.
+fn basic_auth_ok(headers: &HeaderMap, password: &str) -> bool {
+    use base64::Engine as _;
+    let Some(v) = headers.get(axum::http::header::AUTHORIZATION).and_then(|v| v.to_str().ok()) else { return false };
+    let Some(b64) = v.strip_prefix("Basic ").or_else(|| v.strip_prefix("basic ")) else { return false };
+    let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(b64.trim()) else { return false };
+    let Ok(raw) = String::from_utf8(raw) else { return false };
+    let Some((user, pass)) = raw.split_once(':') else { return false };
+    user == "admin" && secret_eq(pass, password)
+}
+
+/// Admin page: this PC always; elsewhere only with the admin password.
+async fn guard_admin(State(engine): St, ConnectInfo(peer): ConnectInfo<SocketAddr>, req: Request, next: Next) -> Response {
+    if peer.ip().is_loopback() {
+        return next.run(req).await;
+    }
+    let password = engine.config().admin_password;
+    if password.is_empty() {
+        engine.hub.warn(format!("admin page refused for {} (no admin_password set; it only answers on this PC)", peer.ip()));
+        return text(StatusCode::FORBIDDEN, "The admin page is only available on this PC. Set admin_password to allow it from the network.");
+    }
+    if basic_auth_ok(req.headers(), &password) {
+        return next.run(req).await;
+    }
+    (StatusCode::UNAUTHORIZED, [(axum::http::header::WWW_AUTHENTICATE, "Basic realm=\"StreaDLNA\", charset=\"UTF-8\"")], "Login required").into_response()
+}
+
+/// `/favorite` and `/delete`: this PC, a valid `?token=`, or a device that is
+/// actually using this server as a DLNA player.
+async fn guard_actions(
+    State(engine): St,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Query(q): Query<HashMap<String, String>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let ip = peer.ip();
+    let cfg = engine.config();
+    let token_ok = !cfg.action_token.is_empty() && q.get("token").is_some_and(|t| secret_eq(t, &cfg.action_token));
+    let player_ok = cfg.trust_browsing_clients && engine.hub.browsed_recently(ip);
+    if ip.is_loopback() || token_ok || player_ok {
+        return next.run(req).await;
+    }
+    engine.hub.warn(format!("{} {} refused for {ip}: not a known player and no valid token", req.method(), req.uri().path()));
+    text(StatusCode::FORBIDDEN, "Not allowed from this device.")
 }
 
 /// Every request is published with its latency (time to response headers).
@@ -639,5 +702,22 @@ mod tests {
         assert_eq!(favorite_base_name(r"F:\StripChat\Model\rec.mkv"), "Model - rec.mkv");
         assert_eq!(favorite_base_name("rec.mkv"), "rec.mkv");
         assert_eq!(favorite_numbered("Model - rec.mkv", 2), "Model - rec (2).mkv");
+    }
+
+    #[test]
+    fn admin_basic_auth() {
+        use base64::Engine as _;
+        let hdr = |s: &str| {
+            let mut h = HeaderMap::new();
+            let v = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(s));
+            h.insert(axum::http::header::AUTHORIZATION, v.parse().unwrap());
+            h
+        };
+        assert!(basic_auth_ok(&hdr("admin:s3cret"), "s3cret"));
+        assert!(!basic_auth_ok(&hdr("admin:wrong"), "s3cret"));
+        assert!(!basic_auth_ok(&hdr("other:s3cret"), "s3cret"));
+        assert!(!basic_auth_ok(&hdr("admin:s3cre"), "s3cret"));
+        assert!(!basic_auth_ok(&HeaderMap::new(), "s3cret"));
+        assert!(secret_eq("abc", "abc") && !secret_eq("abc", "abd") && !secret_eq("abc", "ab"));
     }
 }

@@ -480,6 +480,12 @@ impl Hub {
         self.streams.iter().any(|e| !e.value().is_finished() && e.value().path == path)
     }
 
+    /// This address has browsed the ContentDirectory recently (clients are
+    /// forgotten after 30 minutes of silence).
+    pub fn browsed_recently(&self, ip: IpAddr) -> bool {
+        self.clients.get(&ip).is_some_and(|c| c.last_soap.is_some())
+    }
+
     pub fn clients(&self) -> Vec<Client> {
         let mut v: Vec<_> = self.clients.iter().map(|e| e.value().clone()).collect();
         v.sort_by(|a, b| b.last_seen.cmp(&a.last_seen));
