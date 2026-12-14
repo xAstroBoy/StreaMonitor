@@ -6,7 +6,8 @@
 //! exclusively), and raises a flag. The program then exits at a moment of its
 //! choosing (not in the middle of a job) through [`restart_into_new`]: a small
 //! detached script waits for the process to end, moves the new build in place
-//! (keeping the old one as `.old`) and starts it again with the same arguments.
+//! (the old one is deleted; it is kept only to put back if the move fails) and
+//! starts it again with the same arguments.
 //!
 //! A `.new` that is already complete when the program starts is taken at once.
 
@@ -66,6 +67,10 @@ impl Watch {
     /// ready (e.g. `ctx.request_repaint()`), so a sleeping UI notices.
     pub fn start(wake: impl Fn() + Send + 'static) -> Watch {
         let w = Watch::default();
+        // a previous build left behind by an older swap script
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = std::fs::remove_file(with_suffix(&exe, ".old"));
+        }
         let Some(path) = new_build_path() else { return w };
         if is_complete(&path, SystemTime::now()) {
             w.ready.store(true, Ordering::Release);
@@ -96,7 +101,7 @@ fn quote(arg: &str) -> String {
 }
 
 /// The swap script: wait for `pid` to exit, move the new build in place
-/// (keeping the old one as `.old`; put it back if the move fails), relaunch
+/// (deleting the old one, or putting it back if the move fails), relaunch
 /// with `args`, delete itself. Gives up after about three minutes.
 pub fn swap_script(exe: &Path, pid: u32, args: &[String]) -> String {
     let dir = exe.parent().unwrap_or(Path::new("."));
@@ -122,7 +127,8 @@ pub fn swap_script(exe: &Path, pid: u32, args: &[String]) -> String {
         format!("if exist \"{old_s}\" del /f /q \"{old_s}\""),
         format!("move /y \"{exe_s}\" \"{old_s}\" >nul"),
         format!("move /y \"{new_s}\" \"{exe_s}\" >nul"),
-        format!("if errorlevel 1 (move /y \"{old_s}\" \"{exe_s}\" >nul)"),
+        // the old build is only a rollback for a failed move: never left behind
+        format!("if errorlevel 1 (move /y \"{old_s}\" \"{exe_s}\" >nul) else (del /f /q \"{old_s}\")"),
         format!("cd /d \"{dir_s}\""),
         format!("start \"\" /D \"{dir_s}\" \"{exe_s}\"{args_s}"),
         "goto done".to_owned(),
@@ -213,6 +219,7 @@ mod tests {
         assert!(s.starts_with("@echo off\r\nsetlocal EnableDelayedExpansion\r\nset PID=4242\r\n"));
         assert!(s.contains("move /y \"C:\\Apps\\SM\\StreaDLNA.exe\" \"C:\\Apps\\SM\\StreaDLNA.exe.old\" >nul\r\n"));
         assert!(s.contains("move /y \"C:\\Apps\\SM\\StreaDLNA.exe.new\" \"C:\\Apps\\SM\\StreaDLNA.exe\" >nul\r\n"));
+        assert!(s.contains("else (del /f /q \"C:\\Apps\\SM\\StreaDLNA.exe.old\")\r\n"), "no .old is left behind");
         assert!(s.contains("start \"\" /D \"C:\\Apps\\SM\" \"C:\\Apps\\SM\\StreaDLNA.exe\" \"--minimized\" \"50%%\"\r\n"));
         assert!(s.ends_with("del /f /q \"%~f0\"\r\n"));
     }

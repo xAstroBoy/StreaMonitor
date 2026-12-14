@@ -98,12 +98,10 @@ pub fn swap_script(exe: &Path, pid: u32) -> String {
         format!("if exist \"{old_s}\" del /f /q \"{old_s}\""),
         format!("move /y \"{exe_s}\" \"{old_s}\" >nul"),
         format!("move /y \"{new_s}\" \"{exe_s}\" >nul"),
-        format!("if errorlevel 1 (move /y \"{old_s}\" \"{exe_s}\" >nul)"),
-        format!("if exist \"{sh_new}\" ("),
-        format!("  if exist \"{sh_old}\" del /f /q \"{sh_old}\""),
-        format!("  if exist \"{sh_exe}\" move /y \"{sh_exe}\" \"{sh_old}\" >nul"),
-        format!("  move /y \"{sh_new}\" \"{sh_exe}\" >nul"),
-        ")".to_owned(),
+        // the old build is only a rollback for a failed move: never left behind
+        format!("if errorlevel 1 (move /y \"{old_s}\" \"{exe_s}\" >nul) else (del /f /q \"{old_s}\")"),
+        format!("if exist \"{sh_old}\" del /f /q \"{sh_old}\""),
+        format!("if exist \"{sh_new}\" move /y \"{sh_new}\" \"{sh_exe}\" >nul"),
         format!("cd /d \"{dir_s}\""),
         format!("start \"\" /D \"{dir_s}\" \"{exe_s}\""),
         "goto done".to_owned(),
@@ -204,7 +202,8 @@ mod tests {
         assert!(script.starts_with("@echo off\r\nsetlocal EnableDelayedExpansion\r\nset PID=4242\r\n"));
         assert!(script.contains("move /y \"C:\\Apps\\SM\\StreaMonitor.exe\" \"C:\\Apps\\SM\\StreaMonitor.exe.old\" >nul\r\n"));
         assert!(script.contains("move /y \"C:\\Apps\\SM\\StreaMonitor.exe.new\" \"C:\\Apps\\SM\\StreaMonitor.exe\" >nul\r\n"));
-        assert!(script.contains("if exist \"C:\\Apps\\SM\\StripHelper.exe.new\" (\r\n"));
+        assert!(script.contains("if exist \"C:\\Apps\\SM\\StripHelper.exe.new\" move /y \"C:\\Apps\\SM\\StripHelper.exe.new\" \"C:\\Apps\\SM\\StripHelper.exe\" >nul\r\n"));
+        assert!(script.contains("else (del /f /q \"C:\\Apps\\SM\\StreaMonitor.exe.old\")\r\n"), "no .old is left behind");
         assert!(script.contains("start \"\" /D \"C:\\Apps\\SM\" \"C:\\Apps\\SM\\StreaMonitor.exe\"\r\n"));
         assert!(script.ends_with("del /f /q \"%~f0\"\r\n"));
     }
