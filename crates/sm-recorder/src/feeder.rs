@@ -230,6 +230,20 @@ fn fix_segment_url(base: &str, uri: &str) -> String {
     rewrite_media_hls_url(&m3u8::inherit_query(base, &m3u8::resolve_url(base, uri)))
 }
 
+/// A warning when segments left the live window before they were fetched:
+/// the oldest segment in the playlist is past the one after `last_seq`.
+/// Nothing before the first fetch (`last_seq < 0`).
+fn rolled_off(kind: &str, last_seq: i64, segments: &[m3u8::Segment]) -> Option<String> {
+    if last_seq < 0 {
+        return None;
+    }
+    let lowest = segments.iter().filter(|s| !s.is_map).map(|s| s.seq).min()?;
+    let missed = lowest - (last_seq + 1);
+    (missed > 0).then(|| {
+        format!("feeder: {missed} {kind} segment(s) rolled off the live window before they were fetched (last={last_seq}, playlist now starts at {lowest})")
+    })
+}
+
 struct Ctx {
     cfg: FeederConfig,
     shared: Arc<FeedShared>,
@@ -662,6 +676,9 @@ async fn run(ctx: &Ctx, mut st: LoopState) -> FeedEnd {
         let mut seg_map = String::new();
         let mut boundary = false;
         let mut switched: Option<Vec<fmp4::TrackInfo>> = None;
+        if let Some(msg) = rolled_off("video", st.last_seq, &playlist.segments) {
+            ctx.log(tracing::Level::WARN, msg);
+        }
         for seg in &playlist.segments {
             if seg.is_map {
                 seg_map = fix_segment_url(&url, &seg.uri);
@@ -710,7 +727,11 @@ async fn run(ctx: &Ctx, mut st: LoopState) -> FeedEnd {
         if let Some(a_url) = &st.audio_url {
             let ar = ctx.get(a_url, 10).await;
             if ar.ok() && !ar.body.is_empty() {
-                for seg in m3u8::parse_media(&ctx.decode(ar.text()), a_url).segments {
+                let segs = m3u8::parse_media(&ctx.decode(ar.text()), a_url).segments;
+                if let Some(msg) = rolled_off("audio", st.audio_last_seq, &segs) {
+                    ctx.log(tracing::Level::WARN, msg);
+                }
+                for seg in segs {
                     if !seg.is_map && seg.seq > st.audio_last_seq {
                         new_audio.push((fix_segment_url(a_url, &seg.uri), seg.seq));
                     }
@@ -753,11 +774,16 @@ async fn run(ctx: &Ctx, mut st: LoopState) -> FeedEnd {
                 st.last_seq = *seq;
             }
             if let Some((seg_url, seq)) = new_audio.get(i) {
-                let r = ctx.get(seg_url, 15).await;
+                let mut r = ctx.get(seg_url, 15).await;
+                if !r.ok() && r.status != 404 && !ctx.stopped() {
+                    r = ctx.get(seg_url, 15).await; // one retry, as for video
+                }
                 if r.ok() && !r.body.is_empty() {
                     if let Delivered::Stopped = ctx.deliver(seg_url, r.body, true).await {
                         return FeedEnd::Stopped;
                     }
+                } else {
+                    ctx.log(tracing::Level::DEBUG, format!("feeder: audio seq={seq} failed (HTTP {}), skipped", r.status));
                 }
                 st.audio_last_seq = *seq;
             }
@@ -863,6 +889,19 @@ mod tests {
         for same in ["https://edge.example/b-hls-12/1.m3u8", "https://media-hls.doppiocdn.com/other/1.m3u8", "https://media-hls.doppiocdn.com/b-hls-1/"] {
             assert_eq!(rewrite_media_hls_url(same), same);
         }
+    }
+
+    #[test]
+    fn segments_that_rolled_off_are_reported() {
+        let seg = |seq, is_map| m3u8::Segment { uri: String::new(), seq, duration: 2.0, is_map };
+        let window = [seg(0, true), seg(10, false), seg(11, false), seg(12, false)];
+        assert_eq!(rolled_off("audio", -1, &window), None, "nothing before the first fetch");
+        assert_eq!(rolled_off("audio", 9, &window), None, "next segment still listed");
+        assert_eq!(rolled_off("audio", 11, &window), None);
+        assert_eq!(rolled_off("audio", 20, &window), None, "a restarted sequence is not a loss");
+        let msg = rolled_off("video", 6, &window).expect("7, 8 and 9 were missed");
+        assert!(msg.contains("3 video segment(s)") && msg.contains("last=6") && msg.contains("starts at 10"), "{msg}");
+        assert_eq!(rolled_off("video", 6, &[seg(0, true)]), None, "empty playlist");
     }
 
     #[test]
