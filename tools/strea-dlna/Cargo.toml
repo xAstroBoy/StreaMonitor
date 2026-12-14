@@ -35,7 +35,8 @@ sm-update = { path = "../../crates/sm-update" }
 md-5 = "0.10"
 sha1 = "0.10"
 base64 = "0.22"
-ureq = { version = "2", default-features = false, features = ["json"] }
+# cluster peers (plain HTTP) and movie posters (HTTPS)
+ureq = { version = "2", default-features = false, features = ["json", "tls"] }
 notify = "8"
 # Frame thumbnails, decoded in-process.
 sm-decode = { path = "../../crates/sm-decode" }

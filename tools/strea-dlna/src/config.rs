@@ -139,6 +139,9 @@ pub struct Config {
     /// Turn off for players that cannot draw them.
     pub emoji: bool,
     pub titles: TitleStyle,
+    /// Videos without a picture of their own show the poster of their movie
+    /// or show, looked up online by title (IMDb suggestions) and cached.
+    pub posters_online: bool,
     /// Folder roles chosen by hand (normalised path -> role). Folders without
     /// an entry are classified automatically, see [`crate::roles`].
     pub roles: BTreeMap<String, Role>,
@@ -234,6 +237,7 @@ impl Default for Config {
             layout: Layout::Folders,
             emoji: true,
             titles: TitleStyle::Friendly,
+            posters_online: false,
             roles: BTreeMap::new(),
             admin_password: String::new(),
             action_token: String::new(),
@@ -291,8 +295,9 @@ pub const DEFAULT_SERVERS: [(&str, u16, Layout); 2] = [("StreaMonitor", 8200, La
 /// `roots.<name>.txt`, taken over when present.
 pub fn new_profile(name: &str, port: u16, layout: Layout, roots_file: Option<&str>) -> Config {
     let mut cfg = Config { name: name.to_string(), port, layout, ..Default::default() };
-    // only the recordings server follows StreaMonitor
+    // only the recordings server follows StreaMonitor; the movies one has posters
     cfg.streamonitor.enabled = layout == Layout::Curated;
+    cfg.posters_online = layout == Layout::Folders;
     if let Some(text) = roots_file {
         cfg.folders = folders_from_roots_file(text);
     }

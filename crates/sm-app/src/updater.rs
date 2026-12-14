@@ -196,6 +196,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    // Windows paths: elsewhere `parent()` of "C:\Apps\SM\..." is empty.
+    #[cfg(windows)]
     #[test]
     fn script_swaps_and_relaunches() {
         let script = swap_script(Path::new(r"C:\Apps\SM\StreaMonitor.exe"), 4242);

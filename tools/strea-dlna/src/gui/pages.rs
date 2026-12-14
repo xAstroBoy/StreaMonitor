@@ -870,6 +870,9 @@ impl App {
                 row(ui, "Symbols in section names", "Turn off if a player shows boxes instead of the symbols.", |ui| {
                     t::toggle(ui, &mut d.cfg.emoji);
                 });
+                row(ui, "Movie and show posters", "Videos without a picture get their poster, looked up online by title (only the title is sent) and kept on disk.", |ui| {
+                    t::toggle(ui, &mut d.cfg.posters_online);
+                });
             });
             group(ui, "Streaming", &mut |ui| {
                 row(ui, "Flag a stream as stalled after", "No progress for this long turns the stream red.", |ui| {

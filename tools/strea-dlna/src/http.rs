@@ -568,10 +568,14 @@ async fn serve_media(engine: Arc<Engine>, peer: SocketAddr, method: Method, id: 
 async fn thumb(State(engine): St, method: Method, Path(id): Path<String>) -> Response {
     let Some(path) = engine.library.resolve_media(&id) else { return not_found() };
     let e2 = engine.clone();
+    let roots: Option<Vec<std::path::PathBuf>> = {
+        let cfg = engine.config();
+        cfg.posters_online.then(|| cfg.folders.iter().filter(|f| f.enabled).map(|f| f.path.clone()).collect())
+    };
     let img = tokio::task::spawn_blocking(move || {
         let f = library::stat_entry(&path)?;
         let live = e2.library.live.is_live(&f.real);
-        e2.thumbs.cover(&e2.library, &f, live)
+        e2.thumbs.cover(&e2.library, &f, live, roots.as_deref())
     })
     .await;
     let Ok(Some(img)) = img else { return not_found() };

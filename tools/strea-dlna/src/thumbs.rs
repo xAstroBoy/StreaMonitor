@@ -14,6 +14,7 @@ use crate::config::{app_data_dir, norm};
 use crate::didl::{dir_name, file_stem};
 use crate::library::{ticks, FileEntry, Library};
 use crate::mkv_meta;
+use crate::poster::{self, Posters};
 
 const SIDECAR_NAMES: [&str; 7] = ["poster", "folder", "cover", "thumb", "movie", "fanart", "default"];
 const IMG_EXT: [&str; 4] = [".jpg", ".jpeg", ".png", ".webp"];
@@ -26,11 +27,13 @@ pub struct Thumbs {
     /// Concurrent frame grabs.
     gate: (Mutex<usize>, Condvar),
     dir: PathBuf,
+    posters: Posters,
 }
 
 impl Default for Thumbs {
     fn default() -> Self {
-        Thumbs { cache: DashMap::new(), gate: (Mutex::new(2), Condvar::new()), dir: app_data_dir().join("thumbs") }
+        let data = app_data_dir();
+        Thumbs { cache: DashMap::new(), gate: (Mutex::new(2), Condvar::new()), dir: data.join("thumbs"), posters: Posters::new(data.join("posters")) }
     }
 }
 
@@ -71,9 +74,12 @@ fn hash(s: &str) -> String {
 }
 
 impl Thumbs {
-    pub fn cover(&self, lib: &Library, f: &FileEntry, live: bool) -> Option<Image> {
+    /// The picture of `f`: its embedded cover, a picture next to it, the
+    /// movie or show poster when `poster_roots` (the shared folders) is given,
+    /// else a frame of the video.
+    pub fn cover(&self, lib: &Library, f: &FileEntry, live: bool, poster_roots: Option<&[PathBuf]>) -> Option<Image> {
         let stamp = cache_ticks(f.mtime, live);
-        let key = norm(&f.real);
+        let key = format!("{}|{}", norm(&f.real), poster_roots.is_some());
         if let Some(e) = self.cache.get(&key) {
             if e.0 == stamp {
                 return e.1.clone();
@@ -86,9 +92,17 @@ impl Thumbs {
             }
             let mut reader = mkv_meta::file_ranges(&f.real, Some(Instant::now() + Duration::from_secs(8)));
             let b = mkv_meta::read_cover(&mut reader, &info).ok()??;
-            b.starts_with(&[0xFF, 0xD8]).then_some(b)
+            (b.starts_with(&[0xFF, 0xD8]) || b.starts_with(&[0x89, b'P', b'N', b'G'])).then_some(b)
         };
-        let bytes = embedded().or_else(|| sidecar(&f.path)).or_else(|| self.frame_grab(&f.real, frame_seek(info.duration_sec), stamp));
+        let poster = || {
+            let path = Path::new(&f.path);
+            let root = poster_roots?.iter().filter(|r| path.starts_with(r)).max_by_key(|r| r.components().count())?;
+            self.posters.get(&poster::query_for(root, path)?)
+        };
+        let bytes = embedded()
+            .or_else(|| sidecar(&f.path))
+            .or_else(|| if live { None } else { poster() })
+            .or_else(|| self.frame_grab(&f.real, frame_seek(info.duration_sec), stamp));
         let img = bytes.map(Arc::new);
         // A missing thumbnail of a live file is retried (the first frames may not be on disk yet).
         if img.is_some() || !live {

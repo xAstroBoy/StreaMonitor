@@ -32,6 +32,7 @@ pub mod live;
 pub mod metrics;
 pub mod mkv_live;
 pub mod mkv_meta;
+pub mod poster;
 pub mod roles;
 pub mod ssdp;
 pub mod stream;

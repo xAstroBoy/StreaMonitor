@@ -205,6 +205,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    // Windows paths: elsewhere `parent()` of "C:\Apps\SM\..." is empty.
+    #[cfg(windows)]
     #[test]
     fn script_swaps_and_relaunches_with_the_arguments() {
         let s = swap_script(Path::new(r"C:\Apps\SM\StreaDLNA.exe"), 4242, &["--minimized".into(), "50%".into()]);
