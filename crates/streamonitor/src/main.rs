@@ -306,6 +306,37 @@ mod session_end {
             }
         });
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, SendMessageW};
+
+        /// Windows delivers the session-end pair to top-level windows; the
+        /// hidden window must accept the query and run the hook on the end.
+        #[test]
+        fn session_end_runs_the_shutdown_hook() {
+            let ran = Arc::new(AtomicBool::new(false));
+            let r = ran.clone();
+            watch(Box::new(move || r.store(true, Ordering::SeqCst)));
+            let class = wide("StreaMonitorSessionEnd");
+            let mut hwnd = std::ptr::null_mut();
+            for _ in 0..100 {
+                hwnd = unsafe { FindWindowW(class.as_ptr(), std::ptr::null()) };
+                if !hwnd.is_null() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            assert!(!hwnd.is_null(), "session-end window was not created");
+            assert_eq!(unsafe { SendMessageW(hwnd, WM_QUERYENDSESSION, 0, 0) }, 1, "logoff must be allowed");
+            assert!(!ran.load(Ordering::SeqCst), "query alone must not shut down");
+            unsafe { SendMessageW(hwnd, WM_ENDSESSION, 1, 0) };
+            assert!(ran.load(Ordering::SeqCst), "session end must finalise recordings");
+        }
+    }
 }
 
 #[cfg(feature = "gui")]

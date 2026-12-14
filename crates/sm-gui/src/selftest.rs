@@ -440,6 +440,8 @@ fn bulk_steps() -> Step {
                     per(&|b| format!("set_use_proxy({}, {}, true)", b.username, b.site_slug))
                 } else if label == "Use direct connection" {
                     per(&|b| format!("set_use_proxy({}, {}, false)", b.username, b.site_slug))
+                } else if label.starts_with("Move ") && label.ends_with(" to unprocessed") {
+                    per(&|b| format!("move_to_unprocessed(Some({}), Some({}))", b.username, b.site_slug))
                 } else {
                     vec![]
                 };

@@ -705,7 +705,7 @@ fn custom_config() -> AppConfig {
         thumbnail_width: 1920,
         thumbnail_columns: 5,
         thumbnail_rows: 6,
-        video_decoder: "cpu".into(),
+        video_decoder: "gpu".into(),
         site_options,
         site_vr_defaults,
         site_min_request_interval_ms,
