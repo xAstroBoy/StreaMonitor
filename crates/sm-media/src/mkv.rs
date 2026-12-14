@@ -932,6 +932,44 @@ mod tests {
         }
     }
 
+    /// A process killed mid-recording: the writer never finalises (no Drop),
+    /// the tail is torn mid-cluster. Startup repair must leave a finished,
+    /// readable file with monotonic timestamps.
+    #[test]
+    fn killed_recording_is_repaired() {
+        let dir = std::env::temp_dir().join(format!("smm-kill-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("killed.mkv");
+        let opts = MkvOptions { title: Some("alice [SC] 2026-12-14".into()), date_utc_unix_ns: Some(1_765_746_333_000_000_000), ..Default::default() };
+        let mut w = MkvWriter::create(&p, &tracks(), opts).unwrap();
+        write_frames(&mut w, 0, 300);
+        w.flush().unwrap();
+        std::mem::forget(w); // simulated kill: no finalize
+        let len = std::fs::metadata(&p).unwrap().len();
+        let f = OpenOptions::new().write(true).open(&p).unwrap();
+        f.set_len(len - 1500).unwrap();
+        drop(f);
+
+        assert!(is_unfinished(&p), "killed file must be detected");
+        let info = repair(&p).unwrap();
+        assert!(info.clusters > 0);
+        assert!(!is_unfinished(&p), "repaired file must be finished");
+
+        let mut r = MkvReader::open(File::open(&p).unwrap()).unwrap();
+        assert_eq!(r.tracks().len(), 2);
+        let (mut last, mut n) = (-1i64, 0);
+        while let Some(pk) = r.next_packet().unwrap() {
+            if pk.track == 1 {
+                assert!(pk.pts > last);
+                last = pk.pts;
+            }
+            n += 1;
+        }
+        assert!(n > 300, "most of the recording survives: {n}");
+        assert!(r.duration_ns().unwrap() > 6_000_000_000);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn write_finish_read_back() {
         let dir = std::env::temp_dir().join(format!("smm-{}", std::process::id()));
