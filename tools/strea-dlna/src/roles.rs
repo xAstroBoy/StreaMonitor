@@ -28,13 +28,51 @@ pub struct SorterDirs {
     pub mobile: Option<PathBuf>,
     pub vr: Option<PathBuf>,
     pub normal: Option<PathBuf>,
+    /// Sorter's model aliases (its `config.json`): lowercase alias → the
+    /// model's main name. Every name of a model lists under the main one.
+    pub aliases: Vec<(String, String)>,
+}
+
+/// `"Aliases": { "Main": ["alias", ...] }` of Sorter's `config.json`.
+pub fn parse_aliases(text: &str) -> Vec<(String, String)> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(text.strip_prefix('\u{feff}').unwrap_or(text)) else { return Vec::new() };
+    let mut out = Vec::new();
+    if let Some(map) = v.get("Aliases").and_then(|a| a.as_object()) {
+        for (main, list) in map {
+            let main = main.trim();
+            if main.is_empty() {
+                continue;
+            }
+            for a in list.as_array().into_iter().flatten().filter_map(|a| a.as_str()) {
+                let a = a.trim().to_lowercase();
+                if !a.is_empty() && a != main.to_lowercase() {
+                    out.push((a, main.to_owned()));
+                }
+            }
+        }
+    }
+    out
 }
 
 impl SorterDirs {
+    /// The main name of a model, when `name` is one of its aliases.
+    pub fn main_name(&self, name: &str) -> Option<&str> {
+        let n = name.trim().to_lowercase();
+        self.aliases.iter().find(|(a, _)| *a == n).map(|(_, m)| m.as_str())
+    }
+
     pub fn parse(text: &str) -> Option<SorterDirs> {
         let v: serde_json::Value = serde_json::from_str(text.strip_prefix('\u{feff}').unwrap_or(text)).ok()?;
         let dir = |k: &str| v.get(k).and_then(|x| x.as_str()).filter(|s| !s.trim().is_empty()).map(PathBuf::from);
-        let d = SorterDirs { sorted: dir("sortedDir"), unsorted: dir("unsortedDir"), new_videos: dir("newVideosDir"), mobile: dir("mobileDir"), vr: dir("vrDir"), normal: dir("normalDir") };
+        let d = SorterDirs {
+            sorted: dir("sortedDir"),
+            unsorted: dir("unsortedDir"),
+            new_videos: dir("newVideosDir"),
+            mobile: dir("mobileDir"),
+            vr: dir("vrDir"),
+            normal: dir("normalDir"),
+            aliases: Vec::new(),
+        };
         (d != SorterDirs::default()).then_some(d)
     }
 }
@@ -56,7 +94,17 @@ pub fn find_sorter_dirs(folders: &[PathBuf], extra: &[PathBuf]) -> Option<Sorter
     }
     dirs.sort();
     dirs.dedup();
-    dirs.iter().find_map(|d| std::fs::read_to_string(d.join("sorter_config.json")).ok().and_then(|t| SorterDirs::parse(&t)))
+    dirs.iter().find_map(|d| {
+        let text = std::fs::read_to_string(d.join("sorter_config.json")).ok()?;
+        let mut s = SorterDirs::parse(&text)?;
+        // the aliases live in Sorter's own config, which it names ("configPath")
+        let named = serde_json::from_str::<serde_json::Value>(text.strip_prefix('\u{feff}').unwrap_or(&text))
+            .ok()
+            .and_then(|v| v.get("configPath").and_then(|p| p.as_str()).map(PathBuf::from));
+        let cfg = named.filter(|p| p.is_file()).unwrap_or_else(|| d.join("config.json"));
+        s.aliases = std::fs::read_to_string(cfg).map(|t| parse_aliases(&t)).unwrap_or_default();
+        Some(s)
+    })
 }
 
 fn last_name(path: &Path) -> String {
@@ -64,6 +112,25 @@ fn last_name(path: &Path) -> String {
 }
 
 const PIPELINE_NAMES: [&str; 9] = ["unprocessed", "to check", "to save", "to export", "laptop-imported", "imported", "unsorted", "processing", "incoming"];
+
+/// A work folder of the recording pipeline, by its (lowercase) name:
+/// "unprocessed", "unprocessed-3", "to check", "downloads-laptop", ...
+pub fn is_pipeline_name(lower: &str) -> bool {
+    PIPELINE_NAMES.contains(&lower) || lower.starts_with("unprocessed") || lower.starts_with("downloads-") || lower.ends_with("-laptop") || lower.ends_with("-imported")
+}
+
+/// The pipeline folders next to StreaMonitor's downloads folder, sorted.
+pub fn pipeline_siblings(downloads: &Path) -> Vec<PathBuf> {
+    let Some(parent) = downloads.parent() else { return Vec::new() };
+    let Ok(rd) = std::fs::read_dir(parent) else { return Vec::new() };
+    let mut out: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir() && !same_path(p, downloads) && is_pipeline_name(&last_name(p)))
+        .collect();
+    out.sort();
+    out
+}
 
 /// Role of a folder from the hints and, failing that, from its name.
 pub fn detect(path: &Path, hints: &Hints) -> Role {
@@ -88,7 +155,7 @@ pub fn detect(path: &Path, hints: &Hints) -> Role {
         Role::Downloads
     } else if name == "favorites" || name == "favourites" {
         Role::Favorites
-    } else if PIPELINE_NAMES.contains(&name) || name.starts_with("unprocessed") || name.starts_with("downloads-") || name.ends_with("-laptop") {
+    } else if is_pipeline_name(name) {
         Role::Pipeline
     } else if name == "stripchat" {
         Role::Master
@@ -171,6 +238,33 @@ mod tests {
         assert_eq!(view_kind(Path::new(r"F:\Stripchat Mobile"), &Hints::default()), ViewKind::Mobile);
         assert_eq!(view_kind(Path::new(r"F:\New Videos"), &h), ViewKind::Other);
         assert!(SorterDirs::parse("{}").is_none() && SorterDirs::parse("nope").is_none());
+    }
+
+    #[test]
+    fn sorter_aliases_name_the_main_model() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join("StripChat")).unwrap();
+        let cfg = d.path().join("config.json");
+        std::fs::write(&cfg, r#"{ "VR": ["[SCVR]"], "Aliases": { "Carolina-petite": ["caro-petite", "Aurora_petite"], "Empty": [] } }"#).unwrap();
+        let sorter = format!(r#"{{ "configPath": {}, "sortedDir": "F:\\StripChat" }}"#, serde_json::to_string(&cfg).unwrap());
+        std::fs::write(d.path().join("sorter_config.json"), sorter).unwrap();
+        let s = find_sorter_dirs(&[d.path().join("StripChat")], &[]).unwrap();
+        assert_eq!(s.main_name("AURORA_petite "), Some("Carolina-petite"));
+        assert_eq!(s.main_name("caro-petite"), Some("Carolina-petite"));
+        assert_eq!(s.main_name("Carolina-petite"), None);
+        assert_eq!(s.main_name("someone"), None);
+        assert!(parse_aliases("nope").is_empty());
+    }
+
+    #[test]
+    fn pipeline_folders_next_to_the_downloads() {
+        let d = tempfile::tempdir().unwrap();
+        for n in ["downloads", "unprocessed", "unprocessed-1", "unprocessed-3", "To Check", "web", "cache", "laptop-imported"] {
+            std::fs::create_dir(d.path().join(n)).unwrap();
+        }
+        std::fs::write(d.path().join("unprocessed.txt"), b"x").unwrap();
+        let names: Vec<String> = pipeline_siblings(&d.path().join("downloads")).iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, ["To Check", "laptop-imported", "unprocessed", "unprocessed-1", "unprocessed-3"]);
     }
 
     #[test]

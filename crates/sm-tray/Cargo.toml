@@ -1,0 +1,14 @@
+[package]
+name = "sm-tray"
+version.workspace = true
+edition.workspace = true
+description = "Minimize-to-tray for the small egui tools (Sorter, StripHelper, Thumbnail Tool)"
+
+[dependencies]
+# egui only (not eframe): each tool picks its own eframe backend.
+egui = { version = "0.34", default-features = false }
+# a new build next to the exe: restart into it once the tool is idle
+sm-update = { path = "../sm-update" }
+
+[target.'cfg(windows)'.dependencies]
+tray-icon = { version = "0.21", default-features = false }

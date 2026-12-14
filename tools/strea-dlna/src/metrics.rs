@@ -480,6 +480,12 @@ impl Hub {
         self.streams.iter().any(|e| !e.value().is_finished() && e.value().path == path)
     }
 
+    /// Another instance of the cluster browsed this server for a player: the
+    /// player counts as one that browsed here (it may favorite / delete).
+    pub fn vouch(&self, ip: IpAddr, detail: &str) {
+        self.touch(ip, "", |c| c.last_soap = Some((Instant::now(), detail.to_owned())));
+    }
+
     /// This address has browsed the ContentDirectory recently (clients are
     /// forgotten after 30 minutes of silence).
     pub fn browsed_recently(&self, ip: IpAddr) -> bool {

@@ -89,6 +89,8 @@ pub struct GuiApp {
     eta_text: String,
     last_frame: Instant,
     was_working: bool,
+    /// Minimize button → notification area.
+    tray: Option<sm_tray::TrayWindow>,
 }
 
 fn setup_style(ctx: &egui::Context) {
@@ -190,11 +192,18 @@ impl GuiApp {
             eta_text: String::new(),
             last_frame: Instant::now(),
             was_working: false,
+            tray: None,
         };
         if auto_scan {
             app.engine.start_scan(&app.root_dir);
         }
         app
+    }
+
+    /// Minimize to the notification area (`icon`: the window icon).
+    pub fn with_tray(mut self, ctx: &egui::Context, icon: &egui::IconData) -> Self {
+        self.tray = Some(sm_tray::TrayWindow::new(ctx, "ThumbnailTool", icon));
+        self
     }
 
     fn current_config(&self) -> Config {
@@ -1065,6 +1074,17 @@ impl GuiApp {
 }
 
 impl eframe::App for GuiApp {
+    /// Also runs while the window is hidden in the tray.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Some(t) = &mut self.tray {
+            let busy = self.engine.working.load(SeqCst) || self.engine.scanning.load(SeqCst);
+            t.logic(ctx, busy);
+            if t.hidden() {
+                ctx.request_repaint_after(Duration::from_millis(if busy { 250 } else { 1000 }));
+            }
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.update_eta();
         let busy = self.engine.working.load(SeqCst) || self.engine.scanning.load(SeqCst);

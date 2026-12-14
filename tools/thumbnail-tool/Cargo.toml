@@ -10,6 +10,7 @@ serde_json.workspace = true
 clap.workspace = true
 image = { workspace = true, features = ["ico"] }
 parking_lot.workspace = true
+sm-tray = { path = "../../crates/sm-tray" }
 sm-decode = { path = "../../crates/sm-decode" }
 # Native remux (timestamp repair) and in-place MKV edits (cover, tags, VR).
 sm-recorder = { path = "../../crates/sm-recorder" }

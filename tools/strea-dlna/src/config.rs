@@ -66,6 +66,11 @@ pub struct StreaMonitorConfig {
     pub settings_file: Option<PathBuf>,
     /// Share StreaMonitor's downloads_dir automatically.
     pub auto_add_downloads_dir: bool,
+    /// Share the pipeline folders next to the downloads folder by themselves
+    /// ("unprocessed", "unprocessed-2", "To Check", ...), new ones included.
+    pub auto_add_pipeline_dirs: bool,
+    /// Folders that were removed by hand: never added automatically again.
+    pub not_auto: Vec<PathBuf>,
     pub poll_secs: u64,
 }
 
@@ -78,8 +83,33 @@ impl Default for StreaMonitorConfig {
             password: "admin".into(),
             settings_file: None,
             auto_add_downloads_dir: false,
+            auto_add_pipeline_dirs: true,
+            not_auto: Vec::new(),
             poll_secs: 3,
         }
+    }
+}
+
+/// Several StreaDLNA instances on the network (the desktop and the laptop)
+/// presenting themselves to players as one server.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClusterConfig {
+    /// Find the other instances of this group and fuse with them.
+    pub enabled: bool,
+    /// Instances with the same group fuse. Empty: the server's name.
+    pub group: String,
+    /// The instance with the highest priority is the one players talk to;
+    /// ties go to the machine name. When it goes away the next one takes over.
+    pub priority: i32,
+    /// Other instances to ask directly ("192.168.1.37:8200"), for networks
+    /// where SSDP multicast does not get through.
+    pub peers: Vec<String>,
+}
+
+impl Default for ClusterConfig {
+    fn default() -> Self {
+        ClusterConfig { enabled: true, group: String::new(), priority: 0, peers: Vec::new() }
     }
 }
 
@@ -122,6 +152,15 @@ pub struct Config {
     /// player, e.g. the headset) call `/favorite` and `/delete` without a
     /// token. Other machines on the network are refused.
     pub trust_browsing_clients: bool,
+    pub cluster: ClusterConfig,
+}
+
+impl Config {
+    /// The cluster group this server belongs to (its name unless set).
+    pub fn cluster_group(&self) -> String {
+        let g = self.cluster.group.trim();
+        if g.is_empty() { self.name.trim().to_owned() } else { g.to_owned() }
+    }
 }
 
 /// Top level of the browse tree.
@@ -199,6 +238,7 @@ impl Default for Config {
             admin_password: String::new(),
             action_token: String::new(),
             trust_browsing_clients: true,
+            cluster: ClusterConfig::default(),
         }
     }
 }

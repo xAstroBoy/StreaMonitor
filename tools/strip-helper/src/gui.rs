@@ -79,6 +79,8 @@ pub struct App {
     show_log: bool,
     tab: SettingsTab,
     styled: bool,
+    /// Minimize button → notification area.
+    tray: Option<sm_tray::TrayWindow>,
 }
 
 impl App {
@@ -118,6 +120,7 @@ impl App {
             show_log: true,
             tab: SettingsTab::General,
             styled: false,
+            tray: None,
         }
     }
 
@@ -669,17 +672,15 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let ctx = ui.ctx().clone();
-        if !self.styled {
-            Self::apply_style(&ctx);
-            self.styled = true;
-            if self.minimize_on_start {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+    /// Also runs while the window is hidden in the tray.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Some(t) = &mut self.tray {
+            t.logic(ctx, self.engine.is_running() || self.auto_start);
+            if t.hidden() {
+                ctx.request_repaint_after(Duration::from_millis(if self.engine.is_running() { 250 } else { 1000 }));
             }
         }
-
-        // Auto-start on the first frame when launched with a folder path.
+        // Auto-start on the first pass when launched with a folder path.
         if self.auto_start && !self.started && !self.engine.is_running() {
             self.auto_start = false;
             self.start_processing();
@@ -688,6 +689,17 @@ impl eframe::App for App {
         self.engine.shared.auto_close.store(self.settings.auto_close, Ordering::SeqCst);
         if self.engine.shared.quit.load(Ordering::SeqCst) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        if !self.styled {
+            Self::apply_style(&ctx);
+            self.styled = true;
+            if self.minimize_on_start {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            }
         }
 
         egui::Panel::top("header").show_inside(ui, |ui| {
@@ -746,7 +758,11 @@ pub fn run(paths: Paths, cli: Cli) -> Result<(), String> {
     eframe::run_native(
         "StripHelper",
         options,
-        Box::new(move |_cc| Ok(Box::new(App::new(paths, &cli)))),
+        Box::new(move |cc| {
+            let mut app = App::new(paths, &cli);
+            app.tray = Some(sm_tray::TrayWindow::new(&cc.egui_ctx, "StripHelper", &window_icon()));
+            Ok(Box::new(app))
+        }),
     )
     .map_err(|e| e.to_string())
 }

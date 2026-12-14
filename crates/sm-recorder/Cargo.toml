@@ -21,7 +21,7 @@ sm-decode = { path = "../sm-decode" }
 # other TLS fingerprints).
 sm-net.workspace = true
 # Plain alternative fetcher (`ReqwestFetcher`), for tools and tests.
-reqwest = { version = "0.12", default-features = false, features = ["default-tls", "http2", "gzip", "brotli", "socks"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "http2", "gzip", "brotli", "socks"] }
 # Contact-sheet text: system TTF through ab_glyph, 8x8 bitmap as fallback.
 ab_glyph = "0.2"
 font8x8 = "0.3"

@@ -423,6 +423,8 @@ pub(crate) struct SettingsDraft {
     pub cfg: Config,
     pub settings_file: String,
     pub favorites: String,
+    /// Other instances by address, comma separated ("192.168.1.37:8200").
+    pub peers: String,
 }
 
 impl SettingsDraft {
@@ -431,6 +433,7 @@ impl SettingsDraft {
             cfg: cfg.clone(),
             settings_file: cfg.streamonitor.settings_file.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
             favorites: cfg.favorites_dir.display().to_string(),
+            peers: cfg.cluster.peers.join(", "),
         }
     }
     pub fn build(&self) -> Config {
@@ -438,6 +441,7 @@ impl SettingsDraft {
         let f = self.settings_file.trim().trim_matches('"');
         c.streamonitor.settings_file = (!f.is_empty()).then(|| PathBuf::from(f));
         c.favorites_dir = PathBuf::from(self.favorites.trim().trim_matches('"'));
+        c.cluster.peers = self.peers.split([',', ';', ' ']).map(str::trim).filter(|p| !p.is_empty()).map(str::to_owned).collect();
         c
     }
 }
@@ -483,6 +487,10 @@ pub struct App {
     pub(crate) confirm_remove: Option<PathBuf>,
     pub(crate) draft: SettingsDraft,
     pub(crate) draft_base: Config,
+    /// `StreaDLNA.exe.new` copied next to the program: restart into it.
+    update: sm_update::Watch,
+    /// Since when the new build waits for the players to stop.
+    update_waiting: Option<Instant>,
 }
 
 impl App {
@@ -605,6 +613,11 @@ impl App {
             confirm_remove: None,
             draft: SettingsDraft::from(&draft_base),
             draft_base,
+            update: {
+                let wake = cc.egui_ctx.clone();
+                sm_update::Watch::start(move || wake.request_repaint())
+            },
+            update_waiting: None,
         }
     }
 
@@ -792,6 +805,30 @@ impl App {
         }
         for c in cmds {
             self.on_tray(c, ctx);
+        }
+        // a new build was copied next to the program: switch to it when no
+        // player is streaming (at the latest after 30 minutes)
+        if self.update.ready() && !self.quitting {
+            let since = *self.update_waiting.get_or_insert_with(|| {
+                self.engine.hub.info("a new build of StreaDLNA is ready; restarting into it when no stream is running");
+                Instant::now()
+            });
+            let active: usize = self.servers.iter().map(|s| s.engine.hub.active_streams()).sum();
+            if active == 0 || since.elapsed() > Duration::from_secs(30 * 60) {
+                match sm_update::restart_into_new() {
+                    Ok(()) => {
+                        self.engine.hub.info("restarting into the new build");
+                        self.quitting = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    Err(e) => {
+                        self.engine.hub.warn(format!("update not applied: {e}"));
+                        self.update = sm_update::Watch::default();
+                    }
+                }
+            } else {
+                ctx.request_repaint_after(Duration::from_secs(5));
+            }
         }
         if !self.hidden && to_tray && ctx.input(|i| i.viewport().minimized) == Some(true) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));

@@ -1,0 +1,7 @@
+[package]
+name = "sm-update"
+version.workspace = true
+edition.workspace = true
+description = "Automatic self-update from <exe>.new for the StreaMonitor programs"
+
+[dependencies]

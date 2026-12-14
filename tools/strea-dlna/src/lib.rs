@@ -19,6 +19,7 @@
 //! browses one is decided by [`catalog`] from the folder roles ([`roles`]).
 
 pub mod catalog;
+pub mod cluster;
 pub mod config;
 pub mod didl;
 pub mod engine;

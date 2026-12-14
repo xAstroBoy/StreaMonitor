@@ -12,6 +12,7 @@ path = "src/main.rs"
 serde_json.workspace = true
 regex.workspace = true
 eframe = { version = "0.34", default-features = false, features = ["glow", "default_fonts"] }
+sm-tray = { path = "../../crates/sm-tray" }
 # Decodes the window icon (assets/sorter.ico).
 image = { workspace = true, features = ["ico"] }
 

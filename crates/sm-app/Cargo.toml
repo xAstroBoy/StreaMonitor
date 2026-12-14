@@ -21,8 +21,10 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 parking_lot.workspace = true
 chrono.workspace = true
-# Webhook notifications only; same version and TLS backend as sm-recorder
-reqwest = { version = "0.12", default-features = false, features = ["default-tls"] }
+# Webhook notifications only; same version and TLS backend as sm-recorder.
+# rustls, not native-tls: on Linux native-tls links the system libssl, which
+# collides with the BoringSSL that sm-net (wreq) builds statically.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots"] }
 sysinfo ={ version = "0.38", default-features = false, features = ["system", "disk"] }
 
 [dev-dependencies]

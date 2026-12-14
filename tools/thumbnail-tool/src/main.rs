@@ -233,7 +233,7 @@ fn main() {
     let result = eframe::run_native(
         "ThumbnailTool",
         options,
-        Box::new(move |cc| Ok(Box::new(gui::GuiApp::new(cc, engine, &cfg, auto_scan)))),
+        Box::new(move |cc| Ok(Box::new(gui::GuiApp::new(cc, engine, &cfg, auto_scan).with_tray(&cc.egui_ctx, &window_icon())))),
     );
     if let Err(e) = result {
         attach_console();

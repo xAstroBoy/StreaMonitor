@@ -209,7 +209,25 @@ pub fn short_duration(sec: f64) -> Option<String> {
 impl Catalog {
     /// `identity`: physical identity of a path (hard-link detection); only
     /// asked for files that share size and time with another one.
-    pub fn build(opts: Options, sources: Vec<Source>, roots: Vec<Root>, mut live: Vec<LiveEntry>, identity: &dyn Fn(&str) -> Option<(u32, u64)>, now: NaiveDateTime) -> Catalog {
+    pub fn build(opts: Options, sources: Vec<Source>, roots: Vec<Root>, live: Vec<LiveEntry>, identity: &dyn Fn(&str) -> Option<(u32, u64)>, now: NaiveDateTime) -> Catalog {
+        Catalog::build_aliased(opts, &|_| None, sources, roots, live, identity, now)
+    }
+
+    /// `main_name`: the main name of a model when the given one is an alias
+    /// (Sorter's aliases), so all of a model's names list as one model.
+    pub fn build_aliased(
+        opts: Options,
+        main_name: &dyn Fn(&str) -> Option<String>,
+        sources: Vec<Source>,
+        roots: Vec<Root>,
+        mut live: Vec<LiveEntry>,
+        identity: &dyn Fn(&str) -> Option<(u32, u64)>,
+        now: NaiveDateTime,
+    ) -> Catalog {
+        let canonical = |m: String| if m.is_empty() { m } else { main_name(&m).unwrap_or(m) };
+        for l in &mut live {
+            l.model = canonical(std::mem::take(&mut l.model));
+        }
         struct Acc {
             best: Source,
             best_score: (bool, u8),
@@ -281,7 +299,7 @@ impl Catalog {
             .iter()
             .filter_map(|k| acc.remove(k))
             .map(|a| {
-                let model = model_of(&a.best);
+                let model = canonical(model_of(&a.best));
                 let when = video_date(&a.best.file.path, local(a.best.file.mtime));
                 Video { file: a.best.file, model, when, vr: a.vr, mobile: a.mobile, favorite: a.favorite, paths: a.paths }
             })

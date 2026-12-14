@@ -121,6 +121,10 @@ pub struct DirNode {
     pub files: Vec<FileEntry>,
     /// Videos in this directory and below.
     pub total: usize,
+    /// Last write time of the directory when it was read: it moves when an
+    /// entry is added, removed or renamed in it, also on a network share or
+    /// behind a link, where the watcher sees nothing.
+    pub mtime: Option<SystemTime>,
 }
 
 impl DirNode {
@@ -214,6 +218,7 @@ fn scan_dir(path: &Path, depth: usize, progress: &ScanProgress, out: &mut ScanOu
         }
     };
     progress.dirs.fetch_add(1, Relaxed);
+    node.mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
     for entry in rd.flatten() {
         let p = entry.path();
         let Ok(ft) = entry.file_type() else { continue };
@@ -544,6 +549,41 @@ impl Library {
         self.changed();
     }
 
+    /// Re-read the directories that changed on disk since they were indexed
+    /// (one `stat` per indexed directory). Catches what the watcher misses:
+    /// changes made on another PC to a share, or below a linked folder.
+    /// Returns how many directories were re-read.
+    pub fn verify(&self) -> usize {
+        let mut known: Vec<(String, Option<SystemTime>)> = Vec::new();
+        {
+            let folders = self.folders.read();
+            if folders.iter().any(|f| f.scanning) {
+                return 0;
+            }
+            fn walk(n: &DirNode, out: &mut Vec<(String, Option<SystemTime>)>) {
+                out.push((n.path.clone(), n.mtime));
+                n.dirs.iter().for_each(|d| walk(d, out));
+            }
+            for f in folders.iter().filter(|f| f.enabled) {
+                if let Some(t) = &f.tree {
+                    walk(t, &mut known);
+                }
+            }
+        }
+        let mut stale: Vec<PathBuf> = known
+            .into_iter()
+            .filter(|(p, at)| std::fs::metadata(p).and_then(|m| m.modified()).ok() != *at)
+            .map(|(p, _)| PathBuf::from(p))
+            .collect();
+        // a directory below one that is re-read anyway is redundant
+        let all = stale.clone();
+        stale.retain(|d| !all.iter().any(|a| a != d && d.starts_with(a)));
+        for d in &stale {
+            self.refresh_dir(d);
+        }
+        stale.len()
+    }
+
     /// (Re)create the file watcher for the enabled folders.
     fn sync_watches(self: &Arc<Self>) {
         let mut guard = self.watcher.lock();
@@ -591,8 +631,9 @@ impl Library {
                     self.live.touch(&s);
                     continue;
                 }
-                // sidecar images, temp files etc. never change the index
-                if !video && !extension(&s).is_empty() && !p.is_dir() {
+                // sidecar images, temp files etc. never change the index; a
+                // deleted folder with a dot in its name is not one of them
+                if !video && !extension(&s).is_empty() && !p.is_dir() && self.with_node(&s, |_, _| ()).is_none() {
                     continue;
                 }
                 if let Some(parent) = p.parent() {
@@ -944,6 +985,41 @@ mod tests {
         let (f, parent) = lib.file(&id_for(&r.join("b.mkv").to_string_lossy())).unwrap();
         assert_eq!((f.name.as_str(), f.size, parent), ("b.mkv", 4, rid));
         assert_eq!(lib.total_items(), 3);
+    }
+
+    #[test]
+    fn verify_drops_what_was_deleted_behind_the_watchers_back() {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        touch(&r.join("keep.mkv"));
+        touch(&r.join("2026.12.14").join("gone.mkv"));
+        touch(&r.join("Model").join("old.mkv"));
+        touch(&r.join("Model").join("new.mkv"));
+        // no watcher: only verify() may notice
+        let lib = Library::new(Arc::new(Hub::new()), 10);
+        lib.folders.write().push(Folder {
+            path: r.to_path_buf(),
+            enabled: true,
+            tree: None,
+            scanning: true,
+            progress: Arc::default(),
+            last_scan: None,
+            scan_took: Duration::ZERO,
+            errors: Vec::new(),
+            watched: false,
+        });
+        let progress = lib.folders.read()[0].progress.clone();
+        lib.scan_folder(r, &progress);
+        assert_eq!(lib.total_items(), 4);
+        assert_eq!(lib.verify(), 0, "nothing changed yet");
+
+        std::fs::remove_dir_all(r.join("2026.12.14")).unwrap();
+        std::fs::remove_file(r.join("Model").join("old.mkv")).unwrap();
+        assert!(lib.verify() >= 1);
+        assert_eq!(lib.total_items(), 2);
+        let model = lib.browse(&id_for(&r.join("Model").to_string_lossy()), 0, usize::MAX).unwrap();
+        assert_eq!(names(&model), ["new.mkv"]);
+        assert_eq!(lib.verify(), 0, "settled");
     }
 
     #[test]

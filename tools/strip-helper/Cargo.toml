@@ -16,6 +16,7 @@ serde_json.workspace = true
 bytes.workspace = true
 eframe = "0.34"
 rfd = "0.15"
+sm-tray = { path = "../../crates/sm-tray" }
 # Decodes the window icon (assets/striphelper.ico).
 image = { workspace = true, features = ["ico"] }
 # Demux / mux / timestamp repair and decoding: the workspace's own crates.

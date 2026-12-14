@@ -319,6 +319,9 @@ pub struct App {
     /// Bots that were recording at the last snapshot.
     pub was_recording: HashSet<String>,
     pub last_sweep: Instant,
+    /// `StreaMonitor.exe.new` copied next to the program: restart into it.
+    pub update: sm_update::Watch,
+    pub update_started: bool,
 }
 
 impl App {
@@ -432,6 +435,13 @@ impl App {
             was_recording: HashSet::new(),
             last_sweep: Instant::now(),
             prefs_saved: p,
+            update: if dry_run {
+                sm_update::Watch::default()
+            } else {
+                let c = ctx.clone();
+                sm_update::Watch::start(move || c.request_repaint())
+            },
+            update_started: false,
         };
         app.sync_autostart();
         app.refresh(true);
@@ -1003,6 +1013,19 @@ impl App {
         }
         for c in cmds {
             self.on_tray(c, ctx);
+        }
+
+        // A new build was copied next to the program: stop the recordings in
+        // order, swap and start again (a few seconds of recording are lost).
+        if self.update.ready() && !self.update_started && self.closing.is_none() {
+            self.update_started = true;
+            match sm_update::restart_into_new() {
+                Ok(()) => {
+                    self.bridge.toast("New build found: restarting StreaMonitor".to_owned(), false);
+                    self.begin_close(ctx);
+                }
+                Err(e) => self.bridge.toast(format!("Update not applied: {e}"), true),
+            }
         }
 
         // A sign-in request needs the window: bring it back from the tray.

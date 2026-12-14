@@ -13,6 +13,7 @@ use md5::{Digest, Md5};
 use parking_lot::RwLock;
 
 use crate::catalog::{self, Catalog};
+use crate::cluster::{self, Cluster};
 use crate::config::{same_path, Config, FolderConfig, Layout, Role};
 use crate::library::Library;
 use crate::roles;
@@ -34,6 +35,13 @@ fn guid_from_bytes(b: [u8; 16]) -> String {
 pub fn device_uuid(machine: &str, name: &str) -> String {
     let h: [u8; 16] = Md5::digest(format!("StreaDLNA|{machine}|{name}").as_bytes()).into();
     format!("uuid:{}", guid_from_bytes(h))
+}
+
+/// The device id of a cluster group: the same on every machine, so whichever
+/// instance is the main, players see one and the same server. It does not
+/// depend on the friendly name, which can then be changed freely.
+pub fn cluster_uuid(group: &str) -> String {
+    device_uuid("cluster", &group.trim().to_lowercase())
 }
 
 pub fn machine_name() -> String {
@@ -71,10 +79,16 @@ pub struct Engine {
     ssdp_announcer: parking_lot::Mutex<Option<ssdp::Announcer>>,
     /// Sorter's folders, when its config file was found (role detection).
     sorter: RwLock<Option<roles::SorterDirs>>,
-    /// The browse tree, rebuilt when the library's update id moves on.
-    catalog: parking_lot::Mutex<Option<(u32, Arc<Catalog>)>>,
+    /// The browse tree, rebuilt when the library's update id (or what the
+    /// cluster peers are recording) moves on.
+    catalog: parking_lot::Mutex<Option<((u32, u32), Arc<Catalog>)>>,
+    /// The other instances of this server's cluster group.
+    pub cluster: Arc<Cluster>,
     pub started: Instant,
     stop: AtomicBool,
+    /// The friendly name changed: say goodbye and hello again on SSDP so
+    /// players fetch the description (and the new name) once more.
+    reannounce: AtomicBool,
 }
 
 /// A started engine; dropping it does NOT stop the server, call [`Running::stop`].
@@ -87,11 +101,21 @@ pub struct Running {
 
 impl Engine {
     /// `config_path = None` keeps everything in memory (tests).
-    pub fn new(cfg: Config, config_path: Option<PathBuf>) -> Arc<Engine> {
+    pub fn new(mut cfg: Config, config_path: Option<PathBuf>) -> Arc<Engine> {
+        // the cluster group starts as the server's name and is then kept, so a
+        // later rename neither changes the device id nor splits the group
+        if cfg.cluster.group.trim().is_empty() && !cfg.name.trim().is_empty() {
+            cfg.cluster.group = cfg.name.trim().to_owned();
+            if let Some(p) = &config_path {
+                let _ = cfg.save(p);
+            }
+        }
         let hub = Arc::new(Hub::new());
         let library = Library::new(hub.clone(), cfg.live.heuristic_secs);
+        let group = cfg.cluster_group();
         let engine = Arc::new(Engine {
-            uuid: device_uuid(&machine_name(), &cfg.name),
+            uuid: if cfg.cluster.enabled { cluster_uuid(&group) } else { device_uuid(&machine_name(), &cfg.name) },
+            cluster: Cluster::new(&group),
             local_ip: local_ip(),
             port: AtomicU16::new(cfg.port),
             hub,
@@ -109,6 +133,7 @@ impl Engine {
             config_path,
             started: Instant::now(),
             stop: AtomicBool::new(false),
+            reannounce: AtomicBool::new(false),
         });
         engine.library.set_folders(&engine.cfg.read().folders.clone());
         engine.refresh_hints();
@@ -155,13 +180,17 @@ impl Engine {
 
     /// The browse tree as players see it right now.
     pub fn catalog(&self) -> Arc<Catalog> {
-        let id = self.library.update_id();
+        let id = (self.library.update_id(), self.cluster.version());
         let mut slot = self.catalog.lock();
         if let Some((at, c)) = &*slot {
             if *at == id {
                 return c.clone();
             }
         }
+        // recordings another instance is writing are served by that instance
+        // (listed through the cluster): this one may see them through a share
+        let remote: Vec<String> = self.cluster.remote_live_tails();
+        let elsewhere = |p: &str| !remote.is_empty() && remote.contains(&cluster::tail(p));
         let cfg = self.config();
         let hints = self.hints();
         let mut folder_roles: Vec<(PathBuf, Role, roles::ViewKind)> = Vec::new();
@@ -175,6 +204,9 @@ impl Engine {
         };
         let mut sources = Vec::new();
         self.library.for_each_file_in_folder(|folder, f| {
+            if elsewhere(&f.real) || elsewhere(&f.path) {
+                return;
+            }
             let (role, view) = role_of(folder);
             sources.push(catalog::Source { folder: folder.to_path_buf(), role, view, file: f.clone() });
         });
@@ -183,15 +215,61 @@ impl Engine {
             .library
             .live_files()
             .into_iter()
+            .filter(|f| !elsewhere(&f.real) && !elsewhere(&f.path))
             .map(|file| {
                 let model = self.recording_info(&file.real).map(|r| r.username).or_else(|| crate::live::model_from_path(Path::new(&file.path)).map(|(m, _)| m)).unwrap_or_default();
                 catalog::LiveEntry { file, model }
             })
             .collect();
         let opts = catalog::Options { layout: cfg.layout, emoji: cfg.emoji, titles: cfg.titles, always_live: cfg.layout == Layout::Curated || cfg.streamonitor.enabled };
-        let built = Arc::new(Catalog::build(opts, sources, roots, live, &|p| crate::library::file_identity(p), chrono::Local::now().naive_local()));
+        let main_name = |m: &str| hints.sorter.as_ref().and_then(|s| s.main_name(m)).map(str::to_owned);
+        let built = Arc::new(Catalog::build_aliased(opts, &main_name, sources, roots, live, &|p| crate::library::file_identity(p), chrono::Local::now().naive_local()));
         *slot = Some((id, built.clone()));
         built
+    }
+
+    // ── cluster ─────────────────────────────────────────────────────────────
+
+    /// The update id players see: this library's, moved on by the peers' as
+    /// well while they are merged in (only the main merges them).
+    pub fn update_id(&self) -> u32 {
+        let own = self.library.update_id();
+        if self.cluster.is_main() { own.wrapping_add(self.cluster.peers_update()).wrapping_add(self.cluster.version()) } else { own }
+    }
+
+    /// What this instance tells the other instances of its cluster.
+    pub fn hello(&self) -> cluster::Hello {
+        let cfg = self.cfg.read();
+        let mut ips: Vec<String> = ssdp::lan_ipv4s().into_iter().map(|i| i.to_string()).collect();
+        if !ips.contains(&self.local_ip.to_string()) {
+            ips.insert(0, self.local_ip.to_string());
+        }
+        let live = self.library.live_files().into_iter().filter(|f| !f.real.is_empty()).map(|f| f.real).collect();
+        cluster::Hello {
+            proto: cluster::PROTO,
+            group: cfg.cluster_group(),
+            name: cfg.name.clone(),
+            machine: machine_name(),
+            instance: self.cluster.instance,
+            priority: cfg.cluster.priority,
+            port: self.port(),
+            ips,
+            update_id: self.library.update_id(),
+            live,
+            main: self.cluster.is_main(),
+        }
+    }
+
+    fn cluster_local(&self) -> cluster::Local {
+        let cfg = self.cfg.read();
+        cluster::Local {
+            enabled: cfg.cluster.enabled && cfg.ssdp,
+            group: cfg.cluster_group(),
+            machine: machine_name(),
+            priority: cfg.cluster.priority,
+            port: self.port(),
+            manual: cfg.cluster.peers.clone(),
+        }
     }
 
     // ── pause ───────────────────────────────────────────────────────────────
@@ -289,13 +367,21 @@ impl Engine {
         self.ssdp_status.read().clone()
     }
 
-    /// Change the configuration; saved and applied at once (the HTTP port and
-    /// the friendly name only apply after a restart).
+    /// Change the configuration; saved and applied at once (only the HTTP
+    /// port waits for a restart).
     pub fn update_config(&self, f: impl FnOnce(&mut Config)) {
         let (new, folders_changed) = {
             let mut cfg = self.cfg.write();
             let before = cfg.folders.clone();
+            let name_before = cfg.name.clone();
             f(&mut cfg);
+            if cfg.name.trim().is_empty() {
+                cfg.name = name_before.clone();
+            }
+            if cfg.name != name_before {
+                self.hub.info(format!("name shown on players: {}", cfg.name));
+                self.reannounce.store(true, Relaxed);
+            }
             (cfg.clone(), before != cfg.folders)
         };
         self.library.live.set_heuristic_secs(new.live.heuristic_secs);
@@ -325,7 +411,10 @@ impl Engine {
             return Err(format!("Already shared: {}", path.display()));
         }
         self.hub.info(format!("folder added: {}", path.display()));
-        self.update_config(|c| c.folders.push(FolderConfig { path, enabled: true }));
+        self.update_config(|c| {
+            c.streamonitor.not_auto.retain(|n| !same_path(n, &path));
+            c.folders.push(FolderConfig { path, enabled: true })
+        });
         Ok(())
     }
 
@@ -333,7 +422,13 @@ impl Engine {
         let had = self.cfg.read().has_folder(path);
         if had {
             self.hub.info(format!("folder removed: {}", path.display()));
-            self.update_config(|c| c.folders.retain(|f| !same_path(&f.path, path)));
+            self.update_config(|c| {
+                c.folders.retain(|f| !same_path(&f.path, path));
+                // removed by hand: the automatic sharing must not bring it back
+                if !c.streamonitor.not_auto.iter().any(|n| same_path(n, path)) {
+                    c.streamonitor.not_auto.push(path.to_path_buf());
+                }
+            });
         }
         had
     }
@@ -371,7 +466,13 @@ impl Engine {
 
         // SSDP failure is not fatal: clients can still be pointed at the URL.
         let ssdp = if cfg.ssdp {
-            match ssdp::Ssdp::start(self.local_ip, addr.port(), &self.uuid, self.hub.clone()).await {
+            // fused with other instances: find them before saying anything, so a
+            // member does not briefly announce itself as the server
+            if cfg.cluster.enabled {
+                let (e2, local) = (self.clone(), self.cluster_local());
+                let _ = tokio::task::spawn_blocking(move || e2.cluster.tick(&local)).await;
+            }
+            match ssdp::Ssdp::start(self.local_ip, addr.port(), &self.uuid, self.hub.clone(), self.cluster.beacon.clone()).await {
                 Ok(s) => {
                     *self.ssdp_status.write() = format!("advertising on {}", self.local_ip);
                     *self.ssdp_announcer.lock() = Some(s.announcer());
@@ -409,6 +510,14 @@ impl Engine {
                     if ticks % 60 == 0 {
                         e2.refresh_hints();
                     }
+                    // files and folders deleted or added where the watcher is
+                    // blind (shares, linked folders): re-read just those dirs
+                    if ticks % 15 == 0 {
+                        let n = e2.library.verify();
+                        if n > 0 {
+                            e2.hub.info(format!("{n} changed folder(s) re-read"));
+                        }
+                    }
                 })
                 .await;
                 let every = engine.cfg.read().rescan_minutes;
@@ -416,6 +525,49 @@ impl Engine {
                     last_rescan = Instant::now();
                     engine.library.rescan(None);
                 }
+            }
+        }));
+
+        // the cluster: keep up with the other instances; take over or step back
+        // as the main and tell the players
+        let engine = self.clone();
+        tasks.push(tokio::spawn(async move {
+            let mut was_alone = true;
+            loop {
+                let (e2, local) = (engine.clone(), engine.cluster_local());
+                let changed = tokio::task::spawn_blocking(move || e2.cluster.tick(&local)).await.ok().flatten();
+                let peers = engine.cluster.peers();
+                if peers.is_empty() != was_alone {
+                    was_alone = peers.is_empty();
+                    if was_alone {
+                        engine.hub.info("cluster: no other instance answers; serving alone");
+                    } else {
+                        let names: Vec<String> = peers.iter().map(|p| format!("{} at {}", p.hello.machine, p.url)).collect();
+                        engine.hub.info(format!("cluster: fused with {}", names.join(", ")));
+                    }
+                }
+                if let Some(main) = changed {
+                    let announcer = engine.ssdp_announcer.lock().clone();
+                    if main {
+                        engine.hub.info("cluster: this instance is now the main (players connect here)");
+                    } else {
+                        engine.hub.info("cluster: another instance is the main; this one serves its files through it");
+                    }
+                    if let Some(a) = announcer {
+                        if !engine.hub.paused() {
+                            a.announce_now(main).await;
+                        }
+                    }
+                    engine.library.bump();
+                }
+                if engine.reannounce.swap(false, Relaxed) && engine.cluster.is_main() && !engine.hub.paused() {
+                    let announcer = engine.ssdp_announcer.lock().clone();
+                    if let Some(a) = announcer {
+                        a.announce_now(false).await;
+                        a.announce_now(true).await;
+                    }
+                }
+                tokio::time::sleep(Cluster::interval()).await;
             }
         }));
 
@@ -491,10 +643,19 @@ impl Engine {
                         self.refresh_hints();
                         self.library.bump(); // the downloads role is known now
                     }
-                    if cfg.auto_add_downloads_dir && !self.cfg.read().has_folder(&d) {
+                    let skipped = |p: &Path| cfg.not_auto.iter().any(|n| same_path(n, p));
+                    if cfg.auto_add_downloads_dir && !self.cfg.read().has_folder(&d) && !skipped(&d) {
                         match self.add_folder(&d) {
                             Ok(()) => self.hub.info(format!("sharing StreaMonitor downloads folder {}", d.display())),
                             Err(e) => self.hub.warn(e),
+                        }
+                    }
+                    // unprocessed, unprocessed-2, To Check...: new ones as they appear
+                    if cfg.auto_add_pipeline_dirs {
+                        for p in roles::pipeline_siblings(&d) {
+                            if !self.cfg.read().has_folder(&p) && !skipped(&p) && self.add_folder(&p).is_ok() {
+                                self.hub.info(format!("sharing pipeline folder {}", p.display()));
+                            }
                         }
                     }
                 }

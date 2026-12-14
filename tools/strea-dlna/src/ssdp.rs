@@ -4,9 +4,11 @@
 //! loop. Every packet handled is reported to the diagnostics hub.
 
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::Duration;
 
+use parking_lot::RwLock;
 use tokio::net::UdpSocket;
 use tokio::task::JoinHandle;
 
@@ -15,6 +17,44 @@ use crate::metrics::{Hub, SsdpKind};
 pub const MCAST: Ipv4Addr = Ipv4Addr::new(239, 255, 255, 250);
 pub const PORT: u16 = 1900;
 const SERVER: &str = "Windows/10 UPnP/1.0 StreaDLNA/1.0";
+/// Private search target the instances of a cluster find each other with.
+/// Players never search for it, so a member stays invisible to them.
+pub const CLUSTER_ST: &str = "urn:strea-dlna:service:Cluster:1";
+
+/// What this instance tells the network: whether it is the one players
+/// should see (the cluster's main) and which cluster group it belongs to.
+pub struct Beacon {
+    pub advertise: AtomicBool,
+    pub group: RwLock<String>,
+}
+
+impl Beacon {
+    pub fn new(advertise: bool, group: &str) -> Arc<Beacon> {
+        Arc::new(Beacon { advertise: AtomicBool::new(advertise), group: RwLock::new(group.to_owned()) })
+    }
+}
+
+/// Unicast reply to a cluster search: where this instance's hello lives.
+pub fn cluster_response(http_base: &str, usn_base: &str, group: &str, date: &str) -> String {
+    format!(
+        "HTTP/1.1 200 OK\r\n\
+         CACHE-CONTROL: max-age=60\r\n\
+         DATE: {date}\r\n\
+         EXT:\r\n\
+         LOCATION: {http_base}/cluster/hello\r\n\
+         SERVER: {SERVER}\r\n\
+         ST: {CLUSTER_ST}\r\n\
+         USN: {usn_base}::{CLUSTER_ST}\r\n\
+         X-STREA-GROUP: {}\r\n\
+         \r\n",
+        group.replace(['\r', '\n'], " ")
+    )
+}
+
+/// M-SEARCH for the other instances of a cluster.
+pub fn cluster_search() -> String {
+    format!("M-SEARCH * HTTP/1.1\r\nHOST: {MCAST}:{PORT}\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: {CLUSTER_ST}\r\n\r\n")
+}
 
 pub const TARGETS: [&str; 4] = [
     "upnp:rootdevice",
@@ -112,24 +152,52 @@ pub struct Ssdp {
     hub: Arc<Hub>,
     /// Multicast NOTIFYs are only sent by an instance on the real SSDP port.
     announces: bool,
+    beacon: Arc<Beacon>,
     socket: Arc<UdpSocket>,
     tasks: Vec<JoinHandle<()>>,
+}
+
+/// The IPv4 addresses of this machine's interfaces that can reach a LAN
+/// (no loopback, no link-local).
+pub fn lan_ipv4s() -> Vec<Ipv4Addr> {
+    let mut v: Vec<Ipv4Addr> = if_addrs::get_if_addrs()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|i| match i.ip() {
+            std::net::IpAddr::V4(ip) if !ip.is_loopback() && !ip.is_link_local() && !ip.is_unspecified() => Some(ip),
+            _ => None,
+        })
+        .collect();
+    v.sort();
+    v.dedup();
+    v
 }
 
 impl Ssdp {
     /// Bind UDP 1900 (shared), join the multicast group on `local_ip`, start the
     /// receive + alive loops and send the first ssdp:alive burst.
-    pub async fn start(local_ip: Ipv4Addr, http_port: u16, uuid: &str, hub: Arc<Hub>) -> std::io::Result<Ssdp> {
-        Ssdp::start_on(PORT, local_ip, http_port, uuid, hub).await
+    pub async fn start(local_ip: Ipv4Addr, http_port: u16, uuid: &str, hub: Arc<Hub>, beacon: Arc<Beacon>) -> std::io::Result<Ssdp> {
+        Ssdp::start_with(PORT, local_ip, http_port, uuid, hub, beacon).await
     }
 
     /// Like [`Ssdp::start`] on another UDP port (tests: unicast M-SEARCH only).
     pub async fn start_on(udp_port: u16, local_ip: Ipv4Addr, http_port: u16, uuid: &str, hub: Arc<Hub>) -> std::io::Result<Ssdp> {
+        Ssdp::start_with(udp_port, local_ip, http_port, uuid, hub, Beacon::new(true, "")).await
+    }
+
+    pub async fn start_with(udp_port: u16, local_ip: Ipv4Addr, http_port: u16, uuid: &str, hub: Arc<Hub>, beacon: Arc<Beacon>) -> std::io::Result<Ssdp> {
         use socket2::{Domain, Protocol, Socket, Type};
         let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
         sock.set_reuse_address(true)?;
         sock.bind(&SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, udp_port)).into())?;
         let _ = sock.join_multicast_v4(&MCAST, &local_ip);
+        // every LAN interface hears searches (the other cluster instance may sit
+        // behind a different adapter than the default route)
+        if udp_port == PORT {
+            for ip in lan_ipv4s().into_iter().filter(|ip| *ip != local_ip) {
+                let _ = sock.join_multicast_v4(&MCAST, &ip);
+            }
+        }
         // Multi-NIC hosts (e.g. the laptop: wired 192.168.10.x link + Wi-Fi LAN) would
         // otherwise send NOTIFYs out the default adapter, never reaching the headset.
         let _ = sock.set_multicast_if_v4(&local_ip);
@@ -143,12 +211,14 @@ impl Ssdp {
             usn_base: uuid.to_string(),
             hub: hub.clone(),
             announces: udp_port == PORT,
+            beacon: beacon.clone(),
             socket,
             tasks: Vec::new(),
         };
 
         // receive loop: answer M-SEARCH
         let (sock, location, usn) = (ssdp.socket.clone(), ssdp.location.clone(), ssdp.usn_base.clone());
+        let http_base = format!("http://{local_ip}:{http_port}");
         ssdp.tasks.push(tokio::spawn(async move {
             let mut buf = vec![0u8; 8192];
             loop {
@@ -165,6 +235,15 @@ impl Ssdp {
                 if hub.paused() {
                     continue; // a paused server does not answer searches
                 }
+                if st == CLUSTER_ST {
+                    // the other instances of the cluster: always answered, main or not
+                    let group = beacon.group.read().clone();
+                    let _ = sock.send_to(cluster_response(&http_base, &usn, &group, &http_date(chrono::Utc::now())).as_bytes(), from).await;
+                    continue;
+                }
+                if !beacon.advertise.load(Relaxed) {
+                    continue; // a cluster member: players only see the main
+                }
                 let agent = header_value(&text, "USER-AGENT").or_else(|| header_value(&text, "X-AV-Client-Info")).unwrap_or_default();
                 let targets = match_targets(&st, &usn);
                 let kind = if targets.is_empty() { SsdpKind::SearchIgnored } else { SsdpKind::Search };
@@ -180,11 +259,11 @@ impl Ssdp {
 
         // alive loop
         if ssdp.announces {
-            let (sock, location, usn, hub) = (ssdp.socket.clone(), ssdp.location.clone(), ssdp.usn_base.clone(), ssdp.hub.clone());
+            let (sock, location, usn, hub, beacon) = (ssdp.socket.clone(), ssdp.location.clone(), ssdp.usn_base.clone(), ssdp.hub.clone(), ssdp.beacon.clone());
             ssdp.tasks.push(tokio::spawn(async move {
                 loop {
                     tokio::time::sleep(Duration::from_secs(60)).await;
-                    if hub.paused() {
+                    if hub.paused() || !beacon.advertise.load(Relaxed) {
                         continue;
                     }
                     announce(&sock, &location, &usn, true, &hub).await;
@@ -192,7 +271,9 @@ impl Ssdp {
             }));
         }
 
-        ssdp.announce(true).await;
+        if ssdp.beacon.advertise.load(Relaxed) {
+            ssdp.announce(true).await;
+        }
         Ok(ssdp)
     }
 
@@ -205,12 +286,21 @@ impl Ssdp {
 
     /// A detached way to announce alive / byebye (pause and resume).
     pub fn announcer(&self) -> Announcer {
-        Announcer { socket: self.socket.clone(), location: self.location.clone(), usn_base: self.usn_base.clone(), hub: self.hub.clone(), announces: self.announces }
+        Announcer {
+            socket: self.socket.clone(),
+            location: self.location.clone(),
+            usn_base: self.usn_base.clone(),
+            hub: self.hub.clone(),
+            announces: self.announces,
+            beacon: self.beacon.clone(),
+        }
     }
 
     /// Say goodbye (ssdp:byebye) and stop the loops.
     pub async fn shutdown(self) {
-        self.announce(false).await;
+        if self.beacon.advertise.load(Relaxed) {
+            self.announce(false).await;
+        }
         for t in &self.tasks {
             t.abort();
         }
@@ -224,10 +314,20 @@ pub struct Announcer {
     usn_base: String,
     hub: Arc<Hub>,
     announces: bool,
+    beacon: Arc<Beacon>,
 }
 
 impl Announcer {
+    /// alive / byebye, but only while this instance is the one players see
+    /// (a member never says alive; a goodbye is always allowed).
     pub async fn announce(&self, alive: bool) {
+        if self.announces && (!alive || self.beacon.advertise.load(Relaxed)) {
+            announce(&self.socket, &self.location, &self.usn_base, alive, &self.hub).await;
+        }
+    }
+
+    /// Unconditional: used when the cluster role changes.
+    pub async fn announce_now(&self, alive: bool) {
         if self.announces {
             announce(&self.socket, &self.location, &self.usn_base, alive, &self.hub).await;
         }

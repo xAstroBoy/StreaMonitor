@@ -19,7 +19,8 @@ use axum::Router;
 use crate::config::LiveMode;
 use crate::didl::{self, CdAction, VideoItem};
 use crate::engine::Engine;
-use crate::catalog::{Catalog, Node};
+use crate::catalog::{self as catalog_mod, Catalog, Node};
+use crate::cluster;
 use crate::library::{self, FileEntry, ROOT_ID};
 use crate::metrics::{human_bytes, Bottleneck, Health, Outcome, RequestLog};
 use crate::mkv_live::LIVE_TOTAL;
@@ -75,6 +76,8 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .route("/media/{id}", get(media).head(media))
         .route("/media/{id}/{name}", get(media_named).head(media_named))
         .route("/thumb/{id}", get(thumb).head(thumb))
+        // the other instances of the cluster ask how this one is (LAN only)
+        .route("/cluster/hello", get(cluster_hello))
         // Called by the headset mod when a video is favorited / deleted in the player.
         .merge(
             Router::new()
@@ -210,17 +213,44 @@ async fn event_sub(State(engine): St, method: Method) -> Response {
 
 // ── ContentDirectory / ConnectionManager control ─────────────────────────────
 
-async fn cd_control(State(engine): St, headers: HeaderMap, body: String) -> Response {
+async fn cluster_hello(State(engine): St, ConnectInfo(peer): ConnectInfo<SocketAddr>) -> Response {
+    if !cluster::is_lan(peer.ip()) {
+        return text(StatusCode::FORBIDDEN, "LAN only");
+    }
+    let e2 = engine.clone();
+    match tokio::task::spawn_blocking(move || e2.hello()).await {
+        Ok(h) => axum::Json(h).into_response(),
+        Err(e) => text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+/// Who a Browse is for and whether the other instances may be merged in.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BrowseCtx {
+    /// The player (for a proxied Browse: the one the main forwarded).
+    pub client: Option<std::net::IpAddr>,
+    /// Merge the cluster peers in (never for a request from a peer).
+    pub merge: bool,
+}
+
+async fn cd_control(State(engine): St, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, body: String) -> Response {
     let soap_action = headers.get("SOAPACTION").and_then(|v| v.to_str().ok()).unwrap_or("");
+    let from_peer = headers.contains_key(cluster::HDR_CLUSTER);
+    let forwarded = headers.get(cluster::HDR_CLIENT).and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<std::net::IpAddr>().ok());
+    // a player the main browses for may favorite / delete files of this instance
+    if let Some(player) = forwarded.filter(|_| from_peer && engine.cluster.is_peer_ip(peer.ip())) {
+        engine.hub.vouch(player, "Browse (through the cluster main)");
+    }
+    let ctx = BrowseCtx { client: Some(forwarded.filter(|_| from_peer).unwrap_or(peer.ip())), merge: !from_peer };
     let (mut resp, detail) = match didl::cd_action(soap_action, &body) {
         CdAction::Browse => {
             let req = didl::parse_browse(&body);
             let count = if req.count == usize::MAX { "all".to_string() } else { req.count.to_string() };
             let what = if req.object_id == ROOT_ID { "root".to_string() } else { library::try_path(&req.object_id).unwrap_or_else(|| req.object_id.clone()) };
-            let detail = format!("{} {what} [{}+{count}]", req.flag, req.start);
+            let detail = format!("{} {what} [{}+{count}]{}", req.flag, req.start, if from_peer { " (for the cluster main)" } else { "" });
             let base = base_url(&engine, &headers);
             let e2 = engine.clone();
-            match tokio::task::spawn_blocking(move || browse(&e2, &req, &base)).await {
+            match tokio::task::spawn_blocking(move || browse_with(&e2, &req, &base, ctx)).await {
                 Ok(Ok(resp)) => (xml(resp), detail),
                 Ok(Err((code, msg))) => (fault(code, msg), format!("{detail} -> {msg}")),
                 Err(e) => (text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()), detail),
@@ -229,7 +259,7 @@ async fn cd_control(State(engine): St, headers: HeaderMap, body: String) -> Resp
         CdAction::GetSearchCapabilities => (xml(didl::simple_cd_response("GetSearchCapabilities", "SearchCaps", "")), "GetSearchCapabilities".into()),
         CdAction::GetSortCapabilities => (xml(didl::simple_cd_response("GetSortCapabilities", "SortCaps", "")), "GetSortCapabilities".into()),
         CdAction::GetSystemUpdateId => {
-            (xml(didl::simple_cd_response("GetSystemUpdateID", "Id", &engine.library.update_id().to_string())), "GetSystemUpdateID".into())
+            (xml(didl::simple_cd_response("GetSystemUpdateID", "Id", &engine.update_id().to_string())), "GetSystemUpdateID".into())
         }
         CdAction::Unknown => (fault(401, "Invalid Action"), format!("unknown action {soap_action}")),
     };
@@ -253,10 +283,92 @@ fn fault(code: i32, msg: &str) -> Response {
 /// Answer a Browse: the SOAP envelope with the escaped DIDL-Lite result, or a
 /// UPnP error (701 = no such object).
 pub fn browse(engine: &Engine, req: &didl::BrowseRequest, base: &str) -> Result<String, (i32, &'static str)> {
+    browse_with(engine, req, base, BrowseCtx { client: None, merge: true })
+}
+
+/// The folder title of another instance's library.
+fn peer_title(engine: &Engine, p: &cluster::Peer) -> String {
+    if engine.config().emoji { format!("🖧 {}", p.label()) } else { p.label() }
+}
+
+/// Browse, merging the other instances of the cluster in when this one is the
+/// main: their recordings under Live, their trees in a folder each, and every
+/// `!p/...` object answered by the instance it belongs to.
+pub fn browse_with(engine: &Engine, req: &didl::BrowseRequest, base: &str, ctx: BrowseCtx) -> Result<String, (i32, &'static str)> {
+    let update_id = engine.update_id();
+    if let Some(rest) = req.object_id.strip_prefix(cluster::PREFIX) {
+        let (key, inner) = rest.split_once('/').ok_or((701, "No such object"))?;
+        let peer = engine.cluster.peer(key).ok_or((701, "No such object"))?;
+        let mut out = String::from(didl::DIDL_OPEN);
+        let meta = req.flag == "BrowseMetadata";
+        if meta && inner == ROOT_ID {
+            out.push_str(&didl::container_xml(&req.object_id, ROOT_ID, &peer_title(engine, &peer)));
+            out.push_str(didl::DIDL_CLOSE);
+            return Ok(didl::browse_response(&out, 1, 1, update_id));
+        }
+        let parent = (!meta).then_some(req.object_id.as_str());
+        let page = engine.cluster.browse_peer(&peer, inner, &req.flag, req.start, req.count, ctx.client, parent).ok_or((701, "No such object"))?;
+        for e in &page.elements {
+            out.push_str(e);
+        }
+        out.push_str(didl::DIDL_CLOSE);
+        let total = if meta { page.elements.len() } else { page.total.max(page.elements.len()) };
+        return Ok(didl::browse_response(&out, page.elements.len(), total, update_id));
+    }
+    let peers = if ctx.merge && engine.cluster.is_main() { engine.cluster.peers() } else { Vec::new() };
+    if !peers.is_empty() && req.flag != "BrowseMetadata" && (req.object_id == ROOT_ID || req.object_id == catalog_mod::LIVE) {
+        return browse_merged(engine, req, base, ctx, &peers, update_id);
+    }
+    browse_local(engine, req, base, update_id)
+}
+
+/// The root or the Live container with the other instances merged in.
+fn browse_merged(engine: &Engine, req: &didl::BrowseRequest, base: &str, ctx: BrowseCtx, peers: &[cluster::Peer], update_id: u32) -> Result<String, (i32, &'static str)> {
     let lib = &engine.library;
-    // read the update id first: a change during the build is then seen by the
-    // player as a newer id on its next request, never missed
-    let update_id = lib.update_id();
+    let cat = engine.catalog();
+    let local = cat.children(lib, &req.object_id).ok_or((701, "No such object"))?;
+    let mut parts: Vec<String> = Vec::new();
+    let files: Vec<&FileEntry> = local.iter().filter_map(|c| if let Node::Video { file, .. } = c { Some(file) } else { None }).collect();
+    if files.len() > 1 {
+        library::par_for_each(&files, 8, |f| {
+            lib.meta(f, lib.live.is_live(&f.real));
+        });
+    }
+    let render = |c: &Node| match c {
+        Node::Container { id, title, .. } => didl::container_xml(id, &req.object_id, title),
+        Node::Video { file, .. } => video_xml(engine, &cat, &req.object_id, file, base),
+    };
+    if req.object_id == catalog_mod::LIVE {
+        parts.extend(local.iter().map(render));
+        for p in peers {
+            if let Some(page) = engine.cluster.browse_peer(p, catalog_mod::LIVE, "BrowseDirectChildren", 0, usize::MAX, ctx.client, Some(catalog_mod::LIVE)) {
+                parts.extend(page.elements);
+            }
+        }
+    } else {
+        // root: the live container shows as soon as any instance records
+        let has_live = local.iter().any(|c| matches!(c, Node::Container { id, .. } if id == catalog_mod::LIVE));
+        if !has_live && peers.iter().any(|p| !p.hello.live.is_empty()) {
+            let title = if engine.config().emoji { format!("● {}", "Live now") } else { "Live now".to_owned() };
+            parts.push(didl::container_xml(catalog_mod::LIVE, ROOT_ID, &title));
+        }
+        parts.extend(local.iter().map(render));
+        for p in peers {
+            parts.push(didl::container_xml(&format!("{}{}/{ROOT_ID}", cluster::PREFIX, p.key), ROOT_ID, &peer_title(engine, p)));
+        }
+    }
+    let total = parts.len();
+    let page: Vec<&String> = parts.iter().skip(req.start).take(req.count).collect();
+    let mut out = String::from(didl::DIDL_OPEN);
+    for s in &page {
+        out.push_str(s);
+    }
+    out.push_str(didl::DIDL_CLOSE);
+    Ok(didl::browse_response(&out, page.len(), total, update_id))
+}
+
+fn browse_local(engine: &Engine, req: &didl::BrowseRequest, base: &str, update_id: u32) -> Result<String, (i32, &'static str)> {
+    let lib = &engine.library;
     let cat = engine.catalog();
     let mut out = String::from(didl::DIDL_OPEN);
     let (total, returned);

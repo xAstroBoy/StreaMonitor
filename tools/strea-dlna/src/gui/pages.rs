@@ -766,6 +766,18 @@ impl App {
         ui.add_space(10.0);
         let sm_status = self.snap.sm.clone();
         let live_port = self.engine.port();
+        let cluster_status = {
+            let peers = self.engine.cluster.peers();
+            let role = if self.engine.cluster.is_main() { "This PC is the main: players connect here." } else { "Another PC is the main: players reach this one through it." };
+            if !self.snap.cfg.cluster.enabled || !self.snap.cfg.ssdp {
+                "Off (needs \"Announce on the network\").".to_owned()
+            } else if peers.is_empty() {
+                "No other instance found yet; serving alone.".to_owned()
+            } else {
+                let names: Vec<String> = peers.iter().map(|p| format!("{}{}", p.label(), if p.hello.main { " (main)" } else { "" })).collect();
+                format!("{role} Fused with: {}.", names.join(", "))
+            }
+        };
         let d = &mut self.draft;
         // the "Application" group acts at once; its wishes are collected here
         let host = self.host.clone();
@@ -802,7 +814,7 @@ impl App {
         }
         scroll(ui, |ui| {
             group(ui, "Server", &mut |ui| {
-                row(ui, "Name shown on players", "Applies after a restart.", |ui| {
+                row(ui, "Name shown on players", "Applies at once; in a cluster players see the main's name.", |ui| {
                     ui.add(egui::TextEdit::singleline(&mut d.cfg.name).desired_width(240.0));
                 });
                 let port_help = if d.cfg.port != live_port { format!("Now on {live_port}; the new port applies after a restart.") } else { "Applies after a restart.".to_owned() };
@@ -814,6 +826,22 @@ impl App {
                 });
                 row(ui, "Favorites folder", "Where a player's \"favorite\" action places its link.", |ui| {
                     ui.add(egui::TextEdit::singleline(&mut d.favorites).desired_width(240.0));
+                });
+            });
+            group(ui, "Cluster (several PCs as one server)", &mut |ui| {
+                ui.label(t::faint(&cluster_status));
+                ui.add_space(4.0);
+                row(ui, "Fuse with other instances", "Instances in the same group show up as one server; if the main goes away another takes over.", |ui| {
+                    t::toggle(ui, &mut d.cfg.cluster.enabled);
+                });
+                row(ui, "Group", "Must be the same on every PC. Changing it changes the server's id on players.", |ui| {
+                    ui.add(egui::TextEdit::singleline(&mut d.cfg.cluster.group).desired_width(240.0));
+                });
+                row(ui, "Priority", "The highest priority is the main; ties go to the machine name.", |ui| {
+                    ui.add(egui::DragValue::new(&mut d.cfg.cluster.priority).range(-100..=100));
+                });
+                row(ui, "Other instances", "Only when multicast does not reach them: 192.168.1.37:8200, ...", |ui| {
+                    ui.add(egui::TextEdit::singleline(&mut d.peers).desired_width(240.0));
                 });
             });
             group(ui, "What players see", &mut |ui| {
@@ -898,6 +926,9 @@ impl App {
                 });
                 row(ui, "Share its downloads folder", "Adds StreaMonitor's downloads folder to the library.", |ui| {
                     t::toggle(ui, &mut d.cfg.streamonitor.auto_add_downloads_dir);
+                });
+                row(ui, "Share the pipeline folders", "unprocessed, unprocessed-2, To Check... next to the downloads folder, new ones too. A folder you remove stays removed.", |ui| {
+                    t::toggle(ui, &mut d.cfg.streamonitor.auto_add_pipeline_dirs);
                 });
                 row(ui, "Check every", "", |ui| {
                     ui.add(secs(&mut d.cfg.streamonitor.poll_secs, 1..=60));

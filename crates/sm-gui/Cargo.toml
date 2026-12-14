@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 sm-core.workspace = true
+sm-update = { path = "../sm-update" }
 tokio.workspace = true
 anyhow.workspace = true
 parking_lot.workspace = true

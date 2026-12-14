@@ -90,6 +90,8 @@ pub struct App {
     cfg_path_buf: String,
     styled: bool,
     shell_installed: bool,
+    /// Minimize button → notification area.
+    tray: Option<sm_tray::TrayWindow>,
 }
 
 impl App {
@@ -123,6 +125,7 @@ impl App {
             show_settings: false,
             styled: false,
             shell_installed: shell::is_installed(),
+            tray: None,
         };
         if app.cfg.auto_sort_on_startup && app.config_loaded {
             app.shared.add_log("[INFO] Auto-sort on startup enabled");
@@ -452,6 +455,16 @@ impl App {
 }
 
 impl eframe::App for App {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Some(t) = &mut self.tray {
+            t.logic(ctx, self.shared.busy());
+            if t.hidden() {
+                // keep sorting progress moving while hidden
+                ctx.request_repaint_after(Duration::from_millis(if self.shared.busy() { 250 } else { 1000 }));
+            }
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         if !self.styled {
@@ -513,7 +526,16 @@ pub fn run(app_config_path: PathBuf) -> Result<(), String> {
             .with_icon(Arc::new(window_icon())),
         ..Default::default()
     };
-    eframe::run_native("Sorter", options, Box::new(move |_cc| Ok(Box::new(App::new(app_config_path))))).map_err(|e| e.to_string())
+    eframe::run_native(
+        "Sorter",
+        options,
+        Box::new(move |cc| {
+            let mut app = App::new(app_config_path);
+            app.tray = Some(sm_tray::TrayWindow::new(&cc.egui_ctx, "Sorter", &window_icon()));
+            Ok(Box::new(app))
+        }),
+    )
+    .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
