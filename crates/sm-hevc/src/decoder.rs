@@ -120,6 +120,15 @@ pub struct Decoder {
     pending: Vec<Pending>,
     cur_tag: Option<u64>,
     last_output: Option<FrameRef>,
+    /// Every decoded picture; one nobody else references any more is reused
+    /// for the next picture instead of allocating (and faulting in) a new one.
+    pool: Vec<FrameRef>,
+    /// Unfiltered plane copy used by SAO.
+    sao_buf: Vec<u16>,
+    /// Worker threads for the in-loop filters of large pictures
+    /// (0 = one per CPU core, at most 8; 1 = filter on the calling thread).
+    pub threads: usize,
+    auto_threads: usize,
     /// Output pictures that reference missing or corrupt pictures instead of
     /// dropping them (FFmpeg AV_CODEC_FLAG_OUTPUT_CORRUPT).
     pub output_corrupt: bool,
@@ -169,6 +178,10 @@ impl Decoder {
             pending: Vec::new(),
             cur_tag: None,
             last_output: None,
+            pool: Vec::new(),
+            sao_buf: Vec::new(),
+            threads: 0,
+            auto_threads: std::thread::available_parallelism().map_or(1, |n| n.get()).min(8),
             output_corrupt: false,
             stats: Stats::default(),
         }
@@ -499,6 +512,7 @@ impl Decoder {
             ct_depth: 0,
             coeffs: Box::new([0; 32 * 32]),
             mc_tmp: Box::new([[0; 80 * 80]; 2]),
+            mc_scratch: crate::inter::McScratch::new(),
         };
         sd.decode_entry()?;
         Ok(())
@@ -561,15 +575,7 @@ impl Decoder {
             keyframe: is_irap(t),
             corrupt: false,
         });
-        let ctbs = (sps.ctb_width * sps.ctb_height) as usize;
-        let mut data = FrameData::new(
-            sps.width as usize,
-            sps.height as usize,
-            sps.bit_depth,
-            sps.min_pu_width as usize,
-            sps.min_pu_height as usize,
-            ctbs,
-        );
+        let mut data = self.alloc_frame(&sps);
         data.poc = poc;
         self.cur = Some(CurPic {
             id,
@@ -591,6 +597,38 @@ impl Decoder {
         let max_dpb = sps.temporal_layer[sps.max_sub_layers as usize - 1].max_dec_pic_buffering;
         self.output_frames(reorder, max_dpb, false);
         Ok(())
+    }
+
+    /// A blank picture for `sps`: a recycled one when a pooled picture is no
+    /// longer referenced. Its sample planes keep old content: decoding
+    /// writes every sample of every decoded CTB (blocks that cannot be
+    /// predicted are set to grey explicitly) and undecoded CTBs are
+    /// concealed, so the result equals that of a freshly allocated picture.
+    fn alloc_frame(&mut self, sps: &Sps) -> FrameData {
+        let ctbs = (sps.ctb_width * sps.ctb_height) as usize;
+        let (w, h) = (sps.width as usize, sps.height as usize);
+        let (mpw, mph) = (sps.min_pu_width as usize, sps.min_pu_height as usize);
+        let fits = |f: &FrameData| {
+            f.planes[0].width == w
+                && f.planes[0].height == h
+                && f.bit_depth == sps.bit_depth
+                && f.min_pu_width == mpw
+                && f.tab_mvf.len() == mpw * mph
+                && f.rpl_tab.len() == ctbs
+        };
+        // drop free pictures of another geometry
+        self.pool.retain(|f| Arc::strong_count(f) > 1 || fits(f));
+        if let Some(i) = self.pool.iter().position(|f| Arc::strong_count(f) == 1 && Arc::weak_count(f) == 0) {
+            if let Ok(mut d) = Arc::try_unwrap(self.pool.swap_remove(i)) {
+                d.tab_mvf.fill(Default::default());
+                d.rpl_tab.fill(0);
+                d.slice_rpl.clear();
+                d.slice_rpl.push([RplInfo::default(); 2]);
+                d.poc = 0;
+                return d;
+            }
+        }
+        FrameData::new(w, h, sps.bit_depth, mpw, mph, ctbs)
     }
 
     fn clear_refs(&mut self) {
@@ -853,10 +891,21 @@ impl Decoder {
             self.conceal(&mut cur, &sps);
         }
         let t = self.tables.as_ref().unwrap();
-        filter::deblock(&sps, &pps, t, &mut cur.data.planes);
-        filter::sao(&sps, &pps, t, &mut cur.data.planes);
+        // threads pay off only once a picture has a few bands of CTB rows
+        let threads = if self.threads != 0 {
+            self.threads
+        } else if (sps.width as usize) * (sps.height as usize) < 640 * 360 {
+            1
+        } else {
+            self.auto_threads
+        };
+        filter::deblock(&sps, &pps, t, &mut cur.data.planes, threads);
+        filter::sao(&sps, &pps, t, &mut cur.data.planes, &mut self.sao_buf, threads);
         let data = Arc::new(cur.data);
         self.last_output = Some(data.clone());
+        if self.pool.len() < 2 * DPB_SLOTS {
+            self.pool.push(data.clone());
+        }
         if let Some(e) = self.dpb.iter_mut().find(|e| e.id == cur.id) {
             e.data = Some(data);
             if missing > 0 {

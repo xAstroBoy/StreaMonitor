@@ -4,7 +4,10 @@
 //! is licensed under the GNU Lesser General Public License, version 2.1 or
 //! later (see LICENSE and NOTICE). Each module names the FFmpeg source file it
 //! was ported from.
-#![forbid(unsafe_code)]
+//!
+//! `unsafe` is confined to the SIMD kernels (`simd`) and the few call sites
+//! that hand them bounds-checked buffers; every other module is safe Rust.
+#![deny(unsafe_code)]
 
 pub mod bits;
 pub mod cabac;
@@ -16,6 +19,8 @@ pub mod frame;
 pub mod inter;
 pub mod intra;
 pub mod ps;
+#[allow(unsafe_code)]
+pub(crate) mod simd;
 pub mod slice;
 pub mod tables;
 pub mod transform;

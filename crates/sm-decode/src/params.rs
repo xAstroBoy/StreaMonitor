@@ -321,9 +321,101 @@ pub fn annexb_nals(data: &[u8]) -> Vec<&[u8]> {
     nals
 }
 
+/// First NAL unit header byte(s) after each start code, lazily: stops as
+/// soon as `f` returns `Some`. Only headers are read, not whole payloads
+/// (parameter sets and SEI come first, so this touches a few bytes).
+fn first_nal_match<T>(data: &[u8], mut f: impl FnMut(&[u8]) -> Option<T>) -> Option<T> {
+    let mut i = 0;
+    while i + 3 < data.len() {
+        // memchr-style skip to the next 0 0 1.
+        let Some(z) = data[i..data.len() - 3].iter().position(|&b| b == 0) else { return None };
+        i += z;
+        if data[i + 1] == 0 && data[i + 2] == 1 {
+            let nal = &data[i + 3..];
+            if let Some(v) = f(nal) {
+                return Some(v);
+            }
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+/// `sps_max_sub_layers_minus1` of the first HEVC SPS in `nals` (Annex B
+/// data or bare parameter sets).
+pub fn hevc_max_temporal_id<'a>(sets: impl IntoIterator<Item = &'a [u8]>) -> Option<u8> {
+    sets.into_iter().find(|n| n.len() > 2 && (n[0] >> 1) & 0x3f == 33).map(|n| (n[2] >> 1) & 7)
+}
+
+/// Same, from an Annex B access unit with in-band parameter sets.
+pub fn hevc_max_temporal_id_annexb(data: &[u8]) -> Option<u8> {
+    first_nal_match(data, |n| (n.len() > 2 && (n[0] >> 1) & 0x3f == 33).then(|| (n[2] >> 1) & 7))
+}
+
+/// True when no later picture can reference this access unit (Annex B), so
+/// a seek that only wants a later picture may skip decoding it:
+///
+/// * H.264: the slices have `nal_ref_idc == 0`.
+/// * HEVC: a sub-layer non-reference type (TRAIL_N, TSA_N, STSA_N, RADL_N,
+///   RASL_N, RSV_VCL_N1x) in the highest temporal sub-layer
+///   (`max_tid`, from the SPS), which no other sub-layer may reference
+///   either. Without a known `max_tid` nothing HEVC is droppable.
+///
+/// Unknown or damaged data is never droppable.
+pub fn is_non_reference(codec: sm_media::Codec, data: &[u8], hevc_max_tid: Option<u8>) -> bool {
+    match codec {
+        sm_media::Codec::H264 => first_nal_match(data, |n| {
+            let h = *n.first()?;
+            let t = h & 0x1f;
+            matches!(t, 1..=5).then_some(t != 5 && h & 0x60 == 0)
+        })
+        .unwrap_or(false),
+        sm_media::Codec::Hevc => {
+            let Some(max_tid) = hevc_max_tid else { return false };
+            first_nal_match(data, |n| {
+            if n.len() < 2 {
+                return None;
+            }
+            let t = (n[0] >> 1) & 0x3f;
+            if t > 31 {
+                return None; // not VCL: keep looking
+            }
+            let tid = (n[1] & 7).saturating_sub(1);
+            Some(t <= 14 && t % 2 == 0 && tid == max_tid)
+            })
+            .unwrap_or(false)
+        }
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn non_reference_pictures() {
+        use sm_media::Codec;
+        // H.264: SEI then a non-reference P slice (nal_ref_idc 0) / a reference one.
+        assert!(is_non_reference(Codec::H264, &[0, 0, 0, 1, 0x06, 5, 0, 0, 1, 0x01, 0x88], None));
+        assert!(!is_non_reference(Codec::H264, &[0, 0, 0, 1, 0x41, 0x9a], None));
+        assert!(!is_non_reference(Codec::H264, &[0, 0, 0, 1, 0x65, 0x88], None)); // IDR
+        assert!(!is_non_reference(Codec::H264, &[0, 0, 0, 1, 0x06, 5], None)); // no slice
+        assert!(!is_non_reference(Codec::H264, &[], None));
+        // HEVC: TRAIL_N tid 0 / TRAIL_R / TRAIL_N in a lower sub-layer.
+        assert!(is_non_reference(Codec::Hevc, &[0, 0, 1, 0x00, 0x01, 0xaf], Some(0)));
+        assert!(!is_non_reference(Codec::Hevc, &[0, 0, 1, 0x00, 0x01, 0xaf], None));
+        assert!(!is_non_reference(Codec::Hevc, &[0, 0, 1, 0x02, 0x01, 0xaf], Some(0)));
+        assert!(!is_non_reference(Codec::Hevc, &[0, 0, 1, 0x00, 0x01, 0xaf], Some(2)));
+        assert!(is_non_reference(Codec::Hevc, &[0, 0, 1, 0x00, 0x03, 0xaf], Some(2)));
+        // AUD first, then the slice.
+        assert!(is_non_reference(Codec::Hevc, &[0, 0, 0, 1, 0x46, 0x01, 0x50, 0, 0, 1, 0x00, 0x01, 0xaf], Some(0)));
+        // SPS with sps_max_sub_layers_minus1 = 2.
+        assert_eq!(hevc_max_temporal_id([&[0x42u8, 0x01, 0x05][..]]), Some(2));
+        assert_eq!(hevc_max_temporal_id_annexb(&[0, 0, 1, 0x40, 0x01, 0x0c, 0, 0, 1, 0x42, 0x01, 0x05]), Some(2));
+    }
 
     #[test]
     fn exp_golomb() {

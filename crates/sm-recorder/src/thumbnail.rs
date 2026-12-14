@@ -59,13 +59,14 @@ pub struct SheetOptions {
     pub jpeg_quality: u8,
     pub header: bool,
     pub timestamps: bool,
-    /// Parallel frame grabs (one decoder thread each).
+    /// Parallel frame grabs (one decoder thread each); 0 = automatic (the
+    /// CPUs, fewer for very large pictures).
     pub jobs: usize,
 }
 
 impl Default for SheetOptions {
     fn default() -> Self {
-        Self { width: 1280, columns: 4, rows: 4, spacing: 0, skip_start_sec: 5.0, format: SheetFormat::Jpeg, jpeg_quality: 92, header: true, timestamps: true, jobs: 4 }
+        Self { width: 1280, columns: 4, rows: 4, spacing: 0, skip_start_sec: 5.0, format: SheetFormat::Jpeg, jpeg_quality: 92, header: true, timestamps: true, jobs: 0 }
     }
 }
 
@@ -416,17 +417,24 @@ fn fill_rect_alpha(img: &mut RgbImage, x: i32, y: i32, w: i32, h: i32, color: [u
 // ── Frame extraction ────────────────────────────────────────────────
 
 struct Frame {
+    /// Timestamp of the decoded picture (what the tile label shows).
     time: f64,
+    /// Index into the slot's [`Slot::candidates`].
+    candidate: usize,
     rgb: Vec<u8>,
     stats: FrameStats,
 }
 
-/// Decode the frame at `time` (the first one at or after it, frame
-/// accurate), scaled straight to the tile size.
-fn grab_frame(grabber: &mut sm_decode::FrameGrabber, time: f64, w: u32, h: u32) -> Option<Frame> {
-    let f = grabber.grab_rgb(time, w, h, sm_decode::Accuracy::Exact).ok()?;
+/// A frame for candidate `candidate` of `slot`, scaled straight to the tile
+/// size: the keyframe just before the candidate time when one is within 8 %
+/// of the slot (one decode; tiles stay in order and distinct), otherwise
+/// the exact frame. Either way `time` is the picture's real timestamp.
+fn grab_frame(grabber: &mut sm_decode::FrameGrabber, slot: &Slot, candidate: usize, w: u32, h: u32) -> Option<Frame> {
+    let time = *slot.candidates().get(candidate)?;
+    let earliest = (time - slot.len * 0.08).max(slot.start);
+    let f = grabber.grab_near_rgb(time, earliest, w, h).ok()?;
     let stats = FrameStats::from_rgb(&f.rgb, w, h);
-    Some(Frame { time, rgb: f.rgb, stats })
+    Some(Frame { time: f.time, candidate, rgb: f.rgb, stats })
 }
 
 /// Probe `video` in-process, in the shape the recorder uses.
@@ -491,33 +499,19 @@ pub fn contact_sheet_with_cancel(video: &Path, output: &Path, opts: &SheetOption
     // A recording still being written has no duration in its header: use
     // the last timestamp in the file instead.
     let Some(duration) = probe.best_duration() else { bail!("{} has no duration (recording not finalized?)", video.display()) };
-    // Fail early (unsupported codec) instead of once per tile.
-    sm_decode::FrameGrabber::open(video).map_err(|e| anyhow::anyhow!("{}: {e}", video.display()))?;
+    // Fail early (unsupported codec) instead of once per tile. The workers
+    // share this grabber's parsed index.
+    let mut grabber = sm_decode::FrameGrabber::open(video).map_err(|e| anyhow::anyhow!("{}: {e}", video.display()))?;
     let (vw, vh) = info.display_size();
     let columns = opts.columns.clamp(1, 16);
     let rows = opts.rows.clamp(1, 16);
     let lay = layout(opts, vw, vh);
     let slots = slots(duration, (columns * rows) as usize, opts.skip_start_sec);
 
-    // Pass 1: the centre frame of every slot, in parallel.
-    let jobs = opts.jobs.clamp(1, 16).min(slots.len().max(1));
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let primary: Vec<parking_lot::Mutex<Option<Frame>>> = slots.iter().map(|_| parking_lot::Mutex::new(None)).collect();
-    std::thread::scope(|scope| {
-        for _ in 0..jobs {
-            scope.spawn(|| {
-                // One open file per worker, reused for all its grabs.
-                let Ok(mut grabber) = sm_decode::FrameGrabber::open(video) else { return };
-                loop {
-                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if i >= slots.len() || cancelled() {
-                        break;
-                    }
-                    *primary[i].lock() = grab_frame(&mut grabber, slots[i].center(), lay.tile_w, lay.tile_h);
-                }
-            });
-        }
-    });
+    // Pass 1: the centre frame of every slot, in parallel (one reader and
+    // decoder per worker; 0 = as many as the CPU and memory allow).
+    let jobs = if opts.jobs == 0 { 0 } else { opts.jobs.min(32) };
+    let mut primary: Vec<Option<Frame>> = grabber.parallel(slots.len(), jobs, cancelled, |g, i| grab_frame(g, &slots[i], 0, lay.tile_w, lay.tile_h)).into_iter().map(Option::flatten).collect();
     if cancelled() {
         bail!("cancelled");
     }
@@ -526,16 +520,15 @@ pub fn contact_sheet_with_cancel(video: &Path, output: &Path, opts: &SheetOption
     // another frame from the same slot.
     let mut chosen: Vec<Option<Frame>> = Vec::with_capacity(slots.len());
     let mut replaced = 0usize;
-    let mut grabber = sm_decode::FrameGrabber::open(video).map_err(|e| anyhow::anyhow!("{}: {e}", video.display()))?;
     for (i, slot) in slots.iter().enumerate() {
         let previous = chosen.iter().rev().flatten().next().map(|f: &Frame| f.stats.clone());
-        let mut candidates: Vec<Frame> = primary[i].lock().take().into_iter().collect();
+        let mut candidates: Vec<Frame> = primary[i].take().into_iter().collect();
         if !candidates.first().is_some_and(|f| acceptable(&f.stats, previous.as_ref())) {
-            for time in slot.candidates().into_iter().skip(1) {
+            for candidate in 1..slot.candidates().len() {
                 if cancelled() {
                     bail!("cancelled");
                 }
-                if let Some(f) = grab_frame(&mut grabber, time, lay.tile_w, lay.tile_h) {
+                if let Some(f) = grab_frame(&mut grabber, slot, candidate, lay.tile_w, lay.tile_h) {
                     let good = acceptable(&f.stats, previous.as_ref());
                     candidates.push(f);
                     if good {
@@ -551,7 +544,7 @@ pub fn contact_sheet_with_cancel(video: &Path, output: &Path, opts: &SheetOption
         let stats: Vec<FrameStats> = candidates.iter().map(|f| f.stats.clone()).collect();
         let pick = pick_frame(&stats, previous.as_ref());
         let frame = candidates.swap_remove(pick);
-        if (frame.time - slot.center()).abs() > 1e-6 {
+        if frame.candidate != 0 {
             replaced += 1;
         }
         chosen.push(Some(frame));
@@ -582,12 +575,11 @@ pub fn contact_sheet_with_cancel(video: &Path, output: &Path, opts: &SheetOption
             fill_rect_alpha(&mut img, x as i32, y as i32, lay.tile_w as i32, lay.tile_h as i32, [38, 41, 48], 1.0);
             continue;
         };
-        for row in 0..lay.tile_h {
-            let src = &frame.rgb[(row * lay.tile_w * 3) as usize..((row + 1) * lay.tile_w * 3) as usize];
-            for col in 0..lay.tile_w {
-                let c = (col * 3) as usize;
-                img.put_pixel(x + col, y + row, Rgb([src[c], src[c + 1], src[c + 2]]));
-            }
+        let (row_bytes, stride) = ((lay.tile_w * 3) as usize, (lay.width * 3) as usize);
+        let canvas: &mut [u8] = &mut img;
+        for (row, src) in frame.rgb.chunks_exact(row_bytes).take(lay.tile_h as usize).enumerate() {
+            let at = (y as usize + row) * stride + x as usize * 3;
+            canvas[at..at + row_bytes].copy_from_slice(src);
         }
         times.push(frame.time);
         if opts.timestamps {
@@ -612,7 +604,12 @@ pub fn contact_sheet_with_cancel(video: &Path, output: &Path, opts: &SheetOption
         let file = std::fs::File::create(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
         let mut writer = std::io::BufWriter::new(file);
         match opts.format {
-            SheetFormat::Jpeg => image::codecs::jpeg::JpegEncoder::new_with_quality(&mut writer, opts.jpeg_quality.clamp(1, 100)).encode_image(&img)?,
+            // SIMD JPEG encoder (several times faster than image's).
+            SheetFormat::Jpeg => {
+                use std::io::Write;
+                let jpeg = sm_decode::encode::jpeg_rgb(img.as_raw(), img.width(), img.height(), opts.jpeg_quality.clamp(1, 100)).map_err(|e| anyhow::anyhow!("{e}"))?;
+                writer.write_all(&jpeg)?;
+            }
             SheetFormat::Webp => img.write_with_encoder(image::codecs::webp::WebPEncoder::new_lossless(&mut writer))?,
             SheetFormat::Png => img.write_with_encoder(image::codecs::png::PngEncoder::new(&mut writer))?,
         }

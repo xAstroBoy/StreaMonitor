@@ -10,7 +10,7 @@
 // the same samples. SAO edge decisions use the restore rules of FFmpeg's
 // sao_edge_restore_1 (the current CTB's slice_loop_filter_across_slices flag).
 
-use crate::ctu::{PicTables, SAO_BAND, SAO_EDGE, SAO_NOT_APPLIED};
+use crate::ctu::{PicTables, SAO_BAND, SAO_NOT_APPLIED};
 use crate::frame::Plane;
 use crate::ps::{Pps, Sps};
 
@@ -80,8 +80,35 @@ fn tc_calc(qp: i32, bs: u8, tc_offset: i32) -> i32 {
 
 /// hevc_loop_filter_luma for one 8-sample edge segment pair. `pix` is the
 /// index of Q0 of the first line, `xs` steps across the edge, `ys` along it.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, unsafe_code)]
 fn loop_filter_luma(
+    d: &mut [u16],
+    pix0: isize,
+    xs: isize,
+    ys: isize,
+    beta: i32,
+    tc_in: [i32; 2],
+    no_p: [bool; 2],
+    no_q: [bool; 2],
+    bd: u32,
+) {
+    #[cfg(target_arch = "x86_64")]
+    if bd <= 10 && crate::simd::has_avx2() {
+        let lo = pix0 - 4 * xs;
+        let hi = pix0 + 7 * ys + 3 * xs;
+        assert!(lo >= 0 && (hi as usize) < d.len());
+        // SAFETY: AVX2 is available and the assert bounds the 8x8
+        // neighbourhood the kernel reads and writes.
+        unsafe {
+            crate::simd::x86::loop_filter_luma(d.as_mut_ptr().offset(pix0), xs, ys, beta, tc_in, no_p, no_q, bd)
+        };
+        return;
+    }
+    loop_filter_luma_c(d, pix0, xs, ys, beta, tc_in, no_p, no_q, bd)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn loop_filter_luma_c(
     d: &mut [u16],
     pix0: isize,
     xs: isize,
@@ -202,138 +229,231 @@ fn loop_filter_chroma(
     }
 }
 
-pub fn deblock(sps: &Sps, pps: &Pps, t: &PicTables, planes: &mut [Plane; 3]) {
-    let cx = Ctx { sps, pps, t };
-    let width = sps.width as i32;
-    let height = sps.height as i32;
-    let bd = sps.bit_depth;
-    let bsw = t.bs_width;
-    let pcmf = (sps.pcm_enabled && sps.pcm_loop_filter_disabled) || pps.transquant_bypass_enable_flag;
-    let vbs = |x: i32, y: i32| -> u8 {
-        if y >= height {
+/// Runs `f` over `tasks` on up to `threads` threads (the caller's thread
+/// included), handing out tasks in order from a shared queue.
+pub(crate) fn run_tasks<T: Send>(tasks: Vec<T>, threads: usize, f: impl Fn(T) + Sync) {
+    let n = threads.min(tasks.len());
+    if n <= 1 {
+        for t in tasks {
+            f(t);
+        }
+        return;
+    }
+    let queue = std::sync::Mutex::new(tasks.into_iter());
+    let work = || loop {
+        let next = queue.lock().unwrap_or_else(|e| e.into_inner()).next();
+        match next {
+            Some(t) => f(t),
+            None => break,
+        }
+    };
+    std::thread::scope(|s| {
+        for _ in 1..n {
+            s.spawn(&work);
+        }
+        work();
+    });
+}
+
+/// Deblocking of one picture; the edge functions take a plane slice that
+/// starts at plane row `row0` (so bands of rows can be filtered in parallel).
+struct Db<'a> {
+    cx: Ctx<'a>,
+    width: i32,
+    height: i32,
+    bd: u32,
+    pcmf: bool,
+}
+
+impl Db<'_> {
+    #[inline]
+    fn vbs(&self, x: i32, y: i32) -> u8 {
+        if y >= self.height {
             return 0;
         }
-        t.vertical_bs[(x as usize + y as usize * bsw) >> 2]
-    };
-    let hbs = |x: i32, y: i32| -> u8 {
-        if x >= width {
+        let t = self.cx.t;
+        t.vertical_bs[(x as usize + y as usize * t.bs_width) >> 2]
+    }
+    #[inline]
+    fn hbs(&self, x: i32, y: i32) -> u8 {
+        if x >= self.width {
             return 0;
         }
-        t.horizontal_bs[(x as usize + y as usize * bsw) >> 2]
-    };
-    let pcm2 = |a: (i32, i32), b: (i32, i32)| -> [bool; 2] {
-        if pcmf {
-            [cx.pcm(a.0, a.1), cx.pcm(b.0, b.1)]
+        let t = self.cx.t;
+        t.horizontal_bs[(x as usize + y as usize * t.bs_width) >> 2]
+    }
+    #[inline]
+    fn pcm2(&self, a: (i32, i32), b: (i32, i32)) -> [bool; 2] {
+        if self.pcmf {
+            [self.cx.pcm(a.0, a.1), self.cx.pcm(b.0, b.1)]
         } else {
             [false; 2]
         }
-    };
+    }
 
-    // Luma, vertical edges then horizontal edges.
-    {
-        let p = &mut planes[0];
-        let stride = p.stride as isize;
-        let mut y = 0;
-        while y < height {
-            let mut x = 8;
-            while x < width {
-                let bs0 = vbs(x, y);
-                let bs1 = vbs(x, y + 4);
-                if bs0 != 0 || bs1 != 0 {
-                    let db = t.deblock[cx.ctb_of(x, y)];
-                    let qp = (cx.qpy(x - 1, y) + cx.qpy(x, y) + 1) >> 1;
-                    let beta = BETATABLE[(qp + db.beta_offset).clamp(0, MAX_QP) as usize] as i32;
-                    let tc = [
-                        if bs0 != 0 { tc_calc(qp, bs0, db.tc_offset) } else { 0 },
-                        if bs1 != 0 { tc_calc(qp, bs1, db.tc_offset) } else { 0 },
-                    ];
-                    let np = pcm2((x - 1, y), (x - 1, y + 4));
-                    let nq = pcm2((x, y), (x, y + 4));
-                    loop_filter_luma(&mut p.data, y as isize * stride + x as isize, 1, stride, beta, tc, np, nq, bd);
-                }
-                x += 8;
+    /// Luma vertical edges of lines y..y+8.
+    fn luma_v(&self, d: &mut [u16], stride: isize, row0: i32, y: i32) {
+        let (cx, t) = (&self.cx, self.cx.t);
+        let mut x = 8;
+        while x < self.width {
+            let bs0 = self.vbs(x, y);
+            let bs1 = self.vbs(x, y + 4);
+            if bs0 != 0 || bs1 != 0 {
+                let db = t.deblock[cx.ctb_of(x, y)];
+                let qp = (cx.qpy(x - 1, y) + cx.qpy(x, y) + 1) >> 1;
+                let beta = BETATABLE[(qp + db.beta_offset).clamp(0, MAX_QP) as usize] as i32;
+                let tc = [
+                    if bs0 != 0 { tc_calc(qp, bs0, db.tc_offset) } else { 0 },
+                    if bs1 != 0 { tc_calc(qp, bs1, db.tc_offset) } else { 0 },
+                ];
+                let np = self.pcm2((x - 1, y), (x - 1, y + 4));
+                let nq = self.pcm2((x, y), (x, y + 4));
+                let pix = (y - row0) as isize * stride + x as isize;
+                loop_filter_luma(d, pix, 1, stride, beta, tc, np, nq, self.bd);
             }
-            y += 8;
-        }
-        let mut y = 8;
-        while y < height {
-            let mut x = 0;
-            while x < width {
-                let bs0 = hbs(x, y);
-                let bs1 = hbs(x + 4, y);
-                if bs0 != 0 || bs1 != 0 {
-                    let db = t.deblock[cx.ctb_of(x, y)];
-                    let qp = (cx.qpy(x, y - 1) + cx.qpy(x, y) + 1) >> 1;
-                    let beta = BETATABLE[(qp + db.beta_offset).clamp(0, MAX_QP) as usize] as i32;
-                    let tc = [
-                        if bs0 != 0 { tc_calc(qp, bs0, db.tc_offset) } else { 0 },
-                        if bs1 != 0 { tc_calc(qp, bs1, db.tc_offset) } else { 0 },
-                    ];
-                    let np = pcm2((x, y - 1), (x + 4, y - 1));
-                    let nq = pcm2((x, y), (x + 4, y));
-                    loop_filter_luma(&mut p.data, y as isize * stride + x as isize, stride, 1, beta, tc, np, nq, bd);
-                }
-                x += 8;
-            }
-            y += 8;
+            x += 8;
         }
     }
 
-    // Chroma (4:2:0): edges on a 16x16 luma grid, bs == 2 only.
-    for c in 1..=2usize {
-        let p = &mut planes[c];
-        let stride = p.stride as isize;
-        let mut y = 0;
-        while y < height {
-            let mut x = 16;
-            while x < width {
-                let bs0 = vbs(x, y);
-                let bs1 = vbs(x, y + 8);
-                if bs0 == 2 || bs1 == 2 {
-                    let db = t.deblock[cx.ctb_of(x, y)];
-                    let qp0 = (cx.qpy(x - 1, y) + cx.qpy(x, y) + 1) >> 1;
-                    let qp1 = (cx.qpy(x - 1, y + 8) + cx.qpy(x, y + 8) + 1) >> 1;
-                    let tc = [
-                        if bs0 == 2 { cx.chroma_tc(qp0, c, db.tc_offset) } else { 0 },
-                        if bs1 == 2 { cx.chroma_tc(qp1, c, db.tc_offset) } else { 0 },
-                    ];
-                    let np = pcm2((x - 1, y), (x - 1, y + 8));
-                    let nq = pcm2((x, y), (x, y + 8));
-                    let base = (y >> 1) as isize * stride + (x >> 1) as isize;
-                    loop_filter_chroma(&mut p.data, base, 1, stride, tc, np, nq, bd);
-                }
-                x += 16;
+    /// Luma horizontal edges at row y (reads rows y-4..y+4).
+    fn luma_h(&self, d: &mut [u16], stride: isize, row0: i32, y: i32) {
+        let (cx, t) = (&self.cx, self.cx.t);
+        let mut x = 0;
+        while x < self.width {
+            let bs0 = self.hbs(x, y);
+            let bs1 = self.hbs(x + 4, y);
+            if bs0 != 0 || bs1 != 0 {
+                let db = t.deblock[cx.ctb_of(x, y)];
+                let qp = (cx.qpy(x, y - 1) + cx.qpy(x, y) + 1) >> 1;
+                let beta = BETATABLE[(qp + db.beta_offset).clamp(0, MAX_QP) as usize] as i32;
+                let tc = [
+                    if bs0 != 0 { tc_calc(qp, bs0, db.tc_offset) } else { 0 },
+                    if bs1 != 0 { tc_calc(qp, bs1, db.tc_offset) } else { 0 },
+                ];
+                let np = self.pcm2((x, y - 1), (x + 4, y - 1));
+                let nq = self.pcm2((x, y), (x + 4, y));
+                let pix = (y - row0) as isize * stride + x as isize;
+                loop_filter_luma(d, pix, stride, 1, beta, tc, np, nq, self.bd);
             }
-            y += 16;
+            x += 8;
         }
-        let mut y = 16;
-        while y < height {
-            let mut x = 0;
-            while x < width {
-                let bs0 = hbs(x, y);
-                let bs1 = hbs(x + 8, y);
-                if bs0 == 2 || bs1 == 2 {
-                    let db = t.deblock[cx.ctb_of(x, y)];
-                    let qp0 = if bs0 == 2 { (cx.qpy(x, y - 1) + cx.qpy(x, y) + 1) >> 1 } else { 0 };
-                    let qp1 = if bs1 == 2 { (cx.qpy(x + 8, y - 1) + cx.qpy(x + 8, y) + 1) >> 1 } else { 0 };
-                    let tc = [
-                        if bs0 == 2 { cx.chroma_tc(qp0, c, db.tc_offset) } else { 0 },
-                        if bs1 == 2 { cx.chroma_tc(qp1, c, db.tc_offset) } else { 0 },
-                    ];
-                    let np = pcm2((x, y - 1), (x + 8, y - 1));
-                    let nq = pcm2((x, y), (x + 8, y));
-                    let base = (y >> 1) as isize * stride + (x >> 1) as isize;
-                    loop_filter_chroma(&mut p.data, base, stride, 1, tc, np, nq, bd);
-                }
-                x += 16;
+    }
+
+    /// Chroma (4:2:0) vertical edges of luma lines y..y+16; `row0` is a
+    /// chroma row.
+    fn chroma_v(&self, c: usize, d: &mut [u16], stride: isize, row0: i32, y: i32) {
+        let (cx, t) = (&self.cx, self.cx.t);
+        let mut x = 16;
+        while x < self.width {
+            let bs0 = self.vbs(x, y);
+            let bs1 = self.vbs(x, y + 8);
+            if bs0 == 2 || bs1 == 2 {
+                let db = t.deblock[cx.ctb_of(x, y)];
+                let qp0 = (cx.qpy(x - 1, y) + cx.qpy(x, y) + 1) >> 1;
+                let qp1 = (cx.qpy(x - 1, y + 8) + cx.qpy(x, y + 8) + 1) >> 1;
+                let tc = [
+                    if bs0 == 2 { cx.chroma_tc(qp0, c, db.tc_offset) } else { 0 },
+                    if bs1 == 2 { cx.chroma_tc(qp1, c, db.tc_offset) } else { 0 },
+                ];
+                let np = self.pcm2((x - 1, y), (x - 1, y + 8));
+                let nq = self.pcm2((x, y), (x, y + 8));
+                let base = ((y >> 1) - row0) as isize * stride + (x >> 1) as isize;
+                loop_filter_chroma(d, base, 1, stride, tc, np, nq, self.bd);
             }
-            y += 16;
+            x += 16;
+        }
+    }
+
+    /// Chroma horizontal edges at luma row y; `row0` is a chroma row.
+    fn chroma_h(&self, c: usize, d: &mut [u16], stride: isize, row0: i32, y: i32) {
+        let (cx, t) = (&self.cx, self.cx.t);
+        let mut x = 0;
+        while x < self.width {
+            let bs0 = self.hbs(x, y);
+            let bs1 = self.hbs(x + 8, y);
+            if bs0 == 2 || bs1 == 2 {
+                let db = t.deblock[cx.ctb_of(x, y)];
+                let qp0 = if bs0 == 2 { (cx.qpy(x, y - 1) + cx.qpy(x, y) + 1) >> 1 } else { 0 };
+                let qp1 = if bs1 == 2 { (cx.qpy(x + 8, y - 1) + cx.qpy(x + 8, y) + 1) >> 1 } else { 0 };
+                let tc = [
+                    if bs0 == 2 { cx.chroma_tc(qp0, c, db.tc_offset) } else { 0 },
+                    if bs1 == 2 { cx.chroma_tc(qp1, c, db.tc_offset) } else { 0 },
+                ];
+                let np = self.pcm2((x, y - 1), (x + 8, y - 1));
+                let nq = self.pcm2((x, y), (x + 8, y));
+                let base = ((y >> 1) - row0) as isize * stride + (x >> 1) as isize;
+                loop_filter_chroma(d, base, stride, 1, tc, np, nq, self.bd);
+            }
+            x += 16;
         }
     }
 }
 
-/// Sample adaptive offset over the whole (deblocked) picture.
-pub fn sao(sps: &Sps, pps: &Pps, t: &PicTables, planes: &mut [Plane; 3]) {
+/// Deblocking of the whole picture: all vertical edges, then all horizontal
+/// edges (the order does not change the result between edges of the same
+/// direction, as their sample neighbourhoods do not overlap).
+///
+/// With `threads > 1` the picture is split into bands of rows (multiples of
+/// 16 luma rows). Each band filters its vertical edges and then the
+/// horizontal edges whose 8-row neighbourhood lies inside it; the
+/// horizontal edges on band boundaries are filtered afterwards.
+pub fn deblock(sps: &Sps, pps: &Pps, t: &PicTables, planes: &mut [Plane; 3], threads: usize) {
+    let db = Db {
+        cx: Ctx { sps, pps, t },
+        width: sps.width as i32,
+        height: sps.height as i32,
+        bd: sps.bit_depth,
+        pcmf: (sps.pcm_enabled && sps.pcm_loop_filter_disabled) || pps.transquant_bypass_enable_flag,
+    };
+    let height = db.height;
+    let n = threads.max(1) as i32;
+    let band = if n == 1 { (height + 15) & !15 } else { ((height / (2 * n) + 15) & !15).max(64) };
+    let band = band.max(16);
+    let strides = [planes[0].stride, planes[1].stride, planes[2].stride];
+
+    let [pl, pcb, pcr] = &mut *planes;
+    let mut tasks: Vec<(usize, i32, &mut [u16])> = Vec::new();
+    for (bi, d) in pl.data.chunks_mut(band as usize * strides[0]).enumerate() {
+        tasks.push((0, bi as i32 * band, d));
+    }
+    for (c, p) in [(1usize, pcb), (2, pcr)] {
+        for (bi, d) in p.data.chunks_mut((band / 2) as usize * strides[c]).enumerate() {
+            tasks.push((c, bi as i32 * band, d));
+        }
+    }
+    run_tasks(tasks, threads, |(c, bs, d)| {
+        let be = (bs + band).min(height);
+        let stride = strides[c] as isize;
+        if c == 0 {
+            for y in (bs..be).step_by(8) {
+                db.luma_v(d, stride, bs, y);
+            }
+            for y in (bs + 8..be).step_by(8) {
+                db.luma_h(d, stride, bs, y);
+            }
+        } else {
+            for y in (bs..be).step_by(16) {
+                db.chroma_v(c, d, stride, bs >> 1, y);
+            }
+            for y in (bs + 16..be).step_by(16) {
+                db.chroma_h(c, d, stride, bs >> 1, y);
+            }
+        }
+    });
+    // horizontal edges on the band boundaries
+    for y in (band..height).step_by(band as usize) {
+        db.luma_h(&mut planes[0].data, strides[0] as isize, 0, y);
+        for c in 1..=2 {
+            db.chroma_h(c, &mut planes[c].data, strides[c] as isize, 0, y);
+        }
+    }
+}
+
+/// Sample adaptive offset over the whole (deblocked) picture. `scratch`
+/// holds the unfiltered copy of the planes (reused across pictures). Bands
+/// of CTB rows are filtered on up to `threads` threads; every band reads
+/// the unfiltered copy and writes only its own rows.
+pub fn sao(sps: &Sps, pps: &Pps, t: &PicTables, planes: &mut [Plane; 3], scratch: &mut Vec<u16>, threads: usize) {
     if !t.sao.iter().any(|s| s.type_idx.iter().any(|&v| v != SAO_NOT_APPLIED)) {
         return;
     }
@@ -377,16 +497,31 @@ pub fn sao(sps: &Sps, pps: &Pps, t: &PicTables, planes: &mut [Plane; 3]) {
         false
     };
 
-    for c in 0..3usize {
-        let src = planes[c].clone();
-        let dst = &mut planes[c];
+    // unfiltered copies of the planes that use SAO
+    let comp_on: [bool; 3] = std::array::from_fn(|c| t.sao.iter().any(|s| s.type_idx[c] != SAO_NOT_APPLIED));
+    scratch.clear();
+    let mut src_off = [0usize; 3];
+    for c in 0..3 {
+        if comp_on[c] {
+            src_off[c] = scratch.len();
+            scratch.extend_from_slice(&planes[c].data);
+        }
+    }
+    let scratch: &[u16] = scratch;
+    let strides = [planes[0].stride, planes[1].stride, planes[2].stride];
+    let lens = [planes[0].data.len(), planes[1].data.len(), planes[2].data.len()];
+
+    // One CTB row `ry` of component `c`; `dst` holds the plane from sample
+    // index `doff` on.
+    let ctb_row = |c: usize, ry: i32, dst: &mut [u16], doff: usize| {
+        let stride = strides[c];
+        let src = &scratch[src_off[c]..src_off[c] + lens[c]];
         let (hs, vs) = (sps.hshift[c], sps.vshift[c]);
         let pw = (sps.width >> hs) as i32;
         let ph = (sps.height >> vs) as i32;
         let ctb_w = (1i32 << sps.log2_ctb_size) >> hs;
         let ctb_h = (1i32 << sps.log2_ctb_size) >> vs;
-        let stride = src.stride;
-        for ry in 0..chh {
+        {
             for rx in 0..cw {
                 let sp = &t.sao[(ry * cw + rx) as usize];
                 let ty = sp.type_idx[c];
@@ -397,55 +532,151 @@ pub fn sao(sps: &Sps, pps: &Pps, t: &PicTables, planes: &mut [Plane; 3]) {
                 let y0 = ry * ctb_h;
                 let w = ctb_w.min(pw - x0);
                 let h = ctb_h.min(ph - y0);
+                if w <= 0 || h <= 0 {
+                    continue;
+                }
                 let ov = sp.offset_val[c];
-                let mut fb = [[false; 3]; 3];
-                if ty == SAO_EDGE {
+                if ty == SAO_BAND {
+                    let offs = [ov[1], ov[2], ov[3], ov[4]];
+                    for y in y0..y0 + h {
+                        let i = y as usize * stride + x0 as usize;
+                        let d = &mut dst[i - doff..i - doff + w as usize];
+                        sao_band_row(d, &src[i..i + w as usize], sp.band_position[c], &offs, bd, maxv);
+                    }
+                } else {
+                    let mut fb = [[false; 3]; 3];
                     for (dy, row) in fb.iter_mut().enumerate() {
                         for (dx, v) in row.iter_mut().enumerate() {
                             *v = forbidden(rx, ry, dx as i32 - 1, dy as i32 - 1);
                         }
                     }
-                }
-                let mut table = [0i32; 32];
-                if ty == SAO_BAND {
-                    for k in 0..4 {
-                        table[((k as i32 + sp.band_position[c]) & 31) as usize] = ov[k + 1];
+                    let eo = (sp.eo_class[c] & 3) as usize;
+                    let tab: [i32; 5] = std::array::from_fn(|e| ov[EDGE_IDX[e]]);
+                    let (pa, pb) = (POS[eo][0], POS[eo][1]);
+                    let oa = pa.1 as isize * stride as isize + pa.0 as isize;
+                    let ob = pb.1 as isize * stride as isize + pb.0 as isize;
+                    // a sample is filtered when both neighbours are inside the
+                    // picture and in a CTB whose samples may be used
+                    let ok = |x: i32, y: i32| -> bool {
+                        let (ax, ay) = (x + pa.0, y + pa.1);
+                        let (bx, by) = (x + pb.0, y + pb.1);
+                        if ax < 0 || ay < 0 || ax >= pw || ay >= ph || bx < 0 || by < 0 || bx >= pw || by >= ph {
+                            return false;
+                        }
+                        let cell = |nx: i32, ny: i32| {
+                            let dx = if nx < x0 { 0 } else if nx >= x0 + w { 2 } else { 1 };
+                            let dy = if ny < y0 { 0 } else if ny >= y0 + h { 2 } else { 1 };
+                            fb[dy][dx]
+                        };
+                        !cell(ax, ay) && !cell(bx, by)
+                    };
+                    let one = |dst: &mut [u16], x: i32, y: i32| {
+                        let i = y as usize * stride + x as usize;
+                        let s = src[i] as i32;
+                        let a = src[(i as isize + oa) as usize] as i32;
+                        let b = src[(i as isize + ob) as usize] as i32;
+                        let d0 = (s > a) as i32 - (s < a) as i32;
+                        let d1 = (s > b) as i32 - (s < b) as i32;
+                        dst[i - doff] = (s + tab[(2 + d0 + d1) as usize]).clamp(0, maxv) as u16;
+                    };
+                    for y in y0..y0 + h {
+                        if w >= 3 {
+                            // all samples strictly inside the row share the
+                            // neighbour classification of x0 + 1
+                            if ok(x0 + 1, y) {
+                                let i = y as usize * stride + x0 as usize + 1;
+                                let n = w as usize - 2;
+                                sao_edge_row(&mut dst[i - doff..i - doff + n], src, i, n, oa, ob, &tab, maxv);
+                            }
+                            for x in [x0, x0 + w - 1] {
+                                if ok(x, y) {
+                                    one(dst, x, y);
+                                }
+                            }
+                        } else {
+                            for x in x0..x0 + w {
+                                if ok(x, y) {
+                                    one(dst, x, y);
+                                }
+                            }
+                        }
                     }
                 }
-                let eo = (sp.eo_class[c] & 3) as usize;
-                for y in y0..y0 + h {
-                    for x in x0..x0 + w {
-                        if tqb && cx.pcm(x << hs, y << vs) {
-                            continue;
+                if tqb {
+                    // lossless / PCM samples keep their deblocked value
+                    for y in y0..y0 + h {
+                        for x in x0..x0 + w {
+                            if cx.pcm(x << hs, y << vs) {
+                                let i = y as usize * stride + x as usize;
+                                dst[i - doff] = src[i];
+                            }
                         }
-                        let i = y as usize * stride + x as usize;
-                        let s = src.data[i] as i32;
-                        let v = if ty == SAO_BAND {
-                            s + table[((s >> (bd - 5)) & 31) as usize]
-                        } else {
-                            let (ax, ay) = (x + POS[eo][0].0, y + POS[eo][0].1);
-                            let (bx, by) = (x + POS[eo][1].0, y + POS[eo][1].1);
-                            let cell = |nx: i32, ny: i32| {
-                                let dx = if nx < x0 { 0 } else if nx >= x0 + w { 2 } else { 1 };
-                                let dy = if ny < y0 { 0 } else if ny >= y0 + h { 2 } else { 1 };
-                                fb[dy][dx]
-                            };
-                            if ax < 0 || ay < 0 || ax >= pw || ay >= ph || bx < 0 || by < 0 || bx >= pw || by >= ph {
-                                continue;
-                            }
-                            if cell(ax, ay) || cell(bx, by) {
-                                continue;
-                            }
-                            let a = src.data[ay as usize * stride + ax as usize] as i32;
-                            let b = src.data[by as usize * stride + bx as usize] as i32;
-                            let d0 = (s > a) as i32 - (s < a) as i32;
-                            let d1 = (s > b) as i32 - (s < b) as i32;
-                            s + ov[EDGE_IDX[(2 + d0 + d1) as usize]]
-                        };
-                        dst.data[i] = v.clamp(0, maxv) as u16;
                     }
                 }
             }
         }
+    };
+
+    // bands of CTB rows, one task each
+    let n = threads.max(1) as i32;
+    let band = if n == 1 { chh } else { (chh / (2 * n)).max(1) };
+    let mut tasks: Vec<(usize, i32, &mut [u16])> = Vec::new();
+    for (c, p) in planes.iter_mut().enumerate() {
+        if !comp_on[c] {
+            continue;
+        }
+        let ctb_h = ((1i32 << sps.log2_ctb_size) >> sps.vshift[c]) as usize;
+        for (bi, d) in p.data.chunks_mut(band as usize * ctb_h * p.stride).enumerate() {
+            tasks.push((c, bi as i32 * band, d));
+        }
+    }
+    run_tasks(tasks, threads, |(c, ry0, d)| {
+        let ctb_h = ((1i32 << sps.log2_ctb_size) >> sps.vshift[c]) as usize;
+        let doff = ry0 as usize * ctb_h * strides[c];
+        for ry in ry0..(ry0 + band).min(chh) {
+            ctb_row(c, ry, d, doff);
+        }
+    });
+}
+
+#[allow(unsafe_code)]
+fn sao_band_row(dst: &mut [u16], src: &[u16], band_pos: i32, offs: &[i32; 4], bd: u32, maxv: i32) {
+    let n = dst.len().min(src.len());
+    #[cfg(target_arch = "x86_64")]
+    if crate::simd::has_avx2() {
+        // SAFETY: AVX2 is available; both slices hold `n` samples.
+        unsafe { crate::simd::x86::sao_band(dst.as_mut_ptr(), src.as_ptr(), n, band_pos, offs, bd as i32 - 5, maxv) };
+        return;
+    }
+    let mut table = [0i32; 32];
+    for k in 0..4 {
+        table[((k as i32 + band_pos) & 31) as usize] = offs[k];
+    }
+    for (d, &s) in dst[..n].iter_mut().zip(&src[..n]) {
+        let s = s as i32;
+        *d = (s + table[((s >> (bd - 5)) & 31) as usize]).clamp(0, maxv) as u16;
+    }
+}
+
+/// Edge offset of the `n` samples `src[i..i + n]` into `dst[..n]`
+/// (neighbours at `+ oa` and `+ ob`, all inside `src`).
+#[allow(unsafe_code, clippy::too_many_arguments)]
+fn sao_edge_row(dst: &mut [u16], src: &[u16], i: usize, n: usize, oa: isize, ob: isize, tab: &[i32; 5], maxv: i32) {
+    let lo = i as isize + oa.min(ob).min(0);
+    let hi = (i + n) as isize + oa.max(ob).max(0);
+    assert!(lo >= 0 && hi as usize <= src.len() && n <= dst.len());
+    #[cfg(target_arch = "x86_64")]
+    if crate::simd::has_avx2() {
+        // SAFETY: AVX2 is available and the assert bounds every access.
+        unsafe { crate::simd::x86::sao_edge(dst.as_mut_ptr(), src.as_ptr().add(i), n, oa, ob, tab, maxv) };
+        return;
+    }
+    for (j, k) in (i..i + n).enumerate() {
+        let s = src[k] as i32;
+        let a = src[(k as isize + oa) as usize] as i32;
+        let b = src[(k as isize + ob) as usize] as i32;
+        let d0 = (s > a) as i32 - (s < a) as i32;
+        let d1 = (s > b) as i32 - (s < b) as i32;
+        dst[j] = (s + tab[(2 + d0 + d1) as usize]).clamp(0, maxv) as u16;
     }
 }

@@ -21,9 +21,13 @@
 //! * tiles whose whole slot is black / frozen (black intro, static "offline"
 //!   card) are moved to the gaps between good tiles (see
 //!   [`relocation_times`]) and the grid is laid out chronologically
-//! * seeks are frame-accurate, so the timestamp label matches the picture
-//!   (the original snapped to the previous keyframe, which repeated tiles
-//!   on long-GOP files)
+//! * every tile is labelled with its picture's real timestamp: the keyframe
+//!   just before a candidate time when one lies within 8 % of the slot
+//!   interval (one decode), otherwise the frame-accurate picture (the
+//!   original snapped to the previous keyframe whatever the distance,
+//!   which repeated tiles on long-GOP files)
+//! * the tiles are decoded in parallel, one reader and decoder per worker
+//!   thread
 //! * two-line header: file name, then duration, resolution, codec, fps,
 //!   size and bitrate
 //! * every tile carries its (actual) timestamp
@@ -390,13 +394,15 @@ pub fn jpeg_quality_from_qscale(q: i32) -> u8 {
 
 // ── Frame extraction ────────────────────────────────────────────────
 
-/// Decode the frame at `time` seconds (frame-accurate, in-process),
-/// Lanczos-scaled to `w` x `h`, as packed RGB24.
-fn grab_frame(grabber: &mut sm_decode::FrameGrabber, time: f64, w: i32, h: i32) -> Result<Vec<u8>> {
+/// Decode a frame for `time` seconds (in-process), Lanczos-scaled to
+/// `w` x `h`, as packed RGB24, with the picture's real timestamp. The
+/// keyframe just before `time` is used when it is no more than `window`
+/// seconds earlier (one decode instead of a GOP), otherwise the exact frame.
+fn grab_frame(grabber: &mut sm_decode::FrameGrabber, time: f64, window: f64, w: i32, h: i32) -> Result<(f64, Vec<u8>)> {
     let frame = grabber
-        .grab_rgb(time, w.max(1) as u32, h.max(1) as u32, sm_decode::Accuracy::Exact)
+        .grab_near_rgb(time, time - window.max(0.0), w.max(1) as u32, h.max(1) as u32)
         .map_err(|e| anyhow!("no frame decoded at {}: {e}", format_time(time)))?;
-    Ok(frame.rgb)
+    Ok((frame.time, frame.rgb))
 }
 
 // ── Public API ──────────────────────────────────────────────────────
@@ -410,7 +416,7 @@ pub fn contact_sheet(
     output: &Path,
     cfg: &ThumbnailConfig,
     log: &dyn Fn(&str),
-    cancel: &dyn Fn() -> bool,
+    cancel: &(dyn Fn() -> bool + Sync),
 ) -> Result<SheetInfo> {
     // 1-3. Probe input
     let info = media::probe(video).with_context(|| format!("failed to open {}", video.display()))?;
@@ -449,9 +455,24 @@ pub fn contact_sheet(
     let mut prev: Option<FrameStats> = None;
     let filtering = cfg.skip_black || cfg.skip_duplicates;
     let mut tiles: Vec<Tile> = Vec::with_capacity(slots.len());
+    // A keyframe this close before a candidate time stands in for it: one
+    // decode instead of a GOP, and candidates (0.12 intervals apart at
+    // least) stay distinct and inside their slot.
+    let window = interval * 0.08;
 
-    // Pass 1: best frame inside every slot.
-    for &slot in slots.iter() {
+    // Pass 1a: the first candidate of every slot, decoded in parallel (one
+    // reader + decoder per worker thread, sharing the parsed index).
+    let mut primary: Vec<Option<Result<(f64, Vec<u8>)>>> = grabber.parallel(slots.len(), 0, cancel, |g, i| {
+        let t = candidate_times(slots[i], interval, duration, 1)[0];
+        grab_frame(g, t, window, l.thumb_w, l.thumb_h)
+    });
+    if cancel() {
+        bail!("cancelled by user");
+    }
+
+    // Pass 1b: in order, the best frame inside every slot (further
+    // candidates only where the first one is black or a duplicate).
+    for (si, &slot) in slots.iter().enumerate() {
         if cancel() {
             bail!("cancelled by user");
         }
@@ -460,13 +481,16 @@ pub fn contact_sheet(
         let mut best_good = false;
 
         for (ci, &t) in candidate_times(slot, interval, duration, n_cand).iter().enumerate() {
-            if ci > 0 {
+            let grabbed = if ci == 0 {
+                primary[si].take().unwrap_or_else(|| Err(anyhow!("not decoded")))
+            } else {
                 if retry_budget <= 0 || cancel() {
                     break;
                 }
                 retry_budget -= 1;
-            }
-            let Ok(rgb) = grab_frame(&mut grabber, t, l.thumb_w, l.thumb_h) else {
+                grab_frame(&mut grabber, t, window, l.thumb_w, l.thumb_h)
+            };
+            let Ok((t, rgb)) = grabbed else {
                 continue;
             };
             let stats = analyze_frame(&rgb, l.thumb_w as usize, l.thumb_h as usize);
@@ -514,14 +538,17 @@ pub fn contact_sheet(
         let mut replaced = 0usize;
         // A few spare timestamps cover replacements that are rejected too.
         let spare = bad.len() / 2 + 1;
-        for t in relocation_times(&plan, bad.len() + spare, min_gap) {
+        let times = if bad.is_empty() { Vec::new() } else { relocation_times(&plan, bad.len() + spare, min_gap) };
+        // All replacement candidates at once, in parallel; judged in order below.
+        let mut grabbed = grabber.parallel(times.len(), 0, cancel, |g, i| grab_frame(g, times[i], min_gap * 0.5, l.thumb_w, l.thumb_h));
+        for slot in grabbed.iter_mut() {
             if replaced >= bad.len() {
                 break;
             }
             if cancel() {
                 bail!("cancelled by user");
             }
-            let Ok(rgb) = grab_frame(&mut grabber, t, l.thumb_w, l.thumb_h) else {
+            let Some(Ok((t, rgb))) = slot.take() else {
                 continue;
             };
             let stats = analyze_frame(&rgb, l.thumb_w as usize, l.thumb_h as usize);
@@ -601,25 +628,17 @@ pub fn contact_sheet(
         fs,
     );
 
-    // 10. Encode JPEG
-    let file = std::fs::File::create(output)
-        .with_context(|| format!("cannot create {}", output.display()))?;
-    let mut writer = std::io::BufWriter::new(file);
-    let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(
-        &mut writer,
-        jpeg_quality_from_qscale(cfg.quality),
-    );
-    let encoded = image::ImageEncoder::write_image(
-        encoder,
+    // 10. Encode JPEG (SIMD encoder), then write it in one go.
+    let jpeg = sm_decode::encode::jpeg_rgb(
         &canvas.data,
         l.total_w as u32,
         l.total_h as u32,
-        image::ExtendedColorType::Rgb8,
-    );
-    drop(writer);
-    if let Err(e) = encoded {
+        jpeg_quality_from_qscale(cfg.quality),
+    )
+    .map_err(|e| anyhow!("JPEG encoding failed: {e}"))?;
+    if let Err(e) = std::fs::write(output, &jpeg) {
         let _ = std::fs::remove_file(output);
-        bail!("JPEG encoding failed: {e}");
+        return Err(e).with_context(|| format!("cannot create {}", output.display()));
     }
 
     log(&format!(

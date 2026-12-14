@@ -9,9 +9,13 @@ use std::mem::ManuallyDrop;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use windows::core::{Interface, GUID, PWSTR};
+use windows::Win32::Foundation::{HMODULE, LUID};
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1};
+use windows::Win32::Graphics::Direct3D11::{D3D11CreateDevice, ID3D11Device, ID3D11Multithread, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION};
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_MULTITHREADED};
-use windows::Win32::System::Variant::{VARIANT, VARENUM, VT_UI4, VT_UI8};
+use windows::Win32::System::Variant::{VARIANT, VARENUM, VT_BOOL, VT_UI4, VT_UI8};
 
 type WResult<T> = windows::core::Result<T>;
 
@@ -20,7 +24,7 @@ fn err(what: &str, e: windows::core::Error) -> String {
 }
 
 /// Start COM (MTA) on this thread and Media Foundation once per process.
-fn startup() -> Result<(), String> {
+pub(crate) fn startup() -> Result<(), String> {
     // SAFETY: plain COM / MF initialisation calls.
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -152,6 +156,136 @@ fn sample_bytes(s: &IMFSample) -> WResult<Vec<u8>> {
         let v = std::slice::from_raw_parts(p, len as usize).to_vec();
         buf.Unlock()?;
         Ok(v)
+    }
+}
+
+/// Write `pic` as NV12 at `dst`: `pitch` bytes per row, the interleaved
+/// chroma plane `uv_offset` bytes after the start.
+///
+/// # Safety
+/// `dst` must be writable for `uv_offset + pitch * ceil(h/2)` bytes, and
+/// `pitch >= width`, `uv_offset >= pitch * height`.
+unsafe fn write_nv12(pic: &HostPic, dst: *mut u8, pitch: usize, uv_offset: usize) {
+    let (w, h) = (pic.width as usize, pic.height as usize);
+    let (cw, ch) = pic.chroma_dims();
+    for r in 0..h {
+        // SAFETY: row r lies inside the buffer (caller contract).
+        let row = unsafe { std::slice::from_raw_parts_mut(dst.add(r * pitch), w) };
+        row.copy_from_slice(&pic.y[r * w..r * w + w]);
+    }
+    for r in 0..ch {
+        // SAFETY: chroma row r lies inside the buffer (caller contract).
+        let row = unsafe { std::slice::from_raw_parts_mut(dst.add(uv_offset + r * pitch), cw * 2) };
+        crate::filters::interleave_uv(&pic.u[r * cw..r * cw + cw], &pic.v[r * cw..r * cw + cw], row);
+    }
+}
+
+/// An NV12 sample in system memory (stride = width).
+fn nv12_memory_sample(pic: &HostPic) -> WResult<IMFSample> {
+    let (w, h) = (pic.width as usize, pic.height as usize);
+    let len = w * h + w.div_ceil(2) * 2 * h.div_ceil(2);
+    // SAFETY: the buffer is `len` bytes, exactly what write_nv12 fills.
+    unsafe {
+        let buf = MFCreateMemoryBuffer(len as u32)?;
+        let mut p = std::ptr::null_mut();
+        buf.Lock(&mut p, None, None)?;
+        write_nv12(pic, p, w, w * h);
+        buf.Unlock()?;
+        buf.SetCurrentLength(len as u32)?;
+        let s = MFCreateSample()?;
+        s.AddBuffer(&buf)?;
+        Ok(s)
+    }
+}
+
+/// Direct3D 11 device shared with a hardware encoder MFT: input pictures
+/// are uploaded into pooled NV12 textures (a sample allocator recycles
+/// them once the encoder releases a sample), so the MFT reads GPU memory
+/// and does no copy of its own.
+struct D3d {
+    _device: ID3D11Device,
+    manager: IMFDXGIDeviceManager,
+    alloc: Option<IMFVideoSampleAllocatorEx>,
+}
+
+impl D3d {
+    /// A device on the MFT's adapter (`MFT_ENUM_ADAPTER_LUID`), or the
+    /// default hardware adapter.
+    fn new(luid: Option<u64>) -> Result<D3d, String> {
+        // SAFETY: plain DXGI / D3D11 / MF creation calls.
+        unsafe {
+            let adapter: Option<IDXGIAdapter> = luid.and_then(|l| {
+                let f: IDXGIFactory4 = CreateDXGIFactory1().ok()?;
+                f.EnumAdapterByLuid(LUID { LowPart: l as u32, HighPart: (l >> 32) as i32 }).ok()
+            });
+            let driver = if adapter.is_some() { D3D_DRIVER_TYPE_UNKNOWN } else { D3D_DRIVER_TYPE_HARDWARE };
+            let mut dev: Option<ID3D11Device> = None;
+            D3D11CreateDevice(
+                adapter.as_ref(),
+                driver,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                Some(&[D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0]),
+                D3D11_SDK_VERSION,
+                Some(&mut dev),
+                None,
+                None,
+            )
+            .map_err(|e| err("D3D11CreateDevice", e))?;
+            let dev = dev.ok_or("no D3D11 device")?;
+            if let Ok(mt) = dev.cast::<ID3D11Multithread>() {
+                let _ = mt.SetMultithreadProtected(true);
+            }
+            let mut token = 0u32;
+            let mut mgr: Option<IMFDXGIDeviceManager> = None;
+            MFCreateDXGIDeviceManager(&mut token, &mut mgr).map_err(|e| err("MFCreateDXGIDeviceManager", e))?;
+            let mgr = mgr.ok_or("no DXGI device manager")?;
+            mgr.ResetDevice(&dev, token).map_err(|e| err("ResetDevice", e))?;
+            Ok(D3d { _device: dev, manager: mgr, alloc: None })
+        }
+    }
+
+    /// Pool of input textures of the negotiated input type.
+    fn init_allocator(&mut self, input: &IMFMediaType) -> Result<(), String> {
+        // SAFETY: COM creation and configuration of the allocator.
+        unsafe {
+            let mut raw = std::ptr::null_mut();
+            MFCreateVideoSampleAllocatorEx(&IMFVideoSampleAllocatorEx::IID, &mut raw).map_err(|e| err("sample allocator", e))?;
+            let alloc = IMFVideoSampleAllocatorEx::from_raw(raw);
+            alloc.SetDirectXManager(&self.manager).map_err(|e| err("sample allocator device", e))?;
+            let mut attrs: Option<IMFAttributes> = None;
+            MFCreateAttributes(&mut attrs, 1).map_err(|e| err("attributes", e))?;
+            alloc.InitializeSampleAllocatorEx(4, 32, attrs.as_ref(), input).map_err(|e| err("sample allocator init", e))?;
+            self.alloc = Some(alloc);
+        }
+        Ok(())
+    }
+
+    /// Upload `pic` into a pooled texture. `None`: the pool is empty (the
+    /// encoder still holds every texture) or the upload failed.
+    fn sample(&self, pic: &HostPic) -> Option<IMFSample> {
+        let alloc = self.alloc.as_ref()?;
+        // SAFETY: lock the texture's 2D buffer and fill it within its pitch.
+        unsafe {
+            let s = alloc.AllocateSample().ok()?;
+            let b2: IMF2DBuffer2 = s.GetBufferByIndex(0).ok()?.cast().ok()?;
+            let (mut p, mut start) = (std::ptr::null_mut(), std::ptr::null_mut());
+            let (mut pitch, mut len) = (0i32, 0u32);
+            b2.Lock2DSize(MF2DBuffer_LockFlags_Write, &mut p, &mut pitch, &mut start, &mut len).ok()?;
+            // The texture may be taller than the picture (alignment): the
+            // chroma plane starts after the texture's own luma rows, i.e.
+            // two thirds of the locked rows.
+            let (w, h) = (pic.width as usize, pic.height as usize);
+            let pitch = pitch.max(0) as usize;
+            let rows = if pitch > 0 { len as usize / pitch } else { 0 };
+            let tex_h = (rows * 2 / 3).max(h);
+            let ok = pitch >= w && !p.is_null() && p == start && pitch * tex_h + pitch * h.div_ceil(2) <= len as usize;
+            if ok {
+                write_nv12(pic, p, pitch, pitch * tex_h);
+            }
+            let _ = b2.Unlock2D();
+            ok.then_some(s)
+        }
     }
 }
 
@@ -363,6 +497,8 @@ pub struct MfVideoEncoder {
     last: Option<HostPic>,
     seq_header: Vec<u8>,
     sent_header: bool,
+    // Dropped after `mft` (field order): the MFT releases its samples first.
+    d3d: Option<D3d>,
 }
 
 // SAFETY: COM objects live in the MTA and are used through `&mut self`.
@@ -391,6 +527,29 @@ impl MfVideoEncoder {
         let mut mft = Mft::new(pick)?;
         let qp = spec.rc.qp() as u64;
         let fps = p.fps.max(1);
+        let hardware = info.is_some();
+        // Hardware MFTs that are D3D11-aware get our device before any media
+        // type is set (the order the MFT documentation requires).
+        let mut d3d = None;
+        if hardware && std::env::var("STRIPHELPER_MF_D3D").as_deref() != Ok("0") {
+            // SAFETY: attribute queries and one message to the MFT we own.
+            unsafe {
+                let aware = mft.t.GetAttributes().ok().map(|a| a.GetUINT32(&MF_SA_D3D11_AWARE).unwrap_or(0) != 0).unwrap_or(false);
+                if aware {
+                    let luid = pick.GetUINT64(&MFT_ENUM_ADAPTER_LUID).ok();
+                    if let Ok(d) = D3d::new(luid) {
+                        if mft.t.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, d.manager.as_raw() as usize).is_ok() {
+                            d3d = Some(d);
+                        }
+                    }
+                }
+            }
+        }
+        // QualityVsSpeed (0 = fastest preset, 100 = best); the QP / quality
+        // target still sets the picture quality. Measured on NVIDIA's H.264
+        // MFT (1080p30): 0 → 190 fps, 33 → 139 fps, 66 → 106 fps, for +3 %
+        // size and -0.0005 SSIM at 0. Microsoft's software MFT ignores it.
+        let speed = std::env::var("STRIPHELPER_MF_SPEED").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0).min(100);
         // SAFETY: COM configuration of the transform we own.
         unsafe {
             if let Ok(api) = mft.t.cast::<ICodecAPI>() {
@@ -399,6 +558,13 @@ impl MfVideoEncoder {
                 set_codec_api(&api, &CODECAPI_AVEncVideoEncodeQP, VT_UI8, qp | (qp << 16) | (qp << 32));
                 set_codec_api(&api, &CODECAPI_AVEncMPVGOPSize, VT_UI4, GOP as u64);
                 set_codec_api(&api, &CODECAPI_AVEncMPVDefaultBPictureCount, VT_UI4, 0);
+                set_codec_api(&api, &CODECAPI_AVEncCommonQualityVsSpeed, VT_UI4, speed as u64);
+                // Throughput, not latency: let the encoder queue and pipeline.
+                set_codec_api(&api, &CODECAPI_AVLowLatencyMode, VT_BOOL, 0);
+                if !hardware {
+                    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(64);
+                    set_codec_api(&api, &CODECAPI_AVEncNumWorkerThreads, VT_UI4, cores as u64);
+                }
             }
             let out = MFCreateMediaType().map_err(|e| err("media type", e))?;
             out.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).ok();
@@ -444,10 +610,30 @@ impl MfVideoEncoder {
             if let Ok(api) = mft.t.cast::<ICodecAPI>() {
                 set_codec_api(&api, &CODECAPI_AVEncMPVDefaultBPictureCount, VT_UI4, 0);
             }
+            if let Some(d) = d3d.as_mut() {
+                if let Ok(t) = mft.t.GetInputCurrentType(0) {
+                    // Without a texture pool, frames go in system memory
+                    // (the MFT keeps the device and uploads them itself).
+                    let _ = d.init_allocator(&t);
+                }
+            }
         }
         let seq_header = unsafe { mft.t.GetOutputCurrentType(0) }.ok().map(|t| blob(&t, &MF_MT_MPEG_SEQUENCE_HEADER)).unwrap_or_default();
         mft.start()?;
-        Ok(MfVideoEncoder { mft, codec, p, frame: 0, last: None, seq_header, sent_header: false })
+        let e = MfVideoEncoder { mft, codec, p, frame: 0, last: None, seq_header, sent_header: false, d3d };
+        if std::env::var_os("STRIPHELPER_MF_DEBUG").is_some() {
+            eprintln!("mf encoder: hardware={hardware} async={} input={} speed={speed}", e.mft.events.is_some(), e.input_path());
+        }
+        Ok(e)
+    }
+
+    /// "d3d11 textures" / "system memory": how input reaches the MFT (log).
+    pub fn input_path(&self) -> &'static str {
+        if self.d3d.as_ref().is_some_and(|d| d.alloc.is_some()) {
+            "d3d11 textures"
+        } else {
+            "system memory"
+        }
     }
 
     fn convert(&mut self, samples: Vec<IMFSample>) -> Result<Vec<EncodedFrame>, String> {
@@ -480,7 +666,15 @@ impl MfVideoEncoder {
         let time = self.frame * 10_000_000 / fps;
         let dur = (self.frame + 1) * 10_000_000 / fps - time;
         self.frame += 1;
-        let s = make_buffer_sample(&pic.to_nv12(), time, dur).map_err(|e| err("input sample", e))?;
+        let s = match self.d3d.as_ref().and_then(|d| d.sample(pic)) {
+            Some(s) => s,
+            None => nv12_memory_sample(pic).map_err(|e| err("input sample", e))?,
+        };
+        // SAFETY: timestamps on the sample we own.
+        unsafe {
+            s.SetSampleTime(time).map_err(|e| err("input sample", e))?;
+            s.SetSampleDuration(dur).map_err(|e| err("input sample", e))?;
+        }
         let mut got = Vec::new();
         self.mft.push(&s, &mut got)?;
         self.convert(got)
@@ -518,6 +712,14 @@ impl VideoEncoder for MfVideoEncoder {
                 out
             }
         }
+    }
+    fn encode_owned(&mut self, pic: HostPic) -> Result<Vec<EncodedFrame>, String> {
+        if pic.width != self.p.width || pic.height != self.p.height {
+            return Err(format!("picture {}x{} does not match encoder {}x{}", pic.width, pic.height, self.p.width, self.p.height));
+        }
+        let out = self.encode_host(&pic)?;
+        self.last = Some(pic);
+        Ok(out)
     }
     fn flush(&mut self) -> Result<Vec<EncodedFrame>, String> {
         let mut got = Vec::new();

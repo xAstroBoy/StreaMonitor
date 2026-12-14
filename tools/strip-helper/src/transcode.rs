@@ -4,7 +4,10 @@
 //!
 //! Video: NVDEC → NVENC entirely in GPU memory when the rung is NVENC and
 //! the source suits it (H.264 / HEVC, TV range); otherwise `sm-decode`
-//! (OpenH264 / HEVC / NVDEC to system memory) → filters → any encoder.
+//! (OpenH264 / HEVC / NVDEC to system memory) → filters → any encoder, as a
+//! threaded pipeline: decode (GOP-parallel, [`crate::pardec`], or one
+//! decoder thread) → demux / CFR thread → filter thread → encoder thread,
+//! joined by bounded queues.
 //! Audio: symphonia AAC → remix / resample / align → AAC-LC, always
 //! 48 kHz stereo; a silent track when the source has none.
 
@@ -13,11 +16,14 @@ use crate::avout::AvWriter;
 use crate::enc::{self, cuda, nvdec::NvDecoder, Caps, EncodeParams, EncodedFrame, EncoderSpec, HostPic, Picture, VideoEncoder};
 use crate::filters::{self, Cfr, Slot};
 use crate::media::{next_packet, open_reader, PResult, PipeError};
+use crate::pardec::{self, ParDecoder};
 use sm_media::{Codec, TrackInfo, TrackKind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::Arc;
-use std::time::Instant;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 /// How output timestamps are made.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,26 +147,235 @@ fn source_size(s: &Src) -> Option<(u32, u32)> {
     (info.sig.v_w > 0 && info.sig.v_h > 0).then_some((info.sig.v_w as u32, info.sig.v_h as u32))
 }
 
+/// Bytes of decoded pictures the GOP-parallel decoder may hold ahead of
+/// the encoder (`STRIPHELPER_DEC_MB` overrides, in MiB).
+fn dec_budget() -> usize {
+    let mb = std::env::var("STRIPHELPER_DEC_MB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(512);
+    mb.clamp(64, 8192) << 20
+}
+
+/// Pictures queued between two pipeline stages (each 1080p I420 picture is
+/// 3 MB: two queues of this depth stay under ~50 MB).
+const QUEUE: usize = 8;
+
+/// Work for the filter / encoder threads, in output order.
+enum VJob {
+    /// A new picture; `true`: full range, convert to TV range first.
+    Pic(HostPic, bool),
+    /// The previous picture again (CFR duplicate).
+    Dup,
+    /// End of stream: return everything still queued.
+    Flush,
+}
+
+/// The system-memory half of the video path on its own threads:
+/// main (demux, decode, CFR) → filter thread (range, scale, pad) → encoder
+/// thread. Bounded queues keep the stages running concurrently, so the
+/// encoder never waits for a decode that a previous stage could have done
+/// while it was busy.
+struct EncStage {
+    tx: Option<SyncSender<VJob>>,
+    rx: Receiver<Result<Vec<EncodedFrame>, String>>,
+    abort: Arc<AtomicBool>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl EncStage {
+    fn new(mut enc: Box<dyn VideoEncoder>, w: u32, h: u32) -> Self {
+        let (tx, frx) = sync_channel::<VJob>(QUEUE);
+        let (etx, erx) = sync_channel::<VJob>(QUEUE);
+        let (rtx, rx) = channel();
+        let abort = Arc::new(AtomicBool::new(false));
+        let a = abort.clone();
+        let filter = std::thread::Builder::new()
+            .name("transcode-filter".into())
+            .spawn(move || {
+                let mut resizer = fast_image_resize::Resizer::new();
+                let mut scratch = None;
+                for job in frx {
+                    if a.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let job = match job {
+                        VJob::Pic(mut p, full) => {
+                            if full {
+                                filters::full_to_tv(&mut p);
+                            }
+                            if p.width != w || p.height != h {
+                                p = filters::fit_pad_pooled(&p, w, h, &mut resizer, &mut scratch);
+                            }
+                            VJob::Pic(p, false)
+                        }
+                        other => other,
+                    };
+                    if etx.send(job).is_err() {
+                        break;
+                    }
+                }
+            })
+            .expect("spawn filter thread");
+        let a = abort.clone();
+        let encoder = std::thread::Builder::new()
+            .name("transcode-encode".into())
+            .spawn(move || {
+                enc::thread_init();
+                for job in erx {
+                    if a.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let (r, end) = match job {
+                        VJob::Pic(p, _) => (enc.encode_owned(p), false),
+                        VJob::Dup => (enc.encode(None), false),
+                        VJob::Flush => (enc.flush(), true),
+                    };
+                    let failed = r.is_err();
+                    if rtx.send(r).is_err() || failed || end {
+                        break;
+                    }
+                }
+                // The encoder (and its COM / GPU objects) is released here,
+                // on the thread that drove it.
+                drop(enc);
+            })
+            .expect("spawn encoder thread");
+        EncStage { tx: Some(tx), rx, abort, threads: vec![filter, encoder] }
+    }
+
+    /// Queue a job (blocks while the filter queue is full). `false`: the
+    /// pipeline has stopped (an encoder error is waiting in `rx`).
+    fn send(&mut self, j: VJob) -> bool {
+        self.tx.as_ref().is_some_and(|t| t.send(j).is_ok())
+    }
+
+    /// Results that are ready now.
+    fn ready(&mut self) -> Vec<Result<Vec<EncodedFrame>, String>> {
+        self.rx.try_iter().collect()
+    }
+
+    /// Close the input and wait for every remaining result.
+    fn finish(&mut self) -> Vec<Result<Vec<EncodedFrame>, String>> {
+        self.tx = None;
+        self.rx.iter().collect()
+    }
+}
+
+impl Drop for EncStage {
+    fn drop(&mut self) {
+        self.tx = None;
+        self.abort.store(true, Ordering::Relaxed);
+        for t in self.threads.drain(..) {
+            let _ = t.join();
+        }
+    }
+}
+
+/// Messages from the decoder thread.
+enum DecOut {
+    Frame(HostPic, i64),
+    /// The decoder was flushed: every frame of the input has been sent.
+    Done,
+}
+
+/// CPU video decoding on its own thread, fed packets by the demuxing
+/// thread. Frames come back with their pts (track timescale).
+struct DecStage {
+    tx: Option<SyncSender<Option<sm_media::Packet>>>,
+    rx: Receiver<DecOut>,
+    _thread: JoinHandle<()>,
+}
+
+impl DecStage {
+    fn new(mut d: sm_decode::VideoDecoder) -> Self {
+        let (tx, prx) = sync_channel::<Option<sm_media::Packet>>(64);
+        let (ftx, rx) = sync_channel::<DecOut>(QUEUE);
+        let thread = std::thread::Builder::new()
+            .name("transcode-decode".into())
+            .spawn(move || {
+                for pkt in prx {
+                    let frames = match &pkt {
+                        Some(p) => d.decode(p),
+                        None => d.flush(),
+                    };
+                    for f in frames {
+                        let pts = f.pts;
+                        if ftx.send(DecOut::Frame(filters::host_from_yuv(f), pts)).is_err() {
+                            return;
+                        }
+                    }
+                    if pkt.is_none() {
+                        let _ = ftx.send(DecOut::Done);
+                        return;
+                    }
+                }
+            })
+            .expect("spawn decoder thread");
+        DecStage { tx: Some(tx), rx, _thread: thread }
+    }
+}
+// Dropping a DecStage closes both queues: the decoder thread returns at
+// its next send or receive (it is detached, never joined: an abandoned
+// decode must not hold up an error or a stop).
+
 /// Output state shared by all inputs of a job.
 struct Out<'a> {
-    enc: Box<dyn VideoEncoder>,
-    w: u32,
-    h: u32,
+    /// The encoder, driven on this thread (NVDEC → NVENC GPU path).
+    enc: Option<Box<dyn VideoEncoder>>,
+    /// The encoder on its own threads (system-memory path).
+    stage: Option<EncStage>,
     fps: u32,
     writer: AvWriter,
     chain: AudioChain,
     au_index: u64,
     frames_out: u64,
     timing: Timing,
-    cfr_host: Cfr<HostPic>,
+    cfr_host: Cfr<(HostPic, bool)>,
     cfr_gpu: Cfr<()>,
-    resizer: fast_image_resize::Resizer,
     stop: &'a AtomicBool,
     progress: &'a mut dyn FnMut(f64, i64, i64),
     last_report: Instant,
 }
 
 impl Out<'_> {
+    fn gpu_enc(&mut self) -> &mut dyn VideoEncoder {
+        self.enc.as_deref_mut().expect("GPU path encoder")
+    }
+
+    /// Write whatever the encoder thread has finished.
+    fn drain(&mut self) -> R<()> {
+        let Some(st) = self.stage.as_mut() else { return Ok(()) };
+        for r in st.ready() {
+            self.write_video(r?)?;
+        }
+        Ok(())
+    }
+
+    /// Hand one job to the encoder threads.
+    fn submit(&mut self, j: VJob) -> R<()> {
+        let st = self.stage.as_mut().expect("host path stage");
+        if !st.send(j) {
+            // The encoder stopped: its error is in the results.
+            for r in st.finish() {
+                r?;
+            }
+            return Err("video encoder stopped".into());
+        }
+        self.drain()
+    }
+
+    /// End of stream on the host path: flush and write everything.
+    fn finish_stage(&mut self) -> R<()> {
+        let Some(st) = self.stage.as_mut() else { return Ok(()) };
+        let sent = st.send(VJob::Flush);
+        let results = st.finish();
+        for r in results {
+            self.write_video(r?)?;
+        }
+        if !sent {
+            return Err("video encoder stopped".into());
+        }
+        Ok(())
+    }
+
     fn frame_ns(&self, i: u64) -> i64 {
         (i as i128 * 1_000_000_000 / self.fps as i128) as i64
     }
@@ -194,41 +409,28 @@ impl Out<'_> {
         Ok(())
     }
 
-    fn fit(&mut self, mut p: HostPic, full_range: bool) -> HostPic {
-        if full_range {
-            filters::full_to_tv(&mut p);
-        }
-        if p.width == self.w && p.height == self.h {
-            return p;
-        }
-        filters::fit_pad(&p, self.w, self.h, &mut self.resizer)
-    }
-
-    fn host_slots(&mut self, slots: Vec<Slot<HostPic>>) -> R<()> {
+    fn host_slots(&mut self, slots: Vec<Slot<(HostPic, bool)>>) -> R<()> {
         for s in slots {
-            let out = match s {
-                Slot::New(p) => self.enc.encode(Some(Picture::Host(&p)))?,
-                Slot::Dup => self.enc.encode(None)?,
-            };
-            self.write_video(out)?;
+            match s {
+                Slot::New((p, full)) => self.submit(VJob::Pic(p, full))?,
+                Slot::Dup => self.submit(VJob::Dup)?,
+            }
         }
         Ok(())
     }
 
-    /// One host picture at `t` seconds on the output timeline.
-    fn host_frame(&mut self, p: HostPic, t: f64) -> R<()> {
+    /// One decoded host picture at `t` seconds on the output timeline.
+    /// Range / size filters run later, on the filter thread, and only for
+    /// pictures the CFR scheduler keeps.
+    fn host_frame(&mut self, p: HostPic, full_range: bool, t: f64) -> R<()> {
         match self.timing {
             Timing::Follow => {
-                let slots = self.cfr_host.push(p, t);
+                let slots = self.cfr_host.push((p, full_range), t);
                 self.host_slots(slots)
             }
-            Timing::Sequential => {
-                let out = self.enc.encode(Some(Picture::Host(&p)))?;
-                self.write_video(out)
-            }
+            Timing::Sequential => self.submit(VJob::Pic(p, full_range)),
         }
     }
-
 }
 
 fn run_inner(job: &Job, spec: &EncoderSpec, caps: &Caps, stop: &AtomicBool, progress: &mut dyn FnMut(f64, i64, i64)) -> R<Report> {
@@ -257,10 +459,10 @@ fn run_inner(job: &Job, spec: &EncoderSpec, caps: &Caps, stop: &AtomicBool, prog
     let chain = AudioChain::new(timing_a, job.audio_bitrate)?;
     let writer = AvWriter::new(&job.output, Some((codec, w, h)), Some(chain.asc()));
     let mut report = Report { gpu_path: gpu, audio_encoder: chain.encoder_name().to_string(), ..Default::default() };
+    let (enc_direct, stage) = if gpu { (Some(encoder), None) } else { (None, Some(EncStage::new(encoder, w, h))) };
     let mut out = Out {
-        enc: encoder,
-        w,
-        h,
+        enc: enc_direct,
+        stage,
         fps,
         writer,
         chain,
@@ -269,7 +471,6 @@ fn run_inner(job: &Job, spec: &EncoderSpec, caps: &Caps, stop: &AtomicBool, prog
         timing: job.timing,
         cfr_host: Cfr::new(fps),
         cfr_gpu: Cfr::new(fps),
-        resizer: fast_image_resize::Resizer::new(),
         stop,
         progress,
         last_report: Instant::now(),
@@ -290,16 +491,26 @@ fn run_inner(job: &Job, spec: &EncoderSpec, caps: &Caps, stop: &AtomicBool, prog
         };
         // Decoders.
         let mut nv: Option<NvDecoder> = None;
-        let mut host: Option<sm_decode::VideoDecoder> = None;
+        let mut host: Option<DecStage> = None;
+        let mut par: Option<ParDecoder> = None;
         if gpu {
             let (sw, sh) = source_size(src).unwrap_or((w, h));
             let target = filters::fit_size(sw, sh, w, h);
             nv = Some(NvDecoder::new(cuda_ctx.clone().expect("nvenc context"), vt, Some(target))?);
             report.decoder = "nvdec (gpu)".into();
         } else {
-            host = Some(sm_decode::VideoDecoder::for_track(vt, sm_decode::DecodeMode::All).map_err(|e| format!("video decoder: {e}"))?);
-            report.decoder = "sm-decode".into();
+            let d = sm_decode::VideoDecoder::for_track(vt, sm_decode::DecodeMode::All).map_err(|e| format!("video decoder: {e}"))?;
+            let (sw, sh) = source_size(src).unwrap_or((w, h));
+            let n = pardec::workers_for(sw, sh);
+            if n > 1 {
+                report.decoder = format!("sm-decode {} ({n} threads, GOP-parallel)", d.backend_name());
+                par = Some(ParDecoder::new(vt, n, dec_budget())?);
+            } else {
+                report.decoder = format!("sm-decode {} (own thread)", d.backend_name());
+                host = Some(DecStage::new(d));
+            }
         }
+        let full_range = src.full_range;
         let mut v_first: Option<f64> = None;
         let mut a_first: Option<f64> = None;
         let mut v_last = 0.0f64;
@@ -318,11 +529,13 @@ fn run_inner(job: &Job, spec: &EncoderSpec, caps: &Caps, stop: &AtomicBool, prog
                 if let Some(d) = nv.as_mut() {
                     d.push(&pkt)?;
                     drain_gpu(d, &mut out, &mut report, &mut v_first, &mut v_last, seg_start, vts)?;
+                } else if let Some(d) = par.as_mut() {
+                    d.feed(pkt, |p, pts| host_pic(&mut out, &mut report, &mut v_first, &mut v_last, p, pts as f64 / vts, full_range, seg_start))?;
                 } else if let Some(d) = host.as_mut() {
-                    for f in d.decode(&pkt) {
-                        let t = f.pts as f64 / vts;
-                        host_pic(&mut out, &mut report, &mut v_first, &mut v_last, filters::host_from_yuv(f), t, src.full_range, seg_start)?;
-                    }
+                    feed_dec(d, Some(pkt), |m| match m {
+                        DecOut::Frame(p, pts) => host_pic(&mut out, &mut report, &mut v_first, &mut v_last, p, pts as f64 / vts, full_range, seg_start),
+                        DecOut::Done => Ok(()),
+                    })?;
                 }
             } else if let Some((aid, ats, dec)) = adec.as_mut() {
                 if pkt.track == *aid {
@@ -340,10 +553,23 @@ fn run_inner(job: &Job, spec: &EncoderSpec, caps: &Caps, stop: &AtomicBool, prog
         if let Some(d) = nv.as_mut() {
             d.finish()?;
             drain_gpu(d, &mut out, &mut report, &mut v_first, &mut v_last, seg_start, vts)?;
-        } else if let Some(d) = host.as_mut() {
-            for f in d.flush() {
-                let t = f.pts as f64 / vts;
-                host_pic(&mut out, &mut report, &mut v_first, &mut v_last, filters::host_from_yuv(f), t, src.full_range, seg_start)?;
+        } else if let Some(d) = par.take() {
+            d.finish(|p, pts| host_pic(&mut out, &mut report, &mut v_first, &mut v_last, p, pts as f64 / vts, full_range, seg_start))?;
+        } else if let Some(mut d) = host.take() {
+            let done = std::cell::Cell::new(false);
+            let mut on = |m: DecOut| match m {
+                DecOut::Frame(p, pts) => host_pic(&mut out, &mut report, &mut v_first, &mut v_last, p, pts as f64 / vts, full_range, seg_start),
+                DecOut::Done => {
+                    done.set(true);
+                    Ok(())
+                }
+            };
+            feed_dec(&mut d, None, &mut on)?;
+            while !done.get() {
+                match d.rx.recv() {
+                    Ok(m) => on(m)?,
+                    Err(_) => return Err("video decoder stopped".into()),
+                }
             }
         }
         if v_first.is_none() {
@@ -368,19 +594,20 @@ fn run_inner(job: &Job, spec: &EncoderSpec, caps: &Caps, stop: &AtomicBool, prog
     if gpu {
         let n = out.cfr_gpu.finish(end).len();
         for _ in 0..n {
-            let f = out.enc.encode(None)?;
+            let f = out.gpu_enc().encode(None)?;
             out.write_video(f)?;
         }
         report.dups = out.cfr_gpu.dups;
         report.drops = out.cfr_gpu.drops;
+        let tail = out.gpu_enc().flush()?;
+        out.write_video(tail)?;
     } else {
         let slots = out.cfr_host.finish(end);
         out.host_slots(slots)?;
         report.dups = out.cfr_host.dups;
         report.drops = out.cfr_host.drops;
+        out.finish_stage()?;
     }
-    let tail = out.enc.flush()?;
-    out.write_video(tail)?;
     let rest = out.chain.finish()?;
     for au in rest {
         let pts = audio::au_ns(out.au_index);
@@ -476,15 +703,41 @@ fn normalize_inner(src: &Path, dst: &Path, audio_bitrate: u32, stop: &AtomicBool
     Ok(())
 }
 
-/// One decoded host picture at `pts_s` (source seconds): range / size
-/// filters, then onto the output timeline.
+/// One decoded host picture at `pts_s` (source seconds) onto the output
+/// timeline (range / size filters follow on the filter thread).
 #[allow(clippy::too_many_arguments)]
 fn host_pic(out: &mut Out, report: &mut Report, v_first: &mut Option<f64>, v_last: &mut f64, p: HostPic, pts_s: f64, full_range: bool, seg_start: f64) -> R<()> {
     report.frames_in += 1;
     let rel = pts_s - *v_first.get_or_insert(pts_s);
     *v_last = v_last.max(rel);
-    let p = out.fit(p, full_range);
-    out.host_frame(p, seg_start + rel)
+    out.host_frame(p, full_range, seg_start + rel)
+}
+
+/// Give the decoder thread one packet (`None`: flush), handling decoded
+/// frames while its queue is full, then every frame that is ready now.
+/// Handling frames while waiting is what keeps the two threads from
+/// blocking on each other.
+fn feed_dec(d: &mut DecStage, msg: Option<sm_media::Packet>, mut on: impl FnMut(DecOut) -> R<()>) -> R<()> {
+    let tx = d.tx.as_ref().ok_or("video decoder closed")?;
+    let mut msg = Some(msg);
+    while let Some(m) = msg.take() {
+        match tx.try_send(m) {
+            Ok(()) => {}
+            Err(TrySendError::Full(back)) => {
+                msg = Some(back);
+                match d.rx.recv_timeout(Duration::from_millis(100)) {
+                    Ok(f) => on(f)?,
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => return Err("video decoder stopped".into()),
+                }
+            }
+            Err(TrySendError::Disconnected(_)) => return Err("video decoder stopped".into()),
+        }
+    }
+    while let Ok(f) = d.rx.try_recv() {
+        on(f)?;
+    }
+    Ok(())
 }
 
 /// Put a mapped NVDEC picture into the encoder surface (10-bit pictures go
@@ -492,9 +745,9 @@ fn host_pic(out: &mut Out, report: &mut Report, v_first: &mut Option<f64>, v_las
 fn load_gpu(out: &mut Out, pic: &enc::GpuPic) -> R<()> {
     if pic.ten_bit {
         let host = NvDecoder::download(pic)?;
-        out.enc.load(Picture::Host(&host))?;
+        out.gpu_enc().load(Picture::Host(&host))?;
     } else {
-        out.enc.load(Picture::Gpu(pic))?;
+        out.gpu_enc().load(Picture::Gpu(pic))?;
     }
     Ok(())
 }
@@ -514,14 +767,14 @@ fn drain_gpu(d: &mut NvDecoder, out: &mut Out, report: &mut Report, v_first: &mu
                     // the encoder surface; then the new one replaces it.
                     let n = out.cfr_gpu.push((), seg_start + rel).len();
                     for _ in 0..n {
-                        let f = out.enc.encode(None)?;
+                        let f = out.gpu_enc().encode(None)?;
                         out.write_video(f)?;
                     }
                     load_gpu(out, pic)
                 }
                 Timing::Sequential => {
                     load_gpu(out, pic)?;
-                    let f = out.enc.encode(None)?;
+                    let f = out.gpu_enc().encode(None)?;
                     out.write_video(f)
                 }
             }
@@ -581,6 +834,56 @@ mod tests {
         assert!(run(&job(vec![none], out.clone(), Timing::Follow), &enc::software_safe(), &sw_caps(), &stop, &mut |_, _, _| {}, &d, "t").is_err());
         assert!(!out.exists());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Decode-only speed of the CPU decoder: `STRIPHELPER_CMP_IN=<file>
+    /// cargo test -p strip-helper --release decode_env -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn decode_env() {
+        let Ok(input) = std::env::var("STRIPHELPER_CMP_IN") else {
+            eprintln!("set STRIPHELPER_CMP_IN");
+            return;
+        };
+        let mut reader = open_reader(Path::new(&input)).expect("open");
+        let vt = reader.tracks().iter().find(|t| t.kind == TrackKind::Video).cloned().expect("video");
+        let mut d = sm_decode::VideoDecoder::for_track(&vt, sm_decode::DecodeMode::All).unwrap();
+        let workers = pardec::workers_for(vt.width.unwrap_or(1920), vt.height.unwrap_or(1080));
+        let mut par = (workers > 1).then(|| ParDecoder::new(&vt, workers, dec_budget()).unwrap());
+        let t = Instant::now();
+        let (mut n, mut keys, mut pkts) = (0u64, 0u64, 0u64);
+        let mut last = i64::MIN;
+        let mut ordered = true;
+        while let Some(p) = next_packet(reader.as_mut()) {
+            if p.track == vt.id {
+                pkts += 1;
+                keys += p.keyframe as u64;
+                match par.as_mut() {
+                    Some(pd) => pd
+                        .feed(p, |_, pts| -> Result<(), String> {
+                            ordered &= pts > last;
+                            last = pts;
+                            n += 1;
+                            Ok(())
+                        })
+                        .unwrap(),
+                    None => n += d.decode(&p).len() as u64,
+                }
+            }
+        }
+        match par.take() {
+            Some(pd) => pd
+                .finish(|_, pts| -> Result<(), String> {
+                    ordered &= pts > last;
+                    last = pts;
+                    n += 1;
+                    Ok(())
+                })
+                .unwrap(),
+            None => n += d.flush().len() as u64,
+        }
+        let s = t.elapsed().as_secs_f64();
+        println!("decode {n} frames ({pkts} packets, {keys} keyframes) in {s:.2}s: {:.1} fps, backend {}, {workers} worker(s), in order {ordered}", n as f64 / s, d.backend_name());
     }
 
     /// Manual comparison harness: `STRIPHELPER_CMP_IN=<file>

@@ -2,7 +2,7 @@
 //! hashed like `ffmpeg -f framemd5 -pix_fmt yuv420p` (8-bit) or
 //! `yuv420p10le` (10-bit), so the two lists can be compared line by line.
 //!
-//! usage: hevcmd5 <input.hevc> [--time] [--yuv out.yuv]
+//! usage: hevcmd5 <input.hevc> [--time] [--yuv out.yuv] [--threads N]
 
 use md5::{Digest, Md5};
 use sm_hevc::{DecodedFrame, Decoder};
@@ -74,6 +74,9 @@ fn main() {
         .map(|p| std::io::BufWriter::new(std::fs::File::create(p).expect("create yuv")));
     let aus = split_aus(&data);
     let mut dec = Decoder::new();
+    if let Some(t) = args.iter().position(|a| a == "--threads").and_then(|i| args.get(i + 1)) {
+        dec.threads = t.parse().expect("--threads N");
+    }
     let start = std::time::Instant::now();
     let mut n = 0usize;
     let mut emit = |frames: Vec<DecodedFrame>, n: &mut usize| {

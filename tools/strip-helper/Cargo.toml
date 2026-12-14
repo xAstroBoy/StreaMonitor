@@ -19,8 +19,10 @@ rfd = "0.15"
 # Demux / mux / timestamp repair and decoding: the workspace's own crates.
 sm-media = { path = "../../crates/sm-media" }
 sm-decode = { path = "../../crates/sm-decode" }
-# Software H.264 encoder (Cisco OpenH264, same build as sm-decode's decoder).
-openh264 = { version = "0.9", default-features = false, features = ["source"] }
+# Software H.264 encoder (Cisco OpenH264, same build as sm-decode's decoder),
+# driven through the raw API for multi-slice threading. Built with its x86
+# assembly: NASM is set in .cargo/config.toml.
+openh264-sys2 = { version = "0.9", default-features = false, features = ["source"] }
 fast_image_resize = "6"
 # Audio: pure-Rust AAC decode, resampling and AAC-LC encode.
 symphonia-core = "0.6"
@@ -35,6 +37,10 @@ winreg = "0.52"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console"] }
 windows = { version = "0.62", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
     "Win32_Media_MediaFoundation",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",

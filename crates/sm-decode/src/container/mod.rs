@@ -113,6 +113,12 @@ pub(crate) trait Demuxer: Send {
     /// Highest timestamp near the end of the file, for files without a
     /// duration (seconds).
     fn scan_end_time(&mut self) -> Option<f64>;
+    /// A second reader of the same file sharing the parsed headers and
+    /// seek index (no re-scan), positioned at the start. Containers without
+    /// support are simply reopened by the caller.
+    fn duplicate(&self) -> Result<Box<dyn Demuxer>> {
+        Err(Error::unsupported("duplicate"))
+    }
 }
 
 pub(crate) fn open(path: &Path) -> Result<Box<dyn Demuxer>> {

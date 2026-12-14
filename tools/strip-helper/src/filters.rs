@@ -15,15 +15,172 @@ use crate::enc::HostPic;
 use fast_image_resize as fr;
 
 /// JPEG (full) range to MPEG (TV) range, in place:
-/// `Y' = 16 + Y*219/255`, `C' = 128 + (C-128)*224/255`.
+/// `Y' = 16 + Y*219/255`, `C' = 128 + (C-128)*224/255` (rounded to nearest,
+/// halves away from zero).
 pub fn full_to_tv(p: &mut HostPic) {
-    let ly: [u8; 256] = std::array::from_fn(|v| (16 + (v as u32 * 219 + 127) / 255) as u8);
-    let lc: [u8; 256] = std::array::from_fn(|v| (128 + ((v as i32 - 128) * 224 + if v >= 128 { 127 } else { -127 }) / 255) as u8);
-    for s in p.y.iter_mut() {
-        *s = ly[*s as usize];
+    simd::range_luma(&mut p.y);
+    simd::range_chroma(&mut p.u);
+    simd::range_chroma(&mut p.v);
+}
+
+/// Interleave two chroma rows into NV12's UV order (`dst.len() >= 2 * u.len()`).
+pub fn interleave_uv(u: &[u8], v: &[u8], dst: &mut [u8]) {
+    simd::interleave(u, v, dst);
+}
+
+/// Scalar forms, also the reference for the vector ones.
+pub(crate) mod scalar {
+    pub fn luma(v: u8) -> u8 {
+        (16 + (v as u32 * 219 + 127) / 255) as u8
     }
-    for s in p.u.iter_mut().chain(p.v.iter_mut()) {
-        *s = lc[*s as usize];
+    pub fn chroma(v: u8) -> u8 {
+        (128 + ((v as i32 - 128) * 224 + if v >= 128 { 127 } else { -127 }) / 255) as u8
+    }
+    pub fn range_luma(s: &mut [u8]) {
+        let lut: [u8; 256] = std::array::from_fn(|v| luma(v as u8));
+        s.iter_mut().for_each(|x| *x = lut[*x as usize]);
+    }
+    pub fn range_chroma(s: &mut [u8]) {
+        let lut: [u8; 256] = std::array::from_fn(|v| chroma(v as u8));
+        s.iter_mut().for_each(|x| *x = lut[*x as usize]);
+    }
+    pub fn interleave(u: &[u8], v: &[u8], dst: &mut [u8]) {
+        for ((d, a), b) in dst.chunks_exact_mut(2).zip(u).zip(v) {
+            d[0] = *a;
+            d[1] = *b;
+        }
+    }
+}
+
+/// Vector kernels: SSE2 (always present on x86-64) and AVX2 (detected at
+/// run time); scalar elsewhere and for the tails.
+///
+/// Range scaling is exact integer arithmetic: `x / 255` for `x < 65535` is
+/// `(x + 1 + (x >> 8)) >> 8`, so `16 + (Y*219 + 127) / 255` and the chroma
+/// form (on `|C - 128|`, sign restored afterwards) match the scalar tables.
+mod simd {
+    use super::scalar;
+
+    pub fn range_luma(s: &mut [u8]) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let n = s.len() & !15;
+            // SAFETY: SSE2 is baseline on x86-64; `n` is a multiple of 16
+            // within the slice.
+            unsafe { x86::range(s.as_mut_ptr(), n, false) };
+            scalar::range_luma(&mut s[n..]);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        scalar::range_luma(s);
+    }
+
+    pub fn range_chroma(s: &mut [u8]) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let n = s.len() & !15;
+            // SAFETY: as in range_luma.
+            unsafe { x86::range(s.as_mut_ptr(), n, true) };
+            scalar::range_chroma(&mut s[n..]);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        scalar::range_chroma(s);
+    }
+
+    pub fn interleave(u: &[u8], v: &[u8], dst: &mut [u8]) {
+        let n = u.len().min(v.len()).min(dst.len() / 2);
+        #[cfg(target_arch = "x86_64")]
+        {
+            let done = if std::is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 detected; pointers cover `n` / `2n` bytes.
+                unsafe { x86::interleave_avx2(u.as_ptr(), v.as_ptr(), dst.as_mut_ptr(), n) }
+            } else {
+                // SAFETY: SSE2 baseline; same bounds.
+                unsafe { x86::interleave_sse2(u.as_ptr(), v.as_ptr(), dst.as_mut_ptr(), n) }
+            };
+            scalar::interleave(&u[done..n], &v[done..n], &mut dst[done * 2..n * 2]);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        scalar::interleave(&u[..n], &v[..n], &mut dst[..n * 2]);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    mod x86 {
+        use std::arch::x86_64::*;
+
+        /// `x / 255` for 16-bit lanes `x < 65535`.
+        #[inline(always)]
+        unsafe fn div255(x: __m128i) -> __m128i {
+            _mm_srli_epi16(_mm_add_epi16(_mm_add_epi16(x, _mm_set1_epi16(1)), _mm_srli_epi16(x, 8)), 8)
+        }
+
+        /// `(a * k + 127) / 255` for u8 lanes widened to u16.
+        #[inline(always)]
+        unsafe fn scale(a: __m128i, k: i16) -> __m128i {
+            let z = _mm_setzero_si128();
+            let lo = _mm_unpacklo_epi8(a, z);
+            let hi = _mm_unpackhi_epi8(a, z);
+            let kk = _mm_set1_epi16(k);
+            let r = _mm_set1_epi16(127);
+            let lo = div255(_mm_add_epi16(_mm_mullo_epi16(lo, kk), r));
+            let hi = div255(_mm_add_epi16(_mm_mullo_epi16(hi, kk), r));
+            _mm_packus_epi16(lo, hi)
+        }
+
+        /// In place over `n` bytes (multiple of 16). Luma: `16 + scale(Y, 219)`.
+        /// Chroma: `128 + scale(C-128, 224)` above 128, `128 - scale(128-C, 224)` below.
+        #[target_feature(enable = "sse2")]
+        pub unsafe fn range(p: *mut u8, n: usize, chroma: bool) {
+            let c128 = _mm_set1_epi8(-128);
+            let c16 = _mm_set1_epi8(16);
+            let mut i = 0;
+            while i < n {
+                let x = _mm_loadu_si128(p.add(i) as *const __m128i);
+                let y = if chroma {
+                    let up = _mm_subs_epu8(x, c128);
+                    let dn = _mm_subs_epu8(c128, x);
+                    let su = scale(up, 224);
+                    let sd = scale(dn, 224);
+                    _mm_subs_epu8(_mm_adds_epu8(c128, su), sd)
+                } else {
+                    _mm_adds_epu8(c16, scale(x, 219))
+                };
+                _mm_storeu_si128(p.add(i) as *mut __m128i, y);
+                i += 16;
+            }
+        }
+
+        /// Returns how many pairs were written (a multiple of 16).
+        #[target_feature(enable = "sse2")]
+        pub unsafe fn interleave_sse2(u: *const u8, v: *const u8, d: *mut u8, n: usize) -> usize {
+            let m = n & !15;
+            let mut i = 0;
+            while i < m {
+                let a = _mm_loadu_si128(u.add(i) as *const __m128i);
+                let b = _mm_loadu_si128(v.add(i) as *const __m128i);
+                _mm_storeu_si128(d.add(2 * i) as *mut __m128i, _mm_unpacklo_epi8(a, b));
+                _mm_storeu_si128(d.add(2 * i + 16) as *mut __m128i, _mm_unpackhi_epi8(a, b));
+                i += 16;
+            }
+            m
+        }
+
+        /// Returns how many pairs were written (a multiple of 32).
+        #[target_feature(enable = "avx2")]
+        pub unsafe fn interleave_avx2(u: *const u8, v: *const u8, d: *mut u8, n: usize) -> usize {
+            let m = n & !31;
+            let mut i = 0;
+            while i < m {
+                let a = _mm256_loadu_si256(u.add(i) as *const __m256i);
+                let b = _mm256_loadu_si256(v.add(i) as *const __m256i);
+                // unpack works per 128-bit lane: fix the lane order after.
+                let lo = _mm256_unpacklo_epi8(a, b);
+                let hi = _mm256_unpackhi_epi8(a, b);
+                _mm256_storeu_si256(d.add(2 * i) as *mut __m256i, _mm256_permute2x128_si256(lo, hi, 0x20));
+                _mm256_storeu_si256(d.add(2 * i + 32) as *mut __m256i, _mm256_permute2x128_si256(lo, hi, 0x31));
+                i += 32;
+            }
+            m
+        }
     }
 }
 
@@ -87,6 +244,38 @@ pub fn fit_pad(p: &HostPic, tw: u32, th: u32, r: &mut fr::Resizer) -> HostPic {
         return scaled;
     }
     pad(&scaled, tw, th)
+}
+
+fn resize_plane_into(src: &[u8], sw: u32, sh: u32, dst: &mut [u8], dw: u32, dh: u32, r: &mut fr::Resizer) {
+    let ok = (|| {
+        let s = fr::images::ImageRef::new(sw, sh, src, fr::PixelType::U8).ok()?;
+        let mut d = fr::images::Image::from_slice_u8(dw, dh, dst, fr::PixelType::U8).ok()?;
+        let opts = fr::ResizeOptions::new().resize_alg(fr::ResizeAlg::Convolution(fr::FilterType::CatmullRom));
+        r.resize(&s, &mut d, &opts).ok()
+    })();
+    if ok.is_none() {
+        dst.fill(0);
+    }
+}
+
+/// [`fit_pad`] for a running pipeline: when the picture is both scaled and
+/// padded, the intermediate scaled picture lives in `scratch` and is reused
+/// by every following frame instead of being allocated each time.
+pub fn fit_pad_pooled(p: &HostPic, tw: u32, th: u32, r: &mut fr::Resizer, scratch: &mut Option<HostPic>) -> HostPic {
+    let (w, h) = fit_size(p.width, p.height, tw, th);
+    if (w, h) == (tw, th) || (w, h) == (p.width, p.height) {
+        return fit_pad(p, tw, th, r);
+    }
+    let s = match scratch {
+        Some(s) if s.width == w && s.height == h => s,
+        _ => scratch.insert(HostPic::black(w, h)),
+    };
+    let (cw, ch) = p.chroma_dims();
+    let (dcw, dch) = s.chroma_dims();
+    resize_plane_into(&p.y, p.width, p.height, &mut s.y, w, h, r);
+    resize_plane_into(&p.u, cw as u32, ch as u32, &mut s.u, dcw as u32, dch as u32, r);
+    resize_plane_into(&p.v, cw as u32, ch as u32, &mut s.v, dcw as u32, dch as u32, r);
+    pad(s, tw, th)
 }
 
 /// `pad=W:H:(ow-iw)/2:(oh-ih)/2:color=black`; x / y rounded down to even
@@ -219,6 +408,31 @@ mod tests {
     }
 
     #[test]
+    fn vector_kernels_match_scalar() {
+        // Every value, at lengths that exercise both the vector body and the tail.
+        for len in [1usize, 15, 16, 31, 33, 64, 257, 1000] {
+            let src: Vec<u8> = (0..len).map(|i| (i * 7 + len) as u8).collect();
+            let all: Vec<u8> = (0..=255u8).cycle().take(len.max(256)).collect();
+            for s in [&src, &all] {
+                let (mut a, mut b) = (s.clone(), s.clone());
+                simd::range_luma(&mut a);
+                scalar::range_luma(&mut b);
+                assert_eq!(a, b, "luma len {len}");
+                let (mut a, mut b) = (s.clone(), s.clone());
+                simd::range_chroma(&mut a);
+                scalar::range_chroma(&mut b);
+                assert_eq!(a, b, "chroma len {len}");
+            }
+            let v: Vec<u8> = src.iter().map(|x| x.wrapping_mul(3)).collect();
+            let mut a = vec![0u8; len * 2 + 3];
+            let mut b = a.clone();
+            interleave_uv(&src, &v, &mut a);
+            scalar::interleave(&src, &v, &mut b);
+            assert_eq!(a, b, "interleave len {len}");
+        }
+    }
+
+    #[test]
     fn fit_size_never_upscales_and_keeps_aspect() {
         assert_eq!(fit_size(1920, 1080, 1280, 720), (1280, 720));
         assert_eq!(fit_size(640, 360, 1280, 720), (640, 360));
@@ -244,6 +458,14 @@ mod tests {
         assert_eq!((out.width, out.height), (64, 32));
         assert_eq!(out.y[16 * 64 + 32], 100);
         assert_eq!(out.y[16 * 64 + 2], 16);
+        // The pooled form gives the same picture, frame after frame.
+        let wide = pic(128, 48, 90);
+        let want = fit_pad(&wide, 64, 64, &mut r);
+        let mut scratch = None;
+        for _ in 0..3 {
+            assert_eq!(fit_pad_pooled(&wide, 64, 64, &mut r, &mut scratch), want);
+        }
+        assert!(scratch.is_some());
     }
 
     fn run(times: &[f64], fps: u32, end: Option<f64>) -> (Vec<Option<usize>>, u64, u64) {

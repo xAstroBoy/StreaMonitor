@@ -40,7 +40,7 @@ pub use codec::{decoder_preference, set_decoder_preference, supports, DecodeMode
 pub use container::Attachment;
 pub use error::{Error, Result};
 pub use frame::{fit_width, RgbFrame, YuvFrame};
-pub use grab::{Accuracy, FrameGrabber};
+pub use grab::{grab_tiles, Accuracy, FrameGrabber};
 pub use live::{first_good_frame, LiveDecoder, LiveImage, LiveOptions};
 pub use params::{ColorInfo, Matrix};
 pub use probe::{probe, MediaProbe, StreamProbe};

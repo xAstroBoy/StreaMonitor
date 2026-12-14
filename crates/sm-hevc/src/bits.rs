@@ -179,7 +179,8 @@ mod tests {
     use super::*;
     #[test]
     fn eg() {
-        let d = [0b1010_0110, 0b0100_0000];
+        // 1 | 010 | 011 | 010 -> ue 0, 1, 2, se +1
+        let d = [0b1010_0110, 0b1000_0000];
         let mut r = BitReader::new(&d);
         assert_eq!(r.ue(), 0);
         assert_eq!(r.ue(), 1);

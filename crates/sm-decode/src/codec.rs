@@ -102,6 +102,10 @@ pub(crate) trait Backend: Send {
     fn decode(&mut self, data: &[u8], tag: u64) -> Result<Vec<(Option<u64>, YuvFrame)>>;
     fn flush(&mut self) -> Result<Vec<(Option<u64>, YuvFrame)>>;
     fn name(&self) -> &'static str;
+    /// `false`: the caller discards the pictures the next calls return, so
+    /// a backend may skip copying their pixels (size and tag are still
+    /// needed) and return frames with empty planes.
+    fn set_keep_pixels(&mut self, _keep: bool) {}
 }
 
 fn new_backend(codec: Codec, gpu: bool, max_width: Option<u32>) -> Result<Box<dyn Backend>> {
@@ -149,6 +153,10 @@ pub struct VideoDecoder {
     auto_gpu: bool,
     /// pts of the keyframe decoding (re)started at, until the next keyframe.
     lead_cutoff: Option<i64>,
+    /// Pictures before this pts are not wanted (a seek): while every packet
+    /// fed so far is earlier, the backend may skip copying pixels.
+    discard_before: Option<i64>,
+    max_fed_pts: Option<i64>,
     pub stats: DecodeStats,
 }
 
@@ -184,8 +192,18 @@ impl VideoDecoder {
             backend_frames: 0,
             auto_gpu: false,
             lead_cutoff: None,
+            discard_before: None,
+            max_fed_pts: None,
             stats: DecodeStats::default(),
         })
+    }
+
+    /// Pictures with a pts below `pts` will be thrown away by the caller
+    /// (seeking to a later frame). Until a packet at or past it is fed,
+    /// they come out with the right size and timestamps but empty planes
+    /// (`y.is_empty()`), which saves copying and converting them.
+    pub fn set_discard_before(&mut self, pts: Option<i64>) {
+        self.discard_before = pts;
     }
 
     /// Let [`DecoderPreference::Auto`] pick the GPU for this decoder (set by
@@ -322,12 +340,18 @@ impl VideoDecoder {
 
         let codec = self.params.codec;
         let (gpu, max_width) = (self.want_gpu(), self.params.max_width);
+        // Pictures out of this call are no later than the latest packet in.
+        let max_fed = self.max_fed_pts.map_or(pkt.pts, |m| m.max(pkt.pts));
+        self.max_fed_pts = Some(max_fed);
+        let keep = self.discard_before.is_none_or(|d| max_fed >= d);
         let backend = &mut self.backend;
         let result = guard(|| {
             if backend.is_none() {
                 *backend = Some(new_backend(codec, gpu, max_width)?);
             }
-            backend.as_mut().expect("created above").decode(data, tag)
+            let b = backend.as_mut().expect("created above");
+            b.set_keep_pixels(keep);
+            b.decode(data, tag)
         });
         self.headers_sent = true;
         match result {
@@ -362,6 +386,7 @@ impl VideoDecoder {
     /// End of stream: return every picture still held for reordering.
     pub fn flush(&mut self) -> Vec<YuvFrame> {
         let Some(backend) = self.backend.as_mut() else { return Vec::new() };
+        backend.set_keep_pixels(true);
         match guard(|| backend.flush()) {
             Ok(frames) => {
                 let out = self.finish(frames);
@@ -435,6 +460,7 @@ mod h264 {
 
     pub struct OpenH264 {
         dec: openh264::decoder::Decoder,
+        keep: bool,
     }
 
     // SAFETY: the decoder instance is owned by this struct and only used
@@ -452,11 +478,12 @@ mod h264 {
             let mut con: i32 = sys::ERROR_CON_SLICE_MV_COPY_CROSS_IDR;
             // SAFETY: the option pointer is valid for the duration of the call.
             unsafe { dec.raw_api().set_option(sys::DECODER_OPTION_ERROR_CON_IDC, (&raw mut con).cast()) };
-            Ok(Self { dec })
+            Ok(Self { dec, keep: true })
         }
 
-        /// Copy the picture OpenH264 returned in `dst` / `info`.
-        fn take(dst: &[*mut u8; 3], info: &sys::SBufferInfo) -> Option<(Option<u64>, YuvFrame)> {
+        /// Copy the picture OpenH264 returned in `dst` / `info` (only its
+        /// size when `keep` is false).
+        fn take(dst: &[*mut u8; 3], info: &sys::SBufferInfo, keep: bool) -> Option<(Option<u64>, YuvFrame)> {
             if info.iBufferStatus != 1 || dst.iter().any(|p| p.is_null()) {
                 return None;
             }
@@ -469,6 +496,9 @@ mod h264 {
                 let (ys, cs) = (b.iStride[0], b.iStride[1]);
                 if w <= 0 || h <= 0 || ys < w || cs < (w + 1) / 2 || w > 16384 || h > 16384 {
                     return None;
+                }
+                if !keep {
+                    return Some((None, YuvFrame::empty(w as u32, h as u32)));
                 }
                 let ch = (h as usize).div_ceil(2);
                 let y = std::slice::from_raw_parts(dst[0], ys as usize * h as usize);
@@ -489,6 +519,10 @@ mod h264 {
             "openh264"
         }
 
+        fn set_keep_pixels(&mut self, keep: bool) {
+            self.keep = keep;
+        }
+
         fn decode(&mut self, data: &[u8], tag: u64) -> Result<Vec<(Option<u64>, YuvFrame)>> {
             if data.len() > i32::MAX as usize {
                 return Err(Error::invalid("packet too large"));
@@ -499,7 +533,7 @@ mod h264 {
             // out-parameters of the sizes OpenH264 expects.
             let state = unsafe { self.dec.raw_api().decode_frame_no_delay(data.as_ptr(), data.len() as i32, dst.as_mut_ptr(), &mut info) };
             let mut out = Vec::new();
-            if let Some(f) = Self::take(&dst, &info) {
+            if let Some(f) = Self::take(&dst, &info, self.keep) {
                 out.push(f);
             }
             // Errors that still produced a picture (concealed) are fine;
@@ -526,7 +560,7 @@ mod h264 {
                     let mut dst = [null_mut::<u8>(); 3];
                     let mut info = sys::SBufferInfo::default();
                     api.flush_frame(dst.as_mut_ptr(), &mut info);
-                    match Self::take(&dst, &info) {
+                    match Self::take(&dst, &info, true) {
                         Some(f) => out.push(f),
                         None => break,
                     }
@@ -545,16 +579,27 @@ mod smhevc {
 
     pub struct SmHevc {
         dec: sm_hevc::Decoder,
+        keep: bool,
     }
 
     impl SmHevc {
         pub fn new() -> Self {
-            Self { dec: sm_hevc::Decoder::new() }
+            Self { dec: sm_hevc::Decoder::new(), keep: true }
         }
 
-        fn convert(f: sm_hevc::DecodedFrame) -> (Option<u64>, YuvFrame) {
+        fn convert(f: sm_hevc::DecodedFrame, keep: bool) -> (Option<u64>, YuvFrame) {
             let shift = f.bit_depth.saturating_sub(8);
-            let to8 = |p: &[u16]| -> Vec<u8> { p.iter().map(|&v| (v >> shift).min(255) as u8).collect() };
+            let to8 = |p: &[u16]| -> Vec<u8> {
+                if !keep {
+                    return Vec::new();
+                }
+                if shift == 0 {
+                    // 8-bit: a plain narrowing copy (vectorizes).
+                    p.iter().map(|&v| v as u8).collect()
+                } else {
+                    p.iter().map(|&v| (v >> shift).min(255) as u8).collect()
+                }
+            };
             let c = &f.colour;
             let color = ColorInfo::from_h273(if c.described { c.matrix } else { 2 }, c.full_range);
             let frame = YuvFrame {
@@ -578,11 +623,16 @@ mod smhevc {
         }
 
         fn decode(&mut self, data: &[u8], tag: u64) -> Result<Vec<(Option<u64>, YuvFrame)>> {
-            Ok(self.dec.decode(data, Some(tag)).into_iter().map(Self::convert).collect())
+            let keep = self.keep;
+            Ok(self.dec.decode(data, Some(tag)).into_iter().map(|f| Self::convert(f, keep)).collect())
         }
 
         fn flush(&mut self) -> Result<Vec<(Option<u64>, YuvFrame)>> {
-            Ok(self.dec.flush().into_iter().map(Self::convert).collect())
+            Ok(self.dec.flush().into_iter().map(|f| Self::convert(f, true)).collect())
+        }
+
+        fn set_keep_pixels(&mut self, keep: bool) {
+            self.keep = keep;
         }
     }
 }

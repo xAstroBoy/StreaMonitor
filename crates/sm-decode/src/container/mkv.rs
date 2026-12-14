@@ -198,6 +198,7 @@ struct Cue {
 }
 
 pub struct MkvDemuxer {
+    path: std::path::PathBuf,
     src: Src,
     seg_data: u64,
     seg_end: u64,
@@ -241,6 +242,7 @@ impl MkvDemuxer {
         let seg_data = seg.data;
         let seg_end = seg.end().map_or(len, |e| e.min(len));
         let mut me = Self {
+            path: path.to_path_buf(),
             src,
             seg_data,
             seg_end,
@@ -854,6 +856,30 @@ impl Demuxer for MkvDemuxer {
 
     fn set_filter(&mut self, track: Option<u32>) {
         self.filter = track;
+    }
+
+    fn duplicate(&self) -> Result<Box<dyn Demuxer>> {
+        let file = File::open(&self.path)?;
+        let len = file.metadata()?.len();
+        let mut d = MkvDemuxer {
+            path: self.path.clone(),
+            src: Src { r: BufReader::with_capacity(256 << 10, file), pos: 0, len },
+            seg_data: self.seg_data,
+            seg_end: self.seg_end.min(len),
+            timestamp_scale: self.timestamp_scale,
+            tracks: self.tracks.clone(),
+            track_infos: self.track_infos.clone(),
+            info: self.info.clone(),
+            cues: self.cues.clone(),
+            first_cluster: self.first_cluster,
+            in_cluster: false,
+            cluster_end: None,
+            cluster_ts: 0,
+            queue: VecDeque::new(),
+            filter: self.filter,
+        };
+        d.rewind()?;
+        Ok(Box::new(d))
     }
 
     fn seek(&mut self, track: u32, pts: i64) -> Result<()> {

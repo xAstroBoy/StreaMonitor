@@ -4,3 +4,7 @@
 [env]
 LIBCLANG_PATH = { value = "C:/Program Files (x86)/Microsoft Visual Studio/18/BuildTools/VC/Tools/Llvm/x64/bin", force = false }
 ASM_NASM = { value = "C:/vcpkg/downloads/tools/nasm/nasm-3.01/nasm.exe", force = false }
+# OpenH264's x86 assembly (openh264-sys2 via nasm-rs, which reads NASM, not
+# ASM_NASM). Without it the build silently falls back to plain C, about
+# half the decode speed.
+NASM = { value = "C:/vcpkg/downloads/tools/nasm/nasm-3.01/nasm.exe", force = false }

@@ -192,6 +192,7 @@ pub struct SliceDec<'a> {
     pub ct_depth: u32,
     pub coeffs: Box<[i16; 32 * 32]>,
     pub mc_tmp: Box<[[i16; 80 * 80]; 2]>,
+    pub mc_scratch: Box<crate::inter::McScratch>,
 }
 
 #[inline(always)]

@@ -20,6 +20,7 @@ mod media;
 mod testmedia;
 mod gui;
 mod mkv_patch;
+mod pardec;
 mod pipeline;
 mod plan;
 mod post;

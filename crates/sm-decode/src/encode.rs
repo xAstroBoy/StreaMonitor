@@ -1,4 +1,5 @@
-//! Image encoding (pure Rust, through the `image` crate).
+//! Image encoding (pure Rust): JPEG through `jpeg-encoder` (SIMD), WebP and
+//! PNG through the `image` crate.
 
 use crate::error::{Error, Result};
 use image::ImageEncoder;
@@ -7,7 +8,14 @@ fn err(e: image::ImageError) -> Error {
     Error::invalid(format!("encode: {e}"))
 }
 
+/// JPEG of packed RGB24: the SIMD encoder (4:4:4 from quality 90 up,
+/// 4:2:0 below), or the `image` encoder for sizes it cannot take.
 pub fn jpeg_rgb(rgb: &[u8], width: u32, height: u32, quality: u8) -> Result<Vec<u8>> {
+    if width <= u16::MAX as u32 && height <= u16::MAX as u32 && rgb.len() >= width as usize * height as usize * 3 {
+        if let Ok(out) = fast_jpeg(&rgb[..width as usize * height as usize * 3], width, height, quality, jpeg_encoder::ColorType::Rgb) {
+            return Ok(out);
+        }
+    }
     let mut out = Vec::with_capacity(rgb.len() / 8);
     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality.clamp(1, 100)).write_image(rgb, width, height, image::ExtendedColorType::Rgb8).map_err(err)?;
     Ok(out)

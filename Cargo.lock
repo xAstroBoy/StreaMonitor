@@ -5882,7 +5882,7 @@ dependencies = [
  "eframe",
  "fast_image_resize",
  "libloading 0.8.9",
- "openh264",
+ "openh264-sys2",
  "oxideav-aac",
  "rfd",
  "rubato",

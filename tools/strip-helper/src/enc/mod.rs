@@ -280,11 +280,8 @@ impl HostPic {
         let row = w.div_ceil(2) * 2;
         for r in 0..ch {
             let start = out.len();
-            for c in 0..cw {
-                out.push(self.u[r * cw + c]);
-                out.push(self.v[r * cw + c]);
-            }
             out.resize(start + row, 128);
+            crate::filters::interleave_uv(&self.u[r * cw..r * cw + cw], &self.v[r * cw..r * cw + cw], &mut out[start..]);
         }
         out
     }
@@ -318,6 +315,11 @@ pub trait VideoEncoder: Send {
     /// Encode one picture; `None` repeats the previous picture (CFR
     /// duplication). Returns the access units that became ready.
     fn encode(&mut self, pic: Option<Picture>) -> Result<Vec<EncodedFrame>, String>;
+    /// Encode a host picture the encoder may keep (for later duplicates)
+    /// without copying it.
+    fn encode_owned(&mut self, pic: HostPic) -> Result<Vec<EncodedFrame>, String> {
+        self.encode(Some(Picture::Host(&pic)))
+    }
     /// Put a picture into the encoder's input surface without encoding it;
     /// the next `encode(None)` encodes it (GPU encoders only).
     fn load(&mut self, _pic: Picture) -> Result<(), String> {
@@ -335,6 +337,13 @@ pub struct EncodeParams {
     pub height: u32,
     pub fps: u32,
     pub ten_bit: bool,
+}
+
+/// Prepare a worker thread to drive an encoder created on another thread
+/// (joins the COM multithreaded apartment the Media Foundation objects live in).
+pub fn thread_init() {
+    #[cfg(windows)]
+    let _ = mf::startup();
 }
 
 /// Keyframe interval: FFmpeg's `-g 250` default for NVENC / x264.

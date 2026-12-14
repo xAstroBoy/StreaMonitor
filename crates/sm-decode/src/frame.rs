@@ -56,6 +56,17 @@ impl YuvFrame {
         chroma_dims(self.width, self.height).1
     }
 
+    /// A picture's size and timing without pixels (a decoded frame the
+    /// caller does not want; see [`crate::VideoDecoder::set_discard_before`]).
+    pub(crate) fn empty(width: u32, height: u32) -> Self {
+        Self { width, height, y: Vec::new(), u: Vec::new(), v: Vec::new(), color: ColorInfo::default(), pts: 0, time: 0.0, keyframe: false }
+    }
+
+    /// False for a frame from [`Self::empty`].
+    pub fn has_pixels(&self) -> bool {
+        !self.y.is_empty()
+    }
+
     /// Copy strided planes into a frame. `None` when a plane is too short.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_planes(width: u32, height: u32, y: &[u8], ys: usize, u: &[u8], us: usize, v: &[u8], vs: usize) -> Option<Self> {
@@ -137,17 +148,19 @@ impl YuvFrame {
         let w = w.max(1);
         let h = h.max(1);
         let (cw, ch) = (self.chroma_width(), self.chroma_height());
+        let complete = self.y.len() >= (self.width * self.height) as usize && self.u.len() >= (cw * ch) as usize && self.v.len() >= (cw * ch) as usize;
+        if !complete {
+            return; // no pixels (or a short plane): leave the output black
+        }
         let y = resize_plane(&self.y, self.width, self.height, w, h, scaler);
         let u = resize_plane(&self.u, cw, ch, w, h, scaler);
         let v = resize_plane(&self.v, cw, ch, w, h, scaler);
         let m = Coeffs::new(self.color);
         let n = (w * h) as usize;
         let (y, u, v) = (&y[..n], &u[..n], &v[..n]);
-        for (i, px) in out.chunks_exact_mut(bpp).enumerate() {
-            let (r, g, b) = m.rgb(y[i], u[i], v[i]);
-            px[0] = r;
-            px[1] = g;
-            px[2] = b;
+        match bpp {
+            3 => m.convert::<3>(y, u, v, out),
+            _ => m.convert::<4>(y, u, v, out),
         }
     }
 }
@@ -221,6 +234,19 @@ impl Coeffs {
             gu: f(cs * 2.0 * (1.0 - kb) * kb / kg),
             gv: f(cs * 2.0 * (1.0 - kr) * kr / kg),
             bu: f(cs * 2.0 * (1.0 - kb)),
+        }
+    }
+
+    /// Convert co-sited planes into packed RGB (`BPP` 3) or RGBA (`BPP` 4,
+    /// alpha left as is). Fixed-size pixel chunks and branch-free clamps let
+    /// the compiler vectorize the loop.
+    fn convert<const BPP: usize>(&self, y: &[u8], u: &[u8], v: &[u8], out: &mut [u8]) {
+        let px = out.chunks_exact_mut(BPP);
+        for (((px, &y), &u), &v) in px.zip(y).zip(u).zip(v) {
+            let (r, g, b) = self.rgb(y, u, v);
+            px[0] = r;
+            px[1] = g;
+            px[2] = b;
         }
     }
 

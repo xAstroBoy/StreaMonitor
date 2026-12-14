@@ -88,11 +88,25 @@ fn ri(r: i8) -> usize {
     (r as usize) & 15
 }
 
-/// Gathers the reference window around (x_off, y_off) with edge replication
-/// (the effect of FFmpeg's emulated_edge_mc) and applies the separable
-/// interpolation filter, producing 14-bit intermediate samples (put_hevc_*).
+/// Scratch buffers of the motion compensation, reused for every block.
+pub struct McScratch {
+    win: [u16; WIN],
+    tmp: [i16; (MAX_PB + 7) * MAX_PB],
+}
+
+impl McScratch {
+    pub fn new() -> Box<Self> {
+        Box::new(McScratch { win: [0; WIN], tmp: [0; (MAX_PB + 7) * MAX_PB] })
+    }
+}
+
+/// Reads the reference window around (x_off, y_off) and applies the
+/// separable interpolation filter, producing 14-bit intermediate samples
+/// (put_hevc_*) into `out` with row stride MAX_PB. Windows that cross the
+/// picture border are gathered with edge replication first (the effect of
+/// FFmpeg's emulated_edge_mc); all others are filtered in place.
 #[allow(clippy::too_many_arguments)]
-fn predict_block(
+fn predict(
     src: &Plane,
     x_off: i32,
     y_off: i32,
@@ -103,140 +117,161 @@ fn predict_block(
     luma: bool,
     bd: u32,
     out: &mut [i16],
+    sc: &mut McScratch,
 ) {
     let (before, taps) = if luma { (3usize, 8usize) } else { (1, 4) };
     let ww = w + taps - 1;
     let wh = h + taps - 1;
-    let mut win = [0u16; WIN];
     let pw = src.width as i32;
     let ph = src.height as i32;
     if pw == 0 || ph == 0 || src.data.is_empty() {
-        out[..w * h].fill(0);
+        for y in 0..h {
+            out[y * MAX_PB..y * MAX_PB + w].fill(0);
+        }
         return;
     }
     let sx = x_off - before as i32;
     let sy = y_off - before as i32;
     let inside = sx >= 0 && sy >= 0 && sx + ww as i32 <= pw && sy + wh as i32 <= ph;
-    for j in 0..wh {
-        let yy = (sy + j as i32).clamp(0, ph - 1) as usize;
-        let row = &src.data[yy * src.stride..];
-        let dst = &mut win[j * ww..j * ww + ww];
-        if inside {
-            dst.copy_from_slice(&row[sx as usize..sx as usize + ww]);
-        } else {
+    let McScratch { win, tmp } = sc;
+    let (buf, base, ss): (&[u16], usize, usize) = if inside {
+        (&src.data[..], sy as usize * src.stride + sx as usize, src.stride)
+    } else {
+        for j in 0..wh {
+            let yy = (sy + j as i32).clamp(0, ph - 1) as usize;
+            let row = &src.data[yy * src.stride..yy * src.stride + src.width];
+            let dst = &mut win[j * ww..j * ww + ww];
             for (i, d) in dst.iter_mut().enumerate() {
                 *d = row[(sx + i as i32).clamp(0, pw - 1) as usize];
             }
         }
-    }
-    let s8 = bd - 8;
-    let b = before;
-    if mx == 0 && my == 0 {
-        let sh = 14 - bd;
-        for y in 0..h {
-            let r = &win[(y + b) * ww + b..];
-            let o = &mut out[y * w..y * w + w];
-            for x in 0..w {
-                o[x] = ((r[x] as i32) << sh) as i16;
+        (&win[..], 0, ww)
+    };
+    mc_block(buf, base, ss, out, w, h, mx, my, luma, bd, tmp);
+}
+
+/// Interpolates one block from the window whose top-left sample (including
+/// the filter margin) is `src[base]`, row stride `ss`.
+#[allow(clippy::too_many_arguments, unsafe_code)]
+fn mc_block(
+    src: &[u16],
+    base: usize,
+    ss: usize,
+    out: &mut [i16],
+    w: usize,
+    h: usize,
+    mx: usize,
+    my: usize,
+    luma: bool,
+    bd: u32,
+    tmp: &mut [i16],
+) {
+    let (b, taps) = if luma { (3usize, 8usize) } else { (1, 4) };
+    let ww = w + taps - 1;
+    let wh = h + taps - 1;
+    // Every access below (and in the SIMD kernels) stays within these bounds.
+    assert!(
+        w >= 1
+            && h >= 1
+            && w <= MAX_PB
+            && h <= MAX_PB
+            && base + (wh - 1) * ss + ww <= src.len()
+            && out.len() >= (h - 1) * MAX_PB + w
+            && tmp.len() >= wh * w
+    );
+    let fh: &[i32] = match (luma, mx) {
+        (_, 0) => &[],
+        (true, m) => &QPEL_FILTERS[m - 1],
+        (false, m) => &EPEL_FILTERS[m - 1],
+    };
+    let fv: &[i32] = match (luma, my) {
+        (_, 0) => &[],
+        (true, m) => &QPEL_FILTERS[m - 1],
+        (false, m) => &EPEL_FILTERS[m - 1],
+    };
+    let s8 = bd as i32 - 8;
+    #[cfg(target_arch = "x86_64")]
+    if crate::simd::has_avx2() {
+        // SAFETY: AVX2 is available; the assert above bounds every read of
+        // `src`/`tmp` and every write of `out`/`tmp` the kernels perform.
+        unsafe {
+            use crate::simd::x86;
+            let sp = src.as_ptr().add(base) as *const i16;
+            let ssi = ss as isize;
+            let op = out.as_mut_ptr();
+            let ds = MAX_PB as isize;
+            let filt = |s: *const i16, sst: isize, step: isize, d: *mut i16, dst: isize, hh: usize, f: &[i32], sh: i32| {
+                if luma {
+                    x86::filter::<4>(s, sst, step, d, dst, w, hh, f, sh)
+                } else {
+                    x86::filter::<2>(s, sst, step, d, dst, w, hh, f, sh)
+                }
+            };
+            let bi = b as isize;
+            if mx == 0 && my == 0 {
+                x86::copy_shift(sp.offset(bi * ssi + bi), ssi, op, ds, w, h, 14 - bd as i32);
+            } else if my == 0 {
+                filt(sp.offset(bi * ssi), ssi, 1, op, ds, h, fh, s8);
+            } else if mx == 0 {
+                filt(sp.offset(bi), ssi, ssi, op, ds, h, fv, s8);
+            } else {
+                let tp = tmp.as_mut_ptr();
+                filt(sp, ssi, 1, tp, w as isize, wh, fh, s8);
+                filt(tp as *const i16, w as isize, w as isize, op, ds, h, fv, 6);
             }
         }
         return;
     }
-    if luma {
-        if my == 0 {
-            let f = &QPEL_FILTERS[mx - 1];
-            for y in 0..h {
-                let r = &win[(y + b) * ww..];
-                let o = &mut out[y * w..y * w + w];
-                for x in 0..w {
-                    let s = &r[x..x + 8];
-                    let mut acc = 0i32;
-                    for k in 0..8 {
-                        acc += f[k] * s[k] as i32;
-                    }
-                    o[x] = (acc >> s8) as i16;
-                }
-            }
-        } else if mx == 0 {
-            let f = &QPEL_FILTERS[my - 1];
-            for y in 0..h {
-                let o = &mut out[y * w..y * w + w];
-                for x in 0..w {
-                    let mut acc = 0i32;
-                    for k in 0..8 {
-                        acc += f[k] * win[(y + k) * ww + x + b] as i32;
-                    }
-                    o[x] = (acc >> s8) as i16;
-                }
-            }
-        } else {
-            let fh = &QPEL_FILTERS[mx - 1];
-            let fv = &QPEL_FILTERS[my - 1];
-            let mut tmp = [0i16; (MAX_PB + 7) * MAX_PB];
-            for y in 0..wh {
-                let r = &win[y * ww..];
-                for x in 0..w {
-                    let s = &r[x..x + 8];
-                    let mut acc = 0i32;
-                    for k in 0..8 {
-                        acc += fh[k] * s[k] as i32;
-                    }
-                    tmp[y * w + x] = (acc >> s8) as i16;
-                }
-            }
-            for y in 0..h {
-                let o = &mut out[y * w..y * w + w];
-                for x in 0..w {
-                    let mut acc = 0i32;
-                    for k in 0..8 {
-                        acc += fv[k] * tmp[(y + k) * w + x] as i32;
-                    }
-                    o[x] = (acc >> 6) as i16;
-                }
+    if mx == 0 && my == 0 {
+        let sh = 14 - bd;
+        for y in 0..h {
+            let r = &src[base + (y + b) * ss + b..];
+            let o = &mut out[y * MAX_PB..y * MAX_PB + w];
+            for x in 0..w {
+                o[x] = ((r[x] as i32) << sh) as i16;
             }
         }
     } else if my == 0 {
-        let f = &EPEL_FILTERS[mx - 1];
         for y in 0..h {
-            let r = &win[(y + b) * ww..];
-            let o = &mut out[y * w..y * w + w];
+            let r = &src[base + (y + b) * ss..];
+            let o = &mut out[y * MAX_PB..y * MAX_PB + w];
             for x in 0..w {
-                let acc = f[0] * r[x] as i32 + f[1] * r[x + 1] as i32 + f[2] * r[x + 2] as i32 + f[3] * r[x + 3] as i32;
+                let mut acc = 0i32;
+                for k in 0..taps {
+                    acc += fh[k] * r[x + k] as i32;
+                }
                 o[x] = (acc >> s8) as i16;
             }
         }
     } else if mx == 0 {
-        let f = &EPEL_FILTERS[my - 1];
         for y in 0..h {
-            let o = &mut out[y * w..y * w + w];
+            let o = &mut out[y * MAX_PB..y * MAX_PB + w];
             for x in 0..w {
-                let c = x + b;
-                let acc = f[0] * win[y * ww + c] as i32
-                    + f[1] * win[(y + 1) * ww + c] as i32
-                    + f[2] * win[(y + 2) * ww + c] as i32
-                    + f[3] * win[(y + 3) * ww + c] as i32;
+                let mut acc = 0i32;
+                for k in 0..taps {
+                    acc += fv[k] * src[base + (y + k) * ss + x + b] as i32;
+                }
                 o[x] = (acc >> s8) as i16;
             }
         }
     } else {
-        let fh = &EPEL_FILTERS[mx - 1];
-        let fv = &EPEL_FILTERS[my - 1];
-        let mut tmp = [0i16; (MAX_PB + 3) * MAX_PB];
         for y in 0..wh {
-            let r = &win[y * ww..];
+            let r = &src[base + y * ss..];
             for x in 0..w {
-                let acc =
-                    fh[0] * r[x] as i32 + fh[1] * r[x + 1] as i32 + fh[2] * r[x + 2] as i32 + fh[3] * r[x + 3] as i32;
+                let mut acc = 0i32;
+                for k in 0..taps {
+                    acc += fh[k] * r[x + k] as i32;
+                }
                 tmp[y * w + x] = (acc >> s8) as i16;
             }
         }
         for y in 0..h {
-            let o = &mut out[y * w..y * w + w];
+            let o = &mut out[y * MAX_PB..y * MAX_PB + w];
             for x in 0..w {
-                let acc = fv[0] * tmp[y * w + x] as i32
-                    + fv[1] * tmp[(y + 1) * w + x] as i32
-                    + fv[2] * tmp[(y + 2) * w + x] as i32
-                    + fv[3] * tmp[(y + 3) * w + x] as i32;
+                let mut acc = 0i32;
+                for k in 0..taps {
+                    acc += fv[k] * tmp[(y + k) * w + x] as i32;
+                }
                 o[x] = (acc >> 6) as i16;
             }
         }
@@ -253,13 +288,37 @@ enum Weight {
     Bi(u32, i32, i32, i32),
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, unsafe_code)]
 fn store(dst: &mut Plane, x0: usize, y0: usize, w: usize, h: usize, p0: &[i16], p1: Option<&[i16]>, wt: Weight, bd: u32) {
     let max = (1i32 << bd) - 1;
     let w = w.min(dst.width.saturating_sub(x0));
     let h = h.min(dst.height.saturating_sub(y0));
+    if w == 0 || h == 0 {
+        return;
+    }
     let stride = dst.stride;
     let s8 = bd - 8;
+    #[cfg(target_arch = "x86_64")]
+    if matches!(wt, Weight::None) && crate::simd::has_avx2() {
+        let n = (h - 1) * MAX_PB + w;
+        assert!((y0 + h - 1) * stride + x0 + w <= dst.data.len() && p0.len() >= n && p1.map_or(true, |b| b.len() >= n));
+        let shift = if p1.is_some() { 15 - bd as i32 } else { 14 - bd as i32 };
+        // SAFETY: AVX2 is available and the assert bounds all accesses.
+        unsafe {
+            crate::simd::x86::put_pixels(
+                dst.data.as_mut_ptr().add(y0 * stride + x0),
+                stride as isize,
+                p0.as_ptr(),
+                p1.map(|b| b.as_ptr()),
+                MAX_PB as isize,
+                w,
+                h,
+                shift,
+                max,
+            );
+        }
+        return;
+    }
     for y in 0..h {
         let d = &mut dst.data[(y0 + y) * stride + x0..(y0 + y) * stride + x0 + w];
         let a = &p0[y * MAX_PB..y * MAX_PB + w];
@@ -300,27 +359,6 @@ fn store(dst: &mut Plane, x0: usize, y0: usize, w: usize, h: usize, p0: &[i16], 
             }
             (None, Weight::Bi(..)) => {}
         }
-    }
-}
-
-/// predict_block writes with stride w; re-layout into MAX_PB stride buffers.
-#[allow(clippy::too_many_arguments)]
-fn predict_into(
-    src: &Plane,
-    x_off: i32,
-    y_off: i32,
-    w: usize,
-    h: usize,
-    mx: usize,
-    my: usize,
-    luma: bool,
-    bd: u32,
-    out: &mut [i16],
-) {
-    let mut tmp = [0i16; MAX_PB * MAX_PB];
-    predict_block(src, x_off, y_off, w, h, mx, my, luma, bd, &mut tmp);
-    for y in 0..h {
-        out[y * MAX_PB..y * MAX_PB + w].copy_from_slice(&tmp[y * w..y * w + w]);
     }
 }
 
@@ -904,17 +942,17 @@ impl SliceDec<'_> {
         let mut r1 = None;
         if mv.pred_flag & PF_L0 != 0 {
             r0 = refs[0].get(ri(mv.ref_idx[0])).and_then(|r| r.as_ref());
-            if r0.is_none() {
-                return Ok(());
-            }
         }
         if mv.pred_flag & PF_L1 != 0 {
             r1 = refs[1].get(ri(mv.ref_idx[1])).and_then(|r| r.as_ref());
-            if r1.is_none() {
-                return Ok(());
-            }
         }
-        if mv.pred_flag == PF_INTRA {
+        if mv.pred_flag == PF_INTRA
+            || (mv.pred_flag & PF_L0 != 0 && r0.is_none())
+            || (mv.pred_flag & PF_L1 != 0 && r1.is_none())
+        {
+            // No prediction possible: leave the block mid-grey, the content
+            // of a freshly allocated picture (pictures are recycled).
+            self.fill_grey(x0, y0, n_pb_w, n_pb_h);
             return Ok(());
         }
 
@@ -928,6 +966,7 @@ impl SliceDec<'_> {
         let (r0i, r1i) = (ri(mv.ref_idx[0]), ri(mv.ref_idx[1]));
         let [p0, p1] = &mut *self.mc_tmp;
         let (p0, p1): (&mut [i16], &mut [i16]) = (&mut p0[..], &mut p1[..]);
+        let sc = &mut *self.mc_scratch;
 
         for c in 0..3usize {
             let luma = c == 0;
@@ -967,15 +1006,20 @@ impl SliceDec<'_> {
                 (Some(a), Some(b)) => {
                     let (dx0, dy0, mx0, my0) = frac(&mv.mv[0]);
                     let (dx1, dy1, mx1, my1) = frac(&mv.mv[1]);
-                    predict_into(&a.planes[c], bx as i32 + dx0, by as i32 + dy0, bw, bh, mx0, my0, luma, bd, p0);
-                    predict_into(&b.planes[c], bx as i32 + dx1, by as i32 + dy1, bw, bh, mx1, my1, luma, bd, p1);
+                    predict(&a.planes[c], bx as i32 + dx0, by as i32 + dy0, bw, bh, mx0, my0, luma, bd, p0, sc);
+                    predict(&b.planes[c], bx as i32 + dx1, by as i32 + dy1, bw, bh, mx1, my1, luma, bd, p1, sc);
                     let wt = if weight_flag { Weight::Bi(wd, wt0, wt1, wo0 + wo1) } else { Weight::None };
                     store(&mut self.f.planes[c], bx, by, bw, bh, &p0, Some(&p1), wt, bd);
                 }
                 (Some(r), None) | (None, Some(r)) => {
                     let l = if r0.is_some() { 0 } else { 1 };
                     let (dx, dy, mx, my) = frac(&mv.mv[l]);
-                    predict_into(&r.planes[c], bx as i32 + dx, by as i32 + dy, bw, bh, mx, my, luma, bd, p0);
+                    if !weight_flag && mx == 0 && my == 0 && !r.planes[c].data.is_empty() {
+                        // ((s << sh) + (1 << (sh - 1))) >> sh == s: a plain copy
+                        copy_block(&mut self.f.planes[c], bx, by, bw, bh, &r.planes[c], bx as i32 + dx, by as i32 + dy);
+                        continue;
+                    }
+                    predict(&r.planes[c], bx as i32 + dx, by as i32 + dy, bw, bh, mx, my, luma, bd, p0, sc);
                     let wt = if weight_flag {
                         if l == 0 {
                             Weight::Uni(wd, wt0, wo0)
@@ -991,6 +1035,44 @@ impl SliceDec<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Sets the luma block and its chroma blocks to mid-grey.
+    fn fill_grey(&mut self, x0: i32, y0: i32, w: i32, h: i32) {
+        let sps = self.sps;
+        let grey = 1u16 << (self.f.bit_depth - 1);
+        for c in 0..3usize {
+            let (xs, ys) = if c == 0 { (0, 0) } else { (sps.hshift[1], sps.vshift[1]) };
+            let p = &mut self.f.planes[c];
+            let (bx, by) = ((x0 >> xs) as usize, (y0 >> ys) as usize);
+            let bw = ((w >> xs) as usize).min(p.width.saturating_sub(bx));
+            let bh = ((h >> ys) as usize).min(p.height.saturating_sub(by));
+            for y in by..by + bh {
+                p.data[y * p.stride + bx..y * p.stride + bx + bw].fill(grey);
+            }
+        }
+    }
+}
+
+/// Integer-sample uni prediction without weighting: copies the reference
+/// block (edge samples replicated outside the picture).
+#[allow(clippy::too_many_arguments)]
+fn copy_block(dst: &mut Plane, x0: usize, y0: usize, w: usize, h: usize, src: &Plane, sx: i32, sy: i32) {
+    let w = w.min(dst.width.saturating_sub(x0));
+    let h = h.min(dst.height.saturating_sub(y0));
+    let (pw, ph) = (src.width as i32, src.height as i32);
+    let inside_x = sx >= 0 && sx + w as i32 <= pw;
+    for y in 0..h {
+        let yy = (sy + y as i32).clamp(0, ph - 1) as usize;
+        let s = &src.data[yy * src.stride..yy * src.stride + src.width];
+        let d = &mut dst.data[(y0 + y) * dst.stride + x0..(y0 + y) * dst.stride + x0 + w];
+        if inside_x {
+            d.copy_from_slice(&s[sx as usize..sx as usize + w]);
+        } else {
+            for (i, v) in d.iter_mut().enumerate() {
+                *v = s[(sx + i as i32).clamp(0, pw - 1) as usize];
+            }
+        }
     }
 }
 
