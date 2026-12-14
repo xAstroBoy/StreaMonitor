@@ -332,6 +332,15 @@ impl Announcer {
             announce(&self.socket, &self.location, &self.usn_base, alive, &self.hub).await;
         }
     }
+
+    /// ssdp:byebye for a device id this instance no longer uses (its id from
+    /// before it joined a cluster), so players drop that stale entry instead
+    /// of listing the server twice. Never pass the id in use.
+    pub async fn retire(&self, old_usn: &str) {
+        if self.announces && old_usn != self.usn_base {
+            announce(&self.socket, &self.location, old_usn, false, &self.hub).await;
+        }
+    }
 }
 
 async fn announce(sock: &UdpSocket, location: &str, usn_base: &str, alive: bool, hub: &Hub) {

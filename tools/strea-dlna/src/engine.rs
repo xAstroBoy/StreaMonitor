@@ -476,6 +476,19 @@ impl Engine {
                 Ok(s) => {
                     *self.ssdp_status.write() = format!("advertising on {}", self.local_ip);
                     *self.ssdp_announcer.lock() = Some(s.announcer());
+                    // In a cluster players must forget the id this instance had
+                    // on its own (otherwise they list the server once per PC plus
+                    // the cluster). Repeated for the 30 minutes a player may cache it.
+                    let own = device_uuid(&machine_name(), &cfg.name);
+                    if cfg.cluster.enabled && own != self.uuid {
+                        let a = s.announcer();
+                        tasks.push(tokio::spawn(async move {
+                            for _ in 0..31 {
+                                a.retire(&own).await;
+                                tokio::time::sleep(Duration::from_secs(60)).await;
+                            }
+                        }));
+                    }
                     Some(s)
                 }
                 Err(e) => {

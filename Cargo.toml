@@ -38,6 +38,21 @@ dashmap = "6"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 clap = { version = "4", features = ["derive"] }
 
+# Debug builds and tests: the media code (OpenH264, scaling, JPEG, the HEVC
+# port) unoptimised decodes too slowly for real time (the live view test
+# drops to ~22 fps). Our own crates stay quick to rebuild.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.dev.package.sm-decode]
+opt-level = 2
+
+[profile.dev.package.sm-media]
+opt-level = 2
+
+[profile.dev.package.sm-hevc]
+opt-level = 2
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
