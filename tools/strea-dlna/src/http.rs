@@ -793,6 +793,7 @@ async fn api_status(State(engine): St) -> Response {
         SmStatus::Disabled => serde_json::json!({ "state": "disabled" }),
         SmStatus::Connecting => serde_json::json!({ "state": "connecting" }),
         SmStatus::Connected { bots, recording } => serde_json::json!({ "state": "connected", "bots": bots, "recording": recording }),
+        SmStatus::NotRunning => serde_json::json!({ "state": "not_running" }),
         SmStatus::Error(e) => serde_json::json!({ "state": "error", "error": e }),
     };
     let mode = match cfg.live.mode {

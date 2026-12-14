@@ -104,7 +104,23 @@ pub enum SmStatus {
     Disabled,
     Connecting,
     Connected { bots: usize, recording: usize },
+    /// Nothing listens at a local address: no StreaMonitor on this PC.
+    NotRunning,
     Error(String),
+}
+
+/// The poll error when the link points at this PC and nothing answers there.
+pub const NOT_RUNNING: &str = "StreaMonitor is not running on this PC";
+
+/// Does the URL name this machine (127.x, ::1, localhost)?
+pub fn is_loopback_url(url: &str) -> bool {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let authority = rest.split('/').next().unwrap_or("");
+    let host = match authority.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or(""),
+        None => authority.split(':').next().unwrap_or(""),
+    };
+    host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 pub struct Client {
@@ -131,6 +147,14 @@ impl Client {
         self.base_url == cfg.base_url.trim_end_matches('/') && self.username == cfg.username && self.password == cfg.password
     }
 
+    fn transport(&self, t: ureq::Transport) -> String {
+        if t.kind() == ureq::ErrorKind::ConnectionFailed && is_loopback_url(&self.base_url) {
+            NOT_RUNNING.to_string()
+        } else {
+            format!("not reachable: {t}")
+        }
+    }
+
     fn login(&mut self) -> Result<(), String> {
         let resp = self
             .agent
@@ -139,7 +163,7 @@ impl Client {
             .map_err(|e| match e {
                 ureq::Error::Status(401, _) => "login rejected (check username/password)".to_string(),
                 ureq::Error::Status(c, _) => format!("login: HTTP {c}"),
-                ureq::Error::Transport(t) => format!("not reachable: {t}"),
+                ureq::Error::Transport(t) => self.transport(t),
             })?;
         let v: Value = resp.into_json().map_err(|e| format!("login: {e}"))?;
         self.token = Some(v.get("token").and_then(Value::as_str).ok_or("login: no token in reply")?.to_string());
@@ -157,7 +181,7 @@ impl Client {
                 // token expired (StreaMonitor restarted): log in again once
                 Err(ureq::Error::Status(401, _)) if attempt == 0 => self.token = None,
                 Err(ureq::Error::Status(c, _)) => return Err(format!("{path}: HTTP {c}")),
-                Err(ureq::Error::Transport(t)) => return Err(format!("not reachable: {t}")),
+                Err(ureq::Error::Transport(t)) => return Err(self.transport(t)),
             }
         }
         Err(format!("{path}: unauthorized"))
@@ -270,5 +294,22 @@ mod tests {
         assert!(!c.matches(&cfg));
         let err = Client::new(&cfg).poll().unwrap_err();
         assert!(err.contains("login rejected"), "{err}");
+    }
+
+    #[test]
+    fn nothing_listening_on_this_pc_is_not_running() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let cfg = StreaMonitorConfig { base_url: format!("http://127.0.0.1:{port}"), ..Default::default() };
+        assert_eq!(Client::new(&cfg).poll().unwrap_err(), NOT_RUNNING);
+    }
+
+    #[test]
+    fn loopback_urls() {
+        for url in ["http://127.0.0.1:5000", "http://localhost:5000/", "http://[::1]:5000", "127.0.0.2:5000", "http://LOCALHOST"] {
+            assert!(is_loopback_url(url), "{url}");
+        }
+        for url in ["http://192.168.10.1:5000", "http://laptop:5000", "http://[fe80::1]:5000", ""] {
+            assert!(!is_loopback_url(url), "{url}");
+        }
     }
 }

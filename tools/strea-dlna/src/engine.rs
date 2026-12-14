@@ -630,11 +630,16 @@ impl Engine {
                     self.library.live.set_api_files(files);
                 }
                 Err(e) => {
+                    let absent = e == streamonitor::NOT_RUNNING;
                     if e != last_error {
-                        self.hub.warn(format!("StreaMonitor API: {e} (live files are detected by growth only)"));
+                        if absent {
+                            self.hub.info(format!("No StreaMonitor at {} on this PC; live files here are detected by growth", cfg.base_url));
+                        } else {
+                            self.hub.warn(format!("StreaMonitor API: {e} (live files are detected by growth only)"));
+                        }
                         last_error = e.clone();
                     }
-                    *self.sm_status.write() = SmStatus::Error(e);
+                    *self.sm_status.write() = if absent { SmStatus::NotRunning } else { SmStatus::Error(e) };
                     self.sm_recordings.write().clear();
                     self.library.live.set_api_files(Vec::new());
                 }

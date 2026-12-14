@@ -102,10 +102,32 @@ pub fn peer_key(machine: &str, port: u16) -> String {
 
 /// `F:\a\Model [SC]\3.mkv` -> `model [sc]\3.mkv`: how the same recording is
 /// recognised through a share (the folder above differs, these two do not).
+/// From the `Model [SC]` folder on, so `Model [SC]\Mobile\3.mkv` keeps the
+/// model; without such a folder, the last two parts.
 pub fn tail(path: &str) -> String {
     let parts: Vec<&str> = path.split(['\\', '/']).filter(|s| !s.is_empty()).collect();
     let n = parts.len();
-    parts[n.saturating_sub(2)..].join("\\").to_lowercase()
+    let from = parts[..n.saturating_sub(1)]
+        .iter()
+        .rposition(|d| d.rfind(" [").is_some_and(|i| d[i..].ends_with(']')))
+        .unwrap_or(n.saturating_sub(2));
+    parts[from..].join("\\").to_lowercase()
+}
+
+/// Model and site tag of a recording path, from its `Model [SC]` folder (which
+/// may sit above a `Mobile` / `VR` sub-folder): `("Model", "SC")`. Without
+/// such a folder: the parent folder's name and no tag.
+pub fn recording_model(path: &str) -> (String, String) {
+    let parts: Vec<&str> = path.split(['\\', '/']).filter(|s| !s.is_empty()).collect();
+    let dirs = &parts[..parts.len().saturating_sub(1)];
+    for d in dirs.iter().rev() {
+        if let Some(open) = d.rfind(" [") {
+            if let Some(tag) = d[open + 2..].strip_suffix(']') {
+                return (d[..open].to_owned(), tag.to_owned());
+            }
+        }
+    }
+    (dirs.last().map_or_else(String::new, |d| (*d).to_owned()), String::new())
 }
 
 /// Private LAN address (RFC 1918, loopback, link-local): the cluster
@@ -451,6 +473,18 @@ mod tests {
         assert_eq!(tail(r"C:\Users\x\Desktop\StreamMonitor\downloads\ahvi_ebony [SC]\3.mkv"), r"ahvi_ebony [sc]\3.mkv");
         assert_eq!(tail(r"C:\Users\x\Desktop\StreaMonitor\downloads-laptop\Ahvi_Ebony [SC]\3.mkv"), r"ahvi_ebony [sc]\3.mkv");
         assert_eq!(tail("3.mkv"), "3.mkv");
+        // a Mobile / VR sub-folder keeps the model, so models do not collide
+        assert_eq!(tail(r"C:\x\downloads\KellyOlsen_ [SC]\Mobile\1.mkv"), r"kellyolsen_ [sc]\mobile\1.mkv");
+        assert_ne!(tail(r"C:\x\downloads\KellyOlsen_ [SC]\Mobile\1.mkv"), tail(r"F:\y\Other [SC]\Mobile\1.mkv"));
+        assert_eq!(tail(r"F:\Unsorted\clip\1.mkv"), r"clip\1.mkv");
+    }
+
+    #[test]
+    fn model_of_a_recording() {
+        assert_eq!(recording_model(r"C:\x\downloads\JasmineRose7 [SC]\Mobile\2.mkv"), ("JasmineRose7".into(), "SC".into()));
+        assert_eq!(recording_model(r"C:\x\downloads\a [b] c [CB]\3.mkv"), ("a [b] c".into(), "CB".into()));
+        assert_eq!(recording_model(r"F:\Unsorted\clip\1.mkv"), ("clip".into(), String::new()));
+        assert_eq!(recording_model("1.mkv"), (String::new(), String::new()));
     }
 
     #[test]

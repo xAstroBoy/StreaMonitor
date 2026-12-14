@@ -229,11 +229,17 @@ impl App {
                         ui.label(t::dim("Nothing is stuck"));
                     }
                 });
-                stat(&mut c[3], "Live recordings", &snap.live.len().to_string(), if snap.live.is_empty() { t::TEXT_DIM } else { t::TEXT }, |ui| {
-                    ui.label(t::dim(match &snap.sm {
+                let remote = self.engine.cluster.peers().iter().map(|p| p.hello.live.len()).sum::<usize>();
+                let total = snap.live.len() + remote;
+                stat(&mut c[3], "Live recordings", &total.to_string(), if total == 0 { t::TEXT_DIM } else { t::TEXT }, |ui| {
+                    ui.label(t::dim(if remote > 0 {
+                        format!("{remote} on other PCs, {} here", snap.live.len())
+                    } else {
+                        match &snap.sm {
                         SmStatus::Connected { recording, .. } => format!("{recording} reported by StreaMonitor"),
                         SmStatus::Connecting => "Connecting to StreaMonitor".to_owned(),
-                        SmStatus::Disabled | SmStatus::Error(_) => "Detected by file growth".to_owned(),
+                        SmStatus::Disabled | SmStatus::NotRunning | SmStatus::Error(_) => "Detected by file growth".to_owned(),
+                        }
                     }));
                 });
             });
@@ -295,9 +301,35 @@ impl App {
     pub(crate) fn live_page(&mut self, ui: &mut Ui) {
         t::page_header(ui, "Live recordings", "Files that are still being written. Players can open them and watch from the start.");
         let snap = self.snap.clone();
+        let peers = self.engine.cluster.peers();
+        let remote: Vec<(String, &str)> = peers.iter().flat_map(|p| p.hello.live.iter().map(|l| (p.label(), l.as_str()))).collect();
         scroll(ui, |ui| {
-            if snap.live.is_empty() {
+            if snap.live.is_empty() && remote.is_empty() {
                 empty(ui, "Nothing is recording", "A file shows up here while StreaMonitor reports it as recording, or while it keeps growing.");
+            }
+            if !remote.is_empty() {
+                section(ui, "Recording on other PCs");
+                for (machine, path) in &remote {
+                    let (model, site) = crate::cluster::recording_model(path);
+                    t::card().show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(if model.is_empty() { file_name(Path::new(path)) } else { model.clone() }).size(18.0).strong());
+                            if !site.is_empty() {
+                                t::tag(ui, &site, t::PURPLE);
+                            }
+                            t::tag(ui, machine, t::ACCENT);
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                t::chip(ui, "RECORDING", t::RED).on_hover_text(format!("Recorded on {machine}. Players see it under \"Live now\" and stream it straight from {machine}."));
+                            });
+                        });
+                        truncated(ui, t::dim(file_name(Path::new(path)))).on_hover_text(*path);
+                    });
+                    ui.add_space(4.0);
+                }
+                if !snap.live.is_empty() {
+                    section(ui, "Recording on this PC");
+                }
             }
             let mut acts = Vec::new();
             for row in &snap.live {
@@ -912,6 +944,7 @@ impl App {
                         SmStatus::Disabled => t::chip(ui, "Off", t::GREY),
                         SmStatus::Connecting => t::chip(ui, "Connecting", t::YELLOW),
                         SmStatus::Connected { bots, recording } => t::chip(ui, &format!("Linked: {bots} models, {recording} recording"), t::GREEN),
+                        SmStatus::NotRunning => t::chip(ui, "Not running on this PC", t::GREY),
                         SmStatus::Error(e) => t::chip(ui, "Unreachable", t::ORANGE).on_hover_text(e),
                     };
                 });

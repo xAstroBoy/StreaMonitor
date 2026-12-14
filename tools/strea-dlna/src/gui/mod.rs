@@ -1058,6 +1058,7 @@ impl App {
                     SmStatus::Disabled => ("StreaMonitor: off".to_owned(), t::GREY, "The StreaMonitor link is turned off in Settings. Live files are detected by growth only.".to_owned()),
                     SmStatus::Connecting => ("StreaMonitor: connecting".to_owned(), t::YELLOW, "Contacting the StreaMonitor web API.".to_owned()),
                     SmStatus::Connected { bots, recording } => ("StreaMonitor: linked".to_owned(), t::GREEN, format!("{bots} models, {recording} recording now.")),
+                    SmStatus::NotRunning => ("StreaMonitor: not on this PC".to_owned(), t::GREY, "Nothing answers at the link's address on this PC. Live files here are detected by watching them grow; recordings on another StreaDLNA machine still show under \"Live now\" through the cluster.".to_owned()),
                     SmStatus::Error(e) => ("StreaMonitor: unreachable".to_owned(), t::ORANGE, format!("{e}\nLive files are still detected by watching them grow.")),
                 };
                 t::chip(ui, &text, color).on_hover_text(tip);
