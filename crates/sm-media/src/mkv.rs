@@ -970,6 +970,68 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// An in-place editor that makes Tracks bigger (VR metadata) leaves a
+    /// Void in its place, appends the new element after the clusters and
+    /// points the SeekHead at it. The reader must follow.
+    #[test]
+    fn tracks_moved_behind_the_clusters_are_found_through_the_seekhead() {
+        let dir = std::env::temp_dir().join(format!("smm-moved-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("moved.mkv");
+        let mut w = MkvWriter::create(&p, &tracks(), MkvOptions::default()).unwrap();
+        write_frames(&mut w, 0, 90);
+        w.finish().unwrap();
+
+        let mut data = std::fs::read(&p).unwrap();
+        let (_, ebml_size, hl) = ebml::read_header(&data).unwrap();
+        let seg = hl + ebml_size.unwrap() as usize;
+        let (id, _, shl) = ebml::read_header(&data[seg..]).unwrap();
+        assert_eq!(id, SEGMENT);
+        let seg_data = seg + shl;
+        let (mut pos, mut seek_head, mut info_at, mut tracks_at) = (seg_data, None, None, None);
+        loop {
+            let (id, size, hl) = ebml::read_header(&data[pos..]).unwrap();
+            let total = hl + size.unwrap() as usize;
+            match id {
+                SEEK_HEAD => seek_head = Some(pos),
+                INFO => info_at = Some(pos),
+                TRACKS => tracks_at = Some((pos, total)),
+                CLUSTER => break,
+                _ => {}
+            }
+            pos += total;
+        }
+        let (tracks_pos, tracks_len) = tracks_at.unwrap();
+        let moved_to = data.len();
+        let element = data[tracks_pos..tracks_pos + tracks_len].to_vec();
+        data[tracks_pos..tracks_pos + tracks_len].copy_from_slice(&ebml::void(tracks_len));
+        data.extend_from_slice(&element);
+        let mut seeks = Vec::new();
+        for (id, at) in [(INFO, info_at.unwrap()), (TRACKS, moved_to)] {
+            let (mut s, mut idb) = (Vec::new(), Vec::new());
+            put_id(&mut idb, id);
+            put_bytes(&mut s, SEEK_ID, &idb);
+            put_uint(&mut s, SEEK_POSITION, (at - seg_data) as u64);
+            put_master(&mut seeks, SEEK, &s);
+        }
+        let mut head = Vec::new();
+        put_master(&mut head, SEEK_HEAD, &seeks);
+        head.extend(ebml::void(SEEKHEAD_SPACE - head.len()));
+        let at = seek_head.unwrap();
+        data[at..at + SEEKHEAD_SPACE].copy_from_slice(&head);
+        std::fs::write(&p, &data).unwrap();
+
+        let mut r = MkvReader::open(File::open(&p).unwrap()).unwrap();
+        assert_eq!(r.tracks().len(), 2);
+        assert!(r.duration_ns().is_some());
+        let mut n = 0;
+        while let Some(_p) = r.next_packet().unwrap() {
+            n += 1;
+        }
+        assert_eq!(n, 180);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn write_finish_read_back() {
         let dir = std::env::temp_dir().join(format!("smm-{}", std::process::id()));

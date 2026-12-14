@@ -116,6 +116,13 @@ pub trait Control: Send + Sync + 'static {
         None
     }
 
+    /// Where browser-extension sign-in requests wait for the user's click
+    /// (filed by the web server, shown by the desktop window). `None`:
+    /// this control surface cannot approve anything.
+    fn approvals(&self) -> Option<std::sync::Arc<crate::approvals::Approvals>> {
+        None
+    }
+
     /// Recent log lines (ring buffer) for the log views.
     fn recent_logs(&self, max: usize) -> Vec<ManagerEvent>;
     async fn shutdown(&self);

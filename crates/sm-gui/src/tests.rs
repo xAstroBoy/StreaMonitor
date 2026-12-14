@@ -26,6 +26,7 @@ struct TestCtl {
     tx: tokio::sync::broadcast::Sender<ManagerEvent>,
     /// `preview()` returns a frame for bots that are recording.
     frames: std::sync::atomic::AtomicBool,
+    approvals: Arc<sm_core::approvals::Approvals>,
 }
 
 impl TestCtl {
@@ -65,6 +66,7 @@ impl TestCtl {
             calls: Mutex::new(Vec::new()),
             tx,
             frames: std::sync::atomic::AtomicBool::new(false),
+            approvals: Arc::default(),
         })
     }
     fn call(&self, s: String) {
@@ -211,6 +213,42 @@ impl Control for TestCtl {
     async fn shutdown(&self) {
         self.call("shutdown()".into());
     }
+    fn approvals(&self) -> Option<Arc<sm_core::approvals::Approvals>> {
+        Some(Arc::clone(&self.approvals))
+    }
+}
+
+/// A browser extension asks for a session: the popup shows who, and each
+/// button gives its answer to the web server.
+#[test]
+fn extension_approval_popup() {
+    use sm_core::approvals::{Asked, Decision};
+    let mut h = H::new(5);
+    let a = h.ctl.approvals.clone();
+    assert!(a.has_ui(), "the window announces itself");
+    let probe = |h: &H| h.ctx.data(|d| d.get_temp::<[Rect; 3]>(egui::Id::new("probe_approval")));
+    assert!(probe(&h).is_none(), "no popup without a request");
+
+    let peer: std::net::IpAddr = "192.168.1.20".parse().unwrap();
+    for (button, client, want) in [(0, "client-always-0000000", Decision::AlwaysAllow), (1, "client-once-000000000", Decision::Allow), (2, "client-deny-000000000", Decision::Deny)] {
+        let origin = "chrome-extension://abcdefghijklmnop";
+        assert!(matches!(a.ask(origin, client, "SC Enhancer", peer), Asked::Pending(_)));
+        h.frames(3);
+        let rects = probe(&h).expect("the popup is drawn");
+        // clicking beside the popup answers nothing
+        h.click(Pos2::new(5.0, 890.0));
+        assert_eq!(a.pending().len(), 1);
+        h.click(rects[button].center());
+        assert!(a.pending().is_empty(), "button {button} answered");
+        assert_eq!(a.ask(origin, client, "SC Enhancer", peer), Asked::Decided(want));
+    }
+    // the window does not write the list itself: the web server does, with the session
+    assert_eq!(h.ctl.take(), Vec::<String>::new());
+
+    // while closing nothing can be approved any more
+    let ctx = h.ctx.clone();
+    h.app.begin_close(&ctx);
+    assert!(!a.has_ui());
 }
 
 struct H {

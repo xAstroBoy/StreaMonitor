@@ -489,13 +489,28 @@ impl eframe::App for App {
     }
 }
 
+/// Window / taskbar icon: the same .ico that build.rs embeds in the exe.
+/// It is 16x16 pixel art, so it is enlarged without smoothing to stay sharp.
+/// Falls back to the platform default if it cannot be decoded.
+fn window_icon() -> egui::IconData {
+    let ico = include_bytes!("../../../assets/sorter.ico");
+    let Ok(img) = image::load_from_memory_with_format(ico, image::ImageFormat::Ico) else {
+        return egui::IconData::default();
+    };
+    let img = img.to_rgba8();
+    let k = (128 / img.width().max(1)).max(1);
+    let img = image::imageops::resize(&img, img.width() * k, img.height() * k, image::imageops::FilterType::Nearest);
+    egui::IconData { width: img.width(), height: img.height(), rgba: img.into_raw() }
+}
+
 /// Launch the GUI. Blocks until the window closes.
 pub fn run(app_config_path: PathBuf) -> Result<(), String> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Sorter — Video File Organizer")
             .with_inner_size([1400.0, 900.0])
-            .with_min_inner_size([700.0, 400.0]),
+            .with_min_inner_size([700.0, 400.0])
+            .with_icon(Arc::new(window_icon())),
         ..Default::default()
     };
     eframe::run_native("Sorter", options, Box::new(move |_cc| Ok(Box::new(App::new(app_config_path))))).map_err(|e| e.to_string())

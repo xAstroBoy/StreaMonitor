@@ -151,6 +151,23 @@ impl NotifyHook {
     }
 }
 
+/// A browser extension that was answered "Always allow" in the approval
+/// popup: it gets a web session without a password from then on.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExtensionClient {
+    /// `chrome-extension://<id>` and the like, as sent by the browser.
+    pub origin: String,
+    /// Random id the extension made once and keeps; works like a key.
+    pub client_id: String,
+    /// What the extension calls itself (shown in the settings).
+    pub name: String,
+    /// Address it was approved from.
+    pub peer: String,
+    /// Unix seconds of the approval.
+    pub added: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -215,6 +232,8 @@ pub struct AppConfig {
     pub web_port: u16,
     pub web_username: String,
     pub web_password: String,
+    /// Extensions allowed to sign in without the password ("Always allow").
+    pub web_extension_clients: Vec<ExtensionClient>,
     pub web_static_dir: PathBuf,
 
     pub min_free_disk_percent: f32,
@@ -288,6 +307,7 @@ impl Default for AppConfig {
             web_port: 5000,
             web_username: "admin".into(),
             web_password: "admin".into(),
+            web_extension_clients: vec![],
             web_static_dir: "web".into(),
             min_free_disk_percent: 5.0,
             minimize_to_tray: true,
@@ -878,6 +898,19 @@ impl AppConfig {
         if let Some(v) = j_bool(j, "web_enabled") {
             self.web_enabled = v;
         }
+        if let Some(arr) = j.get("web_extension_clients").and_then(Value::as_array) {
+            self.web_extension_clients = arr
+                .iter()
+                .map(|c| ExtensionClient {
+                    origin: j_str(c, "origin").unwrap_or_default(),
+                    client_id: j_str(c, "client_id").unwrap_or_default(),
+                    name: j_str(c, "name").unwrap_or_default(),
+                    peer: j_str(c, "peer").unwrap_or_default(),
+                    added: j_int(c, "added").unwrap_or(0),
+                })
+                .filter(|c| !c.origin.is_empty() && !c.client_id.is_empty())
+                .collect();
+        }
         if let Some(v) = j_str(j, "web_static_dir") {
             self.web_static_dir = v.into();
         }
@@ -1094,6 +1127,9 @@ impl AppConfig {
         j.insert("web_username".into(), json!(self.web_username));
         j.insert("web_password".into(), json!(self.web_password));
         j.insert("web_enabled".into(), json!(self.web_enabled));
+        if !self.web_extension_clients.is_empty() {
+            j.insert("web_extension_clients".into(), json!(self.web_extension_clients));
+        }
         j.insert("web_static_dir".into(), json!(path(&self.web_static_dir)));
         j.insert("enable_preview_capture".into(), json!(self.enable_preview_capture));
         j.insert("thumbnail_enabled".into(), json!(self.thumbnail_enabled));

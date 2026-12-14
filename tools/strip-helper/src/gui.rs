@@ -719,13 +719,28 @@ impl eframe::App for App {
     }
 }
 
+/// Window / taskbar icon: the same .ico that build.rs embeds in the exe.
+/// It is 16x16 pixel art, so it is enlarged without smoothing to stay sharp.
+/// Falls back to the platform default if it cannot be decoded.
+fn window_icon() -> egui::IconData {
+    let ico = include_bytes!("../../../assets/striphelper.ico");
+    let Ok(img) = image::load_from_memory_with_format(ico, image::ImageFormat::Ico) else {
+        return egui::IconData::default();
+    };
+    let img = img.to_rgba8();
+    let k = (128 / img.width().max(1)).max(1);
+    let img = image::imageops::resize(&img, img.width() * k, img.height() * k, image::imageops::FilterType::Nearest);
+    egui::IconData { width: img.width(), height: img.height(), rgba: img.into_raw() }
+}
+
 /// Launch the GUI. Blocks until the window closes.
 pub fn run(paths: Paths, cli: Cli) -> Result<(), String> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("StripHelper — Remux & Merge")
             .with_inner_size([1600.0, 900.0])
-            .with_min_inner_size([900.0, 500.0]),
+            .with_min_inner_size([900.0, 500.0])
+            .with_icon(std::sync::Arc::new(window_icon())),
         ..Default::default()
     };
     eframe::run_native(

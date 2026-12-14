@@ -343,6 +343,12 @@ impl App {
         theme::apply(ctx);
         let bridge = Bridge::new(ctl, rt, ctx.clone());
         let cfg = bridge.ctl.config();
+        // Browser-extension sign-in requests are approved in this window.
+        if let Some(a) = bridge.ctl.approvals() {
+            let c = ctx.clone();
+            a.set_waker(move || c.request_repaint());
+            a.set_ui(true);
+        }
         let tray = if opts.tray {
             match Tray::new(ctx) {
                 Ok(t) => Some(t),
@@ -944,6 +950,9 @@ impl App {
             return;
         }
         self.closing = Some(Instant::now());
+        if let Some(a) = self.bridge.ctl.approvals() {
+            a.set_ui(false);
+        }
         self.track_window(ctx);
         self.save_prefs(true);
         self.live = None;
@@ -994,6 +1003,11 @@ impl App {
         }
         for c in cmds {
             self.on_tray(c, ctx);
+        }
+
+        // A sign-in request needs the window: bring it back from the tray.
+        if self.hidden && self.closing.is_none() && self.bridge.ctl.approvals().is_some_and(|a| !a.pending().is_empty()) {
+            self.show_from_tray(ctx);
         }
 
         // Minimize button → tray.
@@ -1389,6 +1403,49 @@ impl App {
         }
     }
 
+    /// A browser extension asks for a web session: the user answers here.
+    /// One request at a time; clicking beside the popup answers nothing.
+    fn approval_popup(&mut self, ctx: &egui::Context) {
+        use sm_core::approvals::Decision;
+        let Some(approvals) = self.bridge.ctl.approvals() else { return };
+        let waiting = approvals.pending();
+        let Some(req) = waiting.first() else { return };
+        // the request times out when the extension stops asking
+        ctx.request_repaint_after(Duration::from_secs(1));
+        let mut decision = None;
+        egui::Modal::new(egui::Id::new("extension_approval")).show(ctx, |ui| {
+            ui.set_width(420.0);
+            ui.heading(format!("{} wants to control StreaMonitor", req.name));
+            ui.add_space(4.0);
+            ui.label(format!("A browser extension at {} asks to sign in to this recorder without the password.", req.peer));
+            ui.label(theme::dim(&req.origin).small());
+            if waiting.len() > 1 {
+                ui.label(theme::dim(format!("{} more requests are waiting.", waiting.len() - 1)).small());
+            }
+            ui.add_space(4.0);
+            ui.label(theme::dim("Allow it only if you just opened the extension yourself. \"Always allow\" remembers it (Settings > Web).").small());
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let always = ui.add(theme::accent_button("Always allow"));
+                let once = ui.button("Allow").on_hover_text("Until StreaMonitor restarts");
+                let deny = ui.add(theme::danger_button("Deny"));
+                #[cfg(test)]
+                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("probe_approval"), [always.rect, once.rect, deny.rect]));
+                if always.clicked() {
+                    decision = Some(Decision::AlwaysAllow);
+                } else if once.clicked() {
+                    decision = Some(Decision::Allow);
+                } else if deny.clicked() {
+                    decision = Some(Decision::Deny);
+                }
+            });
+        });
+        if let Some(d) = decision {
+            approvals.answer(req.id, d);
+            ctx.request_repaint();
+        }
+    }
+
     /// Whole UI for one frame. Independent of eframe so it can be driven
     /// headless.
     pub fn draw(&mut self, ui: &mut Ui) {
@@ -1438,6 +1495,9 @@ impl App {
         self.live_upkeep(&ctx);
         self.windows(&ctx);
         self.toasts(&ctx);
+        if self.closing.is_none() {
+            self.approval_popup(&ctx);
+        }
 
         if self.closing.is_some() {
             egui::Modal::new(egui::Id::new("closing")).show(&ctx, |ui| {

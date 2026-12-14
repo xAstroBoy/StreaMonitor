@@ -59,6 +59,8 @@ pub struct MockControl {
     started: Instant,
     /// Set by `shutdown()`, so a test can see the call.
     pub shutdown_called: AtomicBool,
+    /// Extension sign-in requests; a test plays the desktop window on it.
+    pub approvals: Arc<sm_core::approvals::Approvals>,
 }
 
 fn now_ms() -> i64 {
@@ -198,6 +200,7 @@ impl MockControl {
             rng: Mutex::new(rng),
             started: Instant::now(),
             shutdown_called: AtomicBool::new(false),
+            approvals: Arc::default(),
         });
         // every recording bot starts with a frame
         let ids: Vec<String> = me.bots.read().iter().filter(|b| b.recording).map(|b| b.id.clone()).collect();
@@ -656,6 +659,10 @@ impl Control for MockControl {
         *self.config.write() = cfg;
         self.emit(ManagerEvent::ConfigSaved);
         Ok(())
+    }
+
+    fn approvals(&self) -> Option<Arc<sm_core::approvals::Approvals>> {
+        Some(Arc::clone(&self.approvals))
     }
 
     async fn import_python_config(&self, json: &str) -> CtlResult<ImportResult> {

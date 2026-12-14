@@ -347,6 +347,8 @@ pub async fn get_config(State(st): State<AppState>, Query(q): Query<std::collect
         o.insert("web_password".into(), json!(""));
         o.insert("web_password_set".into(), json!(!cfg.web_password.is_empty()));
         o.remove("stripchat_cookies");
+        // the client ids are keys; the list is managed in the desktop window
+        o.remove("web_extension_clients");
         o.insert("stripchat_cookies_set".into(), json!(!cfg.stripchat_cookies.is_empty()));
         o.insert("config_dir".into(), json!(cfg.config_dir));
         if !q.contains_key("native") {
@@ -376,7 +378,7 @@ fn merge(base: &mut Value, patch: Value) {
 pub async fn put_config(State(st): State<AppState>, body: Option<Js<Value>>) -> Response {
     let Some(Js(Value::Object(patch))) = body else { return bad("Invalid JSON: expected an object") };
     let mut p = compat::normalize_config_patch(patch);
-    for k in ["config_dir", "web_password_set", "stripchat_cookies_set", "proxy_count"] {
+    for k in ["config_dir", "web_password_set", "stripchat_cookies_set", "proxy_count", "web_extension_clients"] {
         p.remove(k);
     }
     // an empty password means "keep the current one"

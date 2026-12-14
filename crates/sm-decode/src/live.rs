@@ -48,11 +48,50 @@ impl LiveImage {
     }
 }
 
+/// Output rate limiter on the media clock. Pictures are due on a grid of
+/// one `interval`, so the average rate is the requested one whatever the
+/// source rate is (a plain "at least 90 % of the interval since the last
+/// picture" rule takes every 14th frame of a 30 fps source at 2 fps:
+/// 2.14 pictures per second).
+#[derive(Debug, Clone, Copy, Default)]
+struct Pace {
+    /// Timestamp of the last picture and when the next one is due.
+    last: Option<(i64, i64)>,
+}
+
+impl Pace {
+    /// A picture may arrive this much early (timestamp rounding). Small
+    /// enough that the frame before the due one does not pass instead.
+    fn slack(interval: i64) -> i64 {
+        interval / 32
+    }
+
+    fn is_due(&self, pts: i64, interval: i64) -> bool {
+        match self.last {
+            // a step back is a new timeline: show it
+            // ...and never two pictures closer than 90 % of the interval,
+            // which keeps a cap just above half the source rate even
+            Some((last, due)) => pts <= last || (pts >= due - Self::slack(interval) && pts - last >= interval - interval / 10),
+            None => true,
+        }
+    }
+
+    fn emitted(&mut self, pts: i64, interval: i64) {
+        let due = match self.last {
+            // on schedule: stay on the grid
+            Some((last, due)) if pts > last && pts - due < interval => due + interval,
+            // first picture, a jump, or a source slower than the limit
+            _ => pts + interval,
+        };
+        self.last = Some((pts, due));
+    }
+}
+
 pub struct LiveDecoder {
     opts: LiveOptions,
     track: Option<TrackInfo>,
     dec: Option<VideoDecoder>,
-    last_emit_pts: Option<i64>,
+    pace: Pace,
     /// Wall time spent decoding and scaling, for CPU accounting.
     busy: std::time::Duration,
     frames: u64,
@@ -60,7 +99,7 @@ pub struct LiveDecoder {
 
 impl LiveDecoder {
     pub fn new(opts: LiveOptions) -> Self {
-        Self { opts, track: None, dec: None, last_emit_pts: None, busy: Default::default(), frames: 0 }
+        Self { opts, track: None, dec: None, pace: Pace::default(), busy: Default::default(), frames: 0 }
     }
 
     pub fn options(&self) -> &LiveOptions {
@@ -93,7 +132,7 @@ impl LiveDecoder {
             d.set_auto_gpu(true);
             d
         });
-        self.last_emit_pts = None;
+        self.pace = Pace::default();
     }
 
     /// The stream jumped (reconnect, discontinuity): resync on the next keyframe.
@@ -101,7 +140,7 @@ impl LiveDecoder {
         if let Some(d) = self.dec.as_mut() {
             d.reset();
         }
-        self.last_emit_pts = None;
+        self.pace = Pace::default();
     }
 
     /// Whether this codec is decoded natively.
@@ -152,20 +191,20 @@ impl LiveDecoder {
             frames = dec.flush();
             dec.reset();
         }
-        let min_gap = if self.opts.fps > 0.0 { (timescale as f64 / self.opts.fps as f64 * 0.9) as i64 } else { 0 };
+        let interval = if self.opts.fps > 0.0 { (timescale as f64 / self.opts.fps as f64) as i64 } else { 0 };
         // Newest picture that is due.
         let mut pick: Option<YuvFrame> = None;
         for f in frames {
             if self.opts.skip_black && f.is_black() {
                 continue;
             }
-            if self.last_emit_pts.is_some_and(|last| f.pts > last && f.pts - last < min_gap) {
+            if !self.pace.is_due(f.pts, interval) {
                 continue;
             }
             pick = Some(f);
         }
         let f = pick?;
-        self.last_emit_pts = Some(f.pts);
+        self.pace.emitted(f.pts, interval);
         let (w, h) = fit_width(f.width, f.height, self.opts.width);
         if w == 0 || h == 0 {
             return None;
@@ -200,4 +239,51 @@ pub fn first_good_frame(track: &TrackInfo, packets: impl IntoIterator<Item = Pac
         }
     }
     best
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Pace;
+
+    /// Pictures let through out of `frames` at `source_fps`, limited to `fps`.
+    fn passed(source_fps: f64, fps: f64, frames: usize) -> usize {
+        let timescale = 90_000f64;
+        let interval = (timescale / fps) as i64;
+        let mut pace = Pace::default();
+        (0..frames)
+            .filter(|i| {
+                let pts = (*i as f64 * timescale / source_fps).round() as i64;
+                let due = pace.is_due(pts, interval);
+                if due {
+                    pace.emitted(pts, interval);
+                }
+                due
+            })
+            .count()
+    }
+
+    #[test]
+    fn rate_limit_is_the_requested_rate() {
+        // 14 s at 30 fps, 2 pictures per second
+        assert_eq!(passed(30.0, 2.0, 14 * 30), 28);
+        assert_eq!(passed(29.97, 2.0, 420), 28);
+        assert_eq!(passed(60.0, 2.0, 14 * 60), 28);
+        // a cap just above the source rate keeps every frame (live view)
+        assert_eq!(passed(30.0, 30.0 / 0.97, 900), 900);
+        assert_eq!(passed(25.0, 30.0 / 0.97, 900), 900);
+        assert_eq!(passed(60.0, 30.0 / 0.97, 900), 450);
+        // one keyframe per second under a 2 fps limit: all of them
+        assert_eq!(passed(1.0, 2.0, 20), 20);
+    }
+
+    #[test]
+    fn a_timestamp_step_back_restarts_the_schedule() {
+        let mut pace = Pace::default();
+        pace.emitted(900_000, 45_000);
+        assert!(!pace.is_due(910_000, 45_000));
+        assert!(pace.is_due(0, 45_000));
+        pace.emitted(0, 45_000);
+        assert!(!pace.is_due(30_000, 45_000));
+        assert!(pace.is_due(45_000, 45_000));
+    }
 }

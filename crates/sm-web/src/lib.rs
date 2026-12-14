@@ -142,6 +142,7 @@ pub fn router(state: AppState) -> Router {
 
     let open = Router::new()
         .route("/auth/login", post(auth::login))
+        .route("/auth/extension", post(auth::extension))
         .route("/auth/logout", post(auth::logout));
 
     let api = protected.merge(open).fallback(api::not_found);

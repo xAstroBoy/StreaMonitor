@@ -2,6 +2,7 @@
 //! (site plugin trait, recorder request/events). Every other crate builds
 //! against the definitions here, so change them with care.
 
+pub mod approvals;
 pub mod batch;
 pub mod config;
 pub mod control;

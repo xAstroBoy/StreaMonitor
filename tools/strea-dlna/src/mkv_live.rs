@@ -475,7 +475,24 @@ pub fn build_cues(path: &str, file: &mut std::fs::File) -> Vec<u8> {
     if let Ok(false) = file.metadata().map(|m| m.len()).and_then(|len| scan_clusters(&mut ix, file, len)) {
         return Vec::new();
     }
-    encode_cues(&ix.points, ix.track)
+    encode_cues(behind_edge(&ix.points), ix.track)
+}
+
+/// How far behind the newest cluster the last seek point stays (cluster
+/// timecodes, milliseconds at the default TimecodeScale).
+pub const EDGE_BACKOFF_MS: u64 = 20_000;
+
+/// The seek points a player may jump to. A player that resumes "at the end"
+/// of a live recording lands on the last cue; at the very edge data arrives
+/// exactly as fast as it plays, so the player can never fill the buffer it
+/// waits for before starting and sits buffering. Leaving out the last
+/// [`EDGE_BACKOFF_MS`] makes that jump land behind the edge, with a backlog
+/// that is sent at once. The first point always stays.
+pub fn behind_edge(points: &[(u64, u64)]) -> &[(u64, u64)] {
+    let Some(&(last, _)) = points.last() else { return points };
+    let cut = last.saturating_sub(EDGE_BACKOFF_MS);
+    let keep = points.iter().rposition(|&(tc, _)| tc <= cut).map_or(1, |i| i + 1);
+    &points[..keep.max(1).min(points.len())]
 }
 
 /// What is served at [`CUES_AT`]: the Cues followed by a Void element header
@@ -731,5 +748,17 @@ mod tests {
         let mut sz = [0u8; 8];
         sz[1..].copy_from_slice(&virt[cues.len() + 2..]);
         assert_eq!(CUES_AT + virt.len() as u64 + u64::from_be_bytes(sz), LIVE_TOTAL);
+    }
+
+    #[test]
+    fn seek_points_stay_behind_the_live_edge() {
+        // a cluster every 2 s for a minute
+        let pts: Vec<(u64, u64)> = (0..30).map(|k| (k * 2000, k * 800_000)).collect();
+        let kept = behind_edge(&pts);
+        assert_eq!(kept.last().unwrap().0, 38_000); // newest is 58 s: last seek point 20 s back
+        assert!(kept.len() < pts.len());
+        // a recording younger than the margin still offers its first cluster
+        assert_eq!(behind_edge(&pts[..5]), &pts[..1]);
+        assert!(behind_edge(&[]).is_empty());
     }
 }

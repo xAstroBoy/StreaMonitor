@@ -690,6 +690,13 @@ fn custom_config() -> AppConfig {
         web_port: 6001,
         web_username: "mock".into(),
         web_password: "s3cret".into(),
+        web_extension_clients: vec![sm_core::config::ExtensionClient {
+            origin: "chrome-extension://abcdefghijklmnopabcdefghijklmnop".into(),
+            client_id: "mock-client-0123456789".into(),
+            name: "SC Enhancer".into(),
+            peer: "192.168.1.20".into(),
+            added: 1_765_000_000,
+        }],
         web_static_dir: "D:/mock/web".into(),
         min_free_disk_percent: 7.5,
         minimize_to_tray: false,

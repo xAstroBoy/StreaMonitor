@@ -137,6 +137,7 @@ struct Inner {
     postproc: Arc<PostProcessor>,
     /// Status each bot was last seen with, to notice transitions.
     seen_status: Mutex<HashMap<u64, Status>>,
+    approvals: Arc<sm_core::approvals::Approvals>,
 }
 
 #[derive(Clone)]
@@ -221,6 +222,7 @@ impl BotManager {
                 notifier,
                 postproc,
                 seen_status: Mutex::new(HashMap::new()),
+                approvals: Arc::default(),
             }),
         }
     }
@@ -1609,6 +1611,10 @@ impl Control for BotManager {
 
     async fn set_config(&self, cfg: AppConfig) -> CtlResult {
         self.set_app_config(cfg)
+    }
+
+    fn approvals(&self) -> Option<Arc<sm_core::approvals::Approvals>> {
+        Some(Arc::clone(&self.inner.approvals))
     }
 
     async fn import_python_config(&self, json: &str) -> CtlResult<ImportResult> {

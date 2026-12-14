@@ -61,6 +61,16 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build deps
         run: sudo apt-get update && sudo apt-get install -y cmake clang libclang-dev nasm ffmpeg
+      - name: Tool paths
+        # .cargo/config.toml carries Windows defaults for LIBCLANG_PATH and
+        # NASM (cargo's [env] cannot be per-platform), and bindgen searches
+        # nowhere else once LIBCLANG_PATH is set: point them at this system.
+        run: |
+          lib="$(find /usr/lib -name 'libclang.so' -o -name 'libclang-*.so*' | sort -V | tail -n1)"
+          test -n "$lib"
+          echo "LIBCLANG_PATH=$(dirname "$lib")" >> "$GITHUB_ENV"
+          echo "NASM=nasm" >> "$GITHUB_ENV"
+          echo "ASM_NASM=nasm" >> "$GITHUB_ENV"
       - name: Test (headless crates)
         run: cargo test -p sm-core -p sm-net -p sm-sites -p sm-recorder -p sm-app -p sm-web
       - name: Build headless

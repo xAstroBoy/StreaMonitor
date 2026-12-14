@@ -118,7 +118,17 @@ impl Normaliser {
                     w.bump(Warn::DroppedPacket);
                     return None;
                 }
-                if disc || delta > gap || delta < -cfg.max_back {
+                // A forward step that lands where another track of the same
+                // epoch already is: the timeline did not change, this track
+                // only has a hole (a lost segment whose audio is a few
+                // samples longer than its video trips the jump detection
+                // for one track and not for the other). A new epoch here
+                // would be this track's alone and shift it against the
+                // others for the rest of the file.
+                let here = dts + self.epochs[epoch].offset;
+                let same_timeline = delta > 0
+                    && self.tracks.iter().enumerate().any(|(i, k)| i != t && k.epoch == epoch && k.last_in.is_some() && here <= k.last_out + k.dur + cfg.max_gap && k.last_out > tr.last_out);
+                if !same_timeline && (disc || delta > gap || delta < -cfg.max_back) {
                     // new timeline: continue right after the furthest track
                     let resume = self.tracks.iter().filter(|k| k.last_in.is_some()).map(|k| k.last_out + k.dur.max(cfg.min_step)).max().unwrap_or(self.floor);
                     self.epochs.push(Epoch { offset: resume - dts, new_start: dts });
@@ -294,6 +304,32 @@ mod tests {
             assert_eq!(v0 - a0, 20 * MS);
             assert!(a0 > *aout.last().unwrap());
         }
+    }
+
+    /// A lost 1 s segment, delivered a whole segment per track (fMP4):
+    /// video continues with a hole, and audio, whose demuxer flags the
+    /// step because its frames do not end on the segment boundary, must
+    /// stay on the same timeline instead of starting one of its own.
+    #[test]
+    fn one_track_flagging_a_lost_segment_keeps_sync() {
+        let mut w = Warnings::default();
+        let mut n = Normaliser::new(NormConfig::default(), 0, 0);
+        let v = n.add_track(true);
+        let a = n.add_track(false);
+        for seg in [0i64, 1, 3, 4] {
+            for i in 0..30 {
+                let dts = seg * SEC + i * 33 * MS;
+                assert_eq!(n.map(v, dts, dts, Some(33 * MS), false, &mut w).map(|m| m.dts), Some(dts));
+            }
+            for i in 0..47 {
+                let dts = seg * SEC + 3 * MS + i * 21 * MS;
+                // the first audio packet after the hole carries the flag
+                let m = n.map(a, dts, dts, Some(21 * MS), seg == 3 && i == 0, &mut w);
+                assert_eq!(m.map(|m| m.dts), Some(dts), "audio keeps the shared offset");
+            }
+        }
+        assert_eq!(w.get(Warn::TimelineJump), 0);
+        assert_eq!(n.epochs(), 1);
     }
 
     #[test]

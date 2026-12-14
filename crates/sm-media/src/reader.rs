@@ -128,6 +128,8 @@ impl<R: Read + Seek + Send> MkvReader<R> {
         let seg_data = seg + shl as u64;
         let mut me = MkvReader { r, scale: 1_000_000, duration_ns: None, tracks: Vec::new(), nal: Vec::new(), cues: Vec::new(), first_cluster: 0, pos: seg_data, cluster: None, queue: VecDeque::new(), warnings: Warnings::default() };
         let mut cues_pos = None;
+        let mut info_pos = None;
+        let mut tracks_pos = None;
         let mut duration = None;
         let mut pos = seg_data;
         while pos < len {
@@ -155,20 +157,18 @@ impl<R: Read + Seek + Send> MkvReader<R> {
                                 _ => {}
                             }
                         }
-                        if target == CUES {
-                            cues_pos = at.map(|a| seg_data + a);
+                        match target {
+                            CUES => cues_pos = at.map(|a| seg_data + a),
+                            INFO => info_pos = at.map(|a| seg_data + a),
+                            TRACKS => tracks_pos = at.map(|a| seg_data + a),
+                            _ => {}
                         }
                     }
                 }
                 INFO => {
                     let body = pread(&mut me.r, pos + hl as u64, body_len)?;
-                    for (k, v, _) in ebml::children(&body) {
-                        match k {
-                            TIMESTAMP_SCALE => me.scale = (ebml::read_uint(v) as i64).clamp(1, 1_000_000_000),
-                            DURATION => duration = ebml::read_float(v),
-                            _ => {}
-                        }
-                    }
+                    duration = me.read_info(&body);
+                    info_pos = None;
                 }
                 TRACKS => {
                     let body = pread(&mut me.r, pos + hl as u64, body_len)?;
@@ -177,6 +177,17 @@ impl<R: Read + Seek + Send> MkvReader<R> {
                 _ => {}
             }
             pos += hl as u64 + size;
+        }
+        // An in-place edit that grew Info or Tracks (VR metadata, a title)
+        // moves the element behind the clusters and leaves a Void here;
+        // the SeekHead says where it went.
+        if let Some(body) = info_pos.map(|p| me.level1_at(p, INFO, len)).transpose()?.flatten() {
+            duration = me.read_info(&body);
+        }
+        if me.tracks.is_empty() {
+            if let Some(body) = tracks_pos.map(|p| me.level1_at(p, TRACKS, len)).transpose()?.flatten() {
+                me.tracks = mkv::parse_tracks(&body).into_iter().filter(|t| t.codec != Codec::Unknown).collect();
+            }
         }
         if me.tracks.is_empty() {
             return Err(bad("no usable tracks"));
@@ -217,6 +228,32 @@ impl<R: Read + Seek + Send> MkvReader<R> {
         }
         me.pos = me.first_cluster;
         Ok(me)
+    }
+
+    /// Info: sets the timestamp scale, returns the duration (in scale units).
+    fn read_info(&mut self, body: &[u8]) -> Option<f64> {
+        let mut duration = None;
+        for (k, v, _) in ebml::children(body) {
+            match k {
+                TIMESTAMP_SCALE => self.scale = (ebml::read_uint(v) as i64).clamp(1, 1_000_000_000),
+                DURATION => duration = ebml::read_float(v),
+                _ => {}
+            }
+        }
+        duration
+    }
+
+    /// Body of the level-1 element `id` at `pos` (a SeekHead target);
+    /// `None` when something else is there.
+    fn level1_at(&mut self, pos: u64, id: u32, len: u64) -> io::Result<Option<Vec<u8>>> {
+        if pos >= len {
+            return Ok(None);
+        }
+        let hb = pread(&mut self.r, pos, 12)?;
+        match ebml::read_header(&hb) {
+            Some((found, Some(size), hl)) if found == id => Ok(Some(pread(&mut self.r, pos + hl as u64, size.min(16 << 20) as usize)?)),
+            _ => Ok(None),
+        }
     }
 
     fn track_index(&self, number: u64) -> Option<usize> {

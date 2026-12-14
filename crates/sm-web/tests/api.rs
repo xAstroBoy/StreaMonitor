@@ -40,10 +40,19 @@ fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
 
-fn client() -> reqwest::Client {
+/// Every test client: rustls and no transparent decompression, said out
+/// loud. `cargo test --workspace` builds reqwest once with the features of
+/// all crates (sm-recorder adds native TLS, gzip and brotli); left to the
+/// defaults the client would then use the system TLS (no ALPN, so no
+/// HTTP/2) and strip the `content-encoding` headers these tests check.
+fn client_builder() -> reqwest::ClientBuilder {
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
-    reqwest::Client::builder().danger_accept_invalid_certs(true).timeout(Duration::from_secs(20)).build().unwrap()
+    reqwest::Client::builder().use_rustls_tls().no_gzip().no_brotli().no_deflate().no_zstd()
+}
+
+fn client() -> reqwest::Client {
+    client_builder().danger_accept_invalid_certs(true).timeout(Duration::from_secs(20)).build().unwrap()
 }
 
 async fn start_with(tls: bool) -> Srv {
@@ -1121,7 +1130,7 @@ async fn dashboard_cors_and_http2() {
     // plain HTTP/1.1 by default, HTTP/2 (h2c) when the client starts with it
     let res = s.req(Method::GET, "/api/status").send().await.unwrap();
     assert_eq!(res.version(), Version::HTTP_11);
-    let h2 = reqwest::Client::builder().http2_prior_knowledge().build().unwrap();
+    let h2 = client_builder().http2_prior_knowledge().build().unwrap();
     let res = h2.get(s.url("/api/status")).header(AUTHORIZATION, format!("Bearer {}", s.token)).send().await.unwrap();
     assert_eq!((res.status(), res.version()), (StatusCode::OK, Version::HTTP_2));
 
@@ -1156,11 +1165,11 @@ async fn tls_mode_with_generated_certificate() {
     assert_eq!((res.status(), res.version()), (StatusCode::OK, Version::HTTP_2));
     assert_eq!(res.json::<Value>().await.unwrap()["totalModels"], BOTS);
     // HTTP/1.1 over TLS for clients without h2
-    let h1 = reqwest::Client::builder().danger_accept_invalid_certs(true).http1_only().build().unwrap();
+    let h1 = client_builder().danger_accept_invalid_certs(true).http1_only().build().unwrap();
     let res = h1.get(s.url("/api/status")).bearer_auth(&s.token).send().await.unwrap();
     assert_eq!((res.status(), res.version()), (StatusCode::OK, Version::HTTP_11));
     // a client that checks certificates refuses the self-signed one
-    let strict = reqwest::Client::builder().build().unwrap();
+    let strict = client_builder().build().unwrap();
     assert!(strict.get(s.url("/api/status")).send().await.is_err());
     // no plain HTTP on the TLS port
     assert!(s.http.get(format!("http://127.0.0.1:{}/api/status", s.port)).send().await.map(|r| r.status().is_success()).unwrap_or(false) == false);
@@ -1175,7 +1184,7 @@ async fn tls_mode_with_generated_certificate() {
     assert_eq!(s.http.get(s.url("/")).send().await.unwrap().status(), 200);
 
     // the certificate is for this machine: localhost and 127.0.0.1 verify against it
-    let pinned = reqwest::Client::builder().add_root_certificate(reqwest::Certificate::from_pem(cert.as_bytes()).unwrap()).build().unwrap();
+    let pinned = client_builder().add_root_certificate(reqwest::Certificate::from_pem(cert.as_bytes()).unwrap()).build().unwrap();
     for host in ["127.0.0.1", "localhost"] {
         let res = pinned.get(format!("https://{host}:{}/api/status", s.port)).bearer_auth(&s.token).send().await;
         assert_eq!(res.unwrap_or_else(|e| panic!("{host} against the generated certificate: {e:?}")).status(), 200);
@@ -1281,4 +1290,128 @@ async fn bind_errors_and_open_mode() {
     assert_eq!(res.json::<Value>().await.unwrap()["authRequired"], false);
     shutdown.cancel();
     tokio::time::timeout(Duration::from_secs(10), task).await.unwrap().unwrap().unwrap();
+}
+
+const EXT_ORIGIN: &str = "chrome-extension://abcdefghijklmnopabcdefghijklmnop";
+
+/// `POST /api/auth/extension` as an extension (or not) would send it.
+async fn ext_ask(s: &Srv, origin: Option<&str>, client_id: &str) -> (StatusCode, Value) {
+    let mut r = s.http.post(s.url("/api/auth/extension")).header(CONTENT_TYPE, "text/plain;charset=UTF-8").body(json!({ "clientId": client_id, "name": "SC Enhancer" }).to_string());
+    if let Some(o) = origin {
+        r = r.header("Origin", o);
+    }
+    let res = r.send().await.unwrap();
+    let status = res.status();
+    (status, res.json().await.unwrap())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn extension_sign_in_needs_an_approval() {
+    use sm_core::approvals::Decision;
+    let s = start().await;
+    let approvals = s.ctl.approvals.clone();
+    let (a, b, c) = ("client-aaaaaaaaaaaaaaaa", "client-bbbbbbbbbbbbbbbb", "client-cccccccccccccccc");
+
+    // not an extension: refused before anything else, window or not
+    approvals.set_ui(true);
+    for origin in [None, Some("https://stripchat.com"), Some("http://127.0.0.1:5000"), Some("null")] {
+        let (st, v) = ext_ask(&s, origin, a).await;
+        assert_eq!(st, 403, "{origin:?}");
+        assert!(v["error"].as_str().unwrap().contains("browser extension"), "{v}");
+    }
+    assert!(approvals.pending().is_empty(), "no popup for a website");
+
+    // through a proxy the peer address says nothing
+    let res = s.http.post(s.url("/api/auth/extension")).header("Origin", EXT_ORIGIN).header("X-Forwarded-For", "8.8.8.8").body(json!({ "clientId": a }).to_string()).send().await.unwrap();
+    assert_eq!(res.status(), 403);
+    assert!(res.json::<Value>().await.unwrap()["error"].as_str().unwrap().contains("proxy"));
+
+    // a client id is required
+    let (st, _) = ext_ask(&s, Some(EXT_ORIGIN), "short").await;
+    assert_eq!(st, 400);
+    let res = s.http.post(s.url("/api/auth/extension")).header("Origin", EXT_ORIGIN).send().await.unwrap();
+    assert_eq!(res.status(), 400);
+
+    // no desktop window: nobody can approve
+    approvals.set_ui(false);
+    let (st, v) = ext_ask(&s, Some(EXT_ORIGIN), a).await;
+    assert_eq!(st, 403);
+    assert!(v["error"].as_str().unwrap().contains("without a window"), "{v}");
+    assert!(approvals.pending().is_empty());
+
+    // with a window: the request waits, and asking again is the same request
+    approvals.set_ui(true);
+    let (st, v) = ext_ask(&s, Some(EXT_ORIGIN), a).await;
+    assert_eq!(st, 202, "{v}");
+    assert_eq!(v["pending"], true);
+    assert!(v.get("token").is_none());
+    let id = v["requestId"].as_u64().unwrap();
+    let (st, v) = ext_ask(&s, Some(EXT_ORIGIN), a).await;
+    assert_eq!((st, v["requestId"].as_u64()), (StatusCode::ACCEPTED, Some(id)));
+    let waiting = approvals.pending();
+    assert_eq!(waiting.len(), 1);
+    assert_eq!((waiting[0].id, waiting[0].origin.as_str(), waiting[0].client_id.as_str(), waiting[0].name.as_str()), (id, EXT_ORIGIN, a, "SC Enhancer"));
+    assert!(waiting[0].peer.is_loopback());
+
+    // "Allow": a session that works on a protected route, nothing saved
+    assert!(approvals.answer(id, Decision::Allow));
+    let (st, v) = ext_ask(&s, Some(EXT_ORIGIN), a).await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!((v["success"].as_bool(), v["username"].as_str()), (Some(true), Some("admin")));
+    let token = v["token"].as_str().unwrap().to_string();
+    let res = s.http.get(s.url("/api/status")).query(&[("token", &token)]).send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    assert!(s.ctl.config().web_extension_clients.is_empty());
+    // allowed once: the next sign-in asks again
+    let (st, v) = ext_ask(&s, Some(EXT_ORIGIN), a).await;
+    assert_eq!(st, 202);
+    assert!(approvals.answer(v["requestId"].as_u64().unwrap(), Decision::Deny));
+
+    // "Deny": refused, and no new popup for a while
+    for _ in 0..2 {
+        let (st, v) = ext_ask(&s, Some(EXT_ORIGIN), a).await;
+        assert_eq!(st, 403);
+        assert!(v["error"].as_str().unwrap().contains("denied"), "{v}");
+    }
+    assert!(approvals.pending().is_empty());
+
+    // "Always allow": saved, and from then on no popup and no window needed
+    let (st, v) = ext_ask(&s, Some(EXT_ORIGIN), b).await;
+    assert_eq!(st, 202);
+    assert!(approvals.answer(v["requestId"].as_u64().unwrap(), Decision::AlwaysAllow));
+    let (st, v) = ext_ask(&s, Some(EXT_ORIGIN), b).await;
+    assert_eq!(st, 200, "{v}");
+    let saved = s.ctl.config().web_extension_clients;
+    assert_eq!(saved.len(), 1);
+    assert_eq!((saved[0].origin.as_str(), saved[0].client_id.as_str(), saved[0].name.as_str(), saved[0].peer.as_str()), (EXT_ORIGIN, b, "SC Enhancer", "127.0.0.1"));
+    assert!(saved[0].added > 1_700_000_000);
+
+    approvals.set_ui(false);
+    let mut cfg = s.ctl.config();
+    cfg.web_password = "not-the-default".into();
+    s.ctl.set_config(cfg).await.unwrap();
+    let (st, v) = ext_ask(&s, Some(EXT_ORIGIN), b).await;
+    assert_eq!(st, 200, "{v}");
+    let token = v["token"].as_str().unwrap().to_string();
+    let res = s.http.get(s.url("/api/models")).bearer_auth(&token).send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    assert!(approvals.pending().is_empty());
+    assert_eq!(s.ctl.config().web_extension_clients.len(), 1, "not saved twice");
+    // the key alone is not enough: another extension, or a website, with it
+    let (st, _) = ext_ask(&s, Some("chrome-extension://zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"), b).await;
+    assert_eq!(st, 403);
+    let (st, _) = ext_ask(&s, Some("https://stripchat.com"), b).await;
+    assert_eq!(st, 403);
+    let (st, _) = ext_ask(&s, Some(EXT_ORIGIN), c).await;
+    assert_eq!(st, 403, "an unknown client and no window");
+
+    // the list is not readable or writable through the settings API
+    let res = s.http.get(s.url("/api/config")).bearer_auth(&token).send().await.unwrap();
+    let v: Value = res.json().await.unwrap();
+    assert!(v.get("web_extension_clients").is_none() && v.get("downloads_dir").is_some(), "{v}");
+    let res = s.http.put(s.url("/api/config")).bearer_auth(&token).json(&json!({ "web_extension_clients": [], "debug": true })).send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let cfg = s.ctl.config();
+    assert!(cfg.debug);
+    assert_eq!(cfg.web_extension_clients.len(), 1);
 }

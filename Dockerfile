@@ -9,9 +9,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY . .
+# .cargo/config.toml carries Windows defaults for LIBCLANG_PATH and NASM;
+# bindgen searches nowhere else once LIBCLANG_PATH is set.
+ENV NASM=nasm ASM_NASM=nasm
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
-    cargo build --release -p streamonitor --no-default-features \
+    export LIBCLANG_PATH="$(dirname "$(find /usr/lib -name 'libclang.so' -o -name 'libclang-*.so*' | sort -V | tail -n1)")" \
+ && cargo build --release -p streamonitor --no-default-features \
  && cp target/release/StreaMonitor /usr/local/bin/streamonitor
 
 FROM debian:bookworm-slim

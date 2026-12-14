@@ -514,6 +514,7 @@ fn every_field_has_a_widget(c: AppConfig) {
         web_port: _,        // Web
         web_username: _,    // Web
         web_password: _,    // Web
+        web_extension_clients, // Web
         web_static_dir: _,  // Web
         min_free_disk_percent: _, // General
         minimize_to_tray: _, // General
@@ -544,6 +545,7 @@ fn every_field_has_a_widget(c: AppConfig) {
         video_decoder: _,   // Recording
     } = c;
     for ProxyEntry { url: _, proxy_type: _, rolling: _, enabled: _, name: _ } in proxies {}
+    for sm_core::config::ExtensionClient { origin: _, client_id: _, name: _, peer: _, added: _ } in web_extension_clients {}
     for sm_core::config::NotifyHook { enabled: _, url: _, command: _, events: _ } in notifications {}
     for SiteOptions { enabled: _, quality: _, cookies: _, extra_headers: _ } in site_options.into_values() {}
     for VrConfig { projection: _, stereo_mode: _, fov: _, embed_metadata: _, custom_tags: _ } in site_vr_defaults.into_values() {}
@@ -687,6 +689,26 @@ fn web(ui: &mut Ui, st: &mut SettingsState, rt: &tokio::runtime::Handle) {
         ui.end_row();
     });
     ui.label(theme::dim("Changing address or port takes effect after a restart.").small());
+
+    theme::section(ui, "Allowed browser extensions");
+    ui.label(theme::dim("Extensions answered \"Always allow\" sign in without the password. Any other asks in a popup here first.").small());
+    if c.web_extension_clients.is_empty() {
+        ui.label(theme::dim("None yet."));
+    }
+    let mut remove = None;
+    for (i, e) in c.web_extension_clients.iter().enumerate() {
+        ui.horizontal(|ui| {
+            let since = chrono::DateTime::from_timestamp(e.added, 0).map(|t| t.with_timezone(&chrono::Local).format("%Y-%m-%d").to_string()).unwrap_or_default();
+            ui.label(format!("{} at {}", if e.name.is_empty() { "Browser extension" } else { &e.name }, e.peer));
+            ui.label(theme::dim(format!("{} · since {since}", e.origin)).small());
+            if ui.small_button("Remove").on_hover_text("It will have to ask again").clicked() {
+                remove = Some(i);
+            }
+        });
+    }
+    if let Some(i) = remove {
+        c.web_extension_clients.remove(i);
+    }
 }
 
 /// Key used for a site in `site_options` / `site_vr_defaults`: an existing

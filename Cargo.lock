@@ -5499,6 +5499,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "tracing-subscriber",
+ "winresource",
 ]
 
 [[package]]
@@ -5789,10 +5790,12 @@ name = "sorter"
 version = "3.0.0"
 dependencies = [
  "eframe",
+ "image",
  "regex",
  "serde_json",
  "windows-sys 0.61.2",
  "winreg 0.55.0",
+ "winresource",
 ]
 
 [[package]]
@@ -5842,6 +5845,7 @@ dependencies = [
  "tray-icon",
  "ureq",
  "winreg 0.55.0",
+ "winresource",
 ]
 
 [[package]]
@@ -5881,6 +5885,7 @@ dependencies = [
  "bytes",
  "eframe",
  "fast_image_resize",
+ "image",
  "libloading 0.8.9",
  "openh264-sys2",
  "oxideav-aac",
@@ -5895,6 +5900,7 @@ dependencies = [
  "windows",
  "windows-sys 0.61.2",
  "winreg 0.52.0",
+ "winresource",
 ]
 
 [[package]]
@@ -6139,6 +6145,7 @@ dependencies = [
  "sm-decode",
  "sm-recorder",
  "winreg 0.52.0",
+ "winresource",
 ]
 
 [[package]]

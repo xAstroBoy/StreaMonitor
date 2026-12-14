@@ -226,7 +226,8 @@ fn main() {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("ThumbnailTool \u{2014} Batch Video Thumbnail Generator")
             .with_inner_size([1400.0, 900.0])
-            .with_min_inner_size([900.0, 500.0]),
+            .with_min_inner_size([900.0, 500.0])
+            .with_icon(std::sync::Arc::new(window_icon())),
         ..Default::default()
     };
     let result = eframe::run_native(
@@ -239,6 +240,20 @@ fn main() {
         eprintln!("failed to start GUI: {e}");
         std::process::exit(1);
     }
+}
+
+/// Window / taskbar icon: the same .ico that build.rs embeds in the exe.
+/// It is 16x16 pixel art, so it is enlarged without smoothing to stay sharp.
+/// Falls back to the platform default if it cannot be decoded.
+fn window_icon() -> eframe::egui::IconData {
+    let ico = include_bytes!("../../../assets/thumbnailtool.ico");
+    let Ok(img) = image::load_from_memory_with_format(ico, image::ImageFormat::Ico) else {
+        return eframe::egui::IconData::default();
+    };
+    let img = img.to_rgba8();
+    let k = (128 / img.width().max(1)).max(1);
+    let img = image::imageops::resize(&img, img.width() * k, img.height() * k, image::imageops::FilterType::Nearest);
+    eframe::egui::IconData { width: img.width(), height: img.height(), rgba: img.into_raw() }
 }
 
 #[cfg(test)]

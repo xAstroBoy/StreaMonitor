@@ -8,7 +8,7 @@ description = "Batch video thumbnail (contact sheet) generator with MKV cover em
 anyhow.workspace = true
 serde_json.workspace = true
 clap.workspace = true
-image.workspace = true
+image = { workspace = true, features = ["ico"] }
 parking_lot.workspace = true
 sm-decode = { path = "../../crates/sm-decode" }
 # Native remux (timestamp repair) and in-place MKV edits (cover, tags, VR).
@@ -20,3 +20,6 @@ eframe = { version = "0.34", default-features = false, features = ["glow", "defa
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.52"
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"

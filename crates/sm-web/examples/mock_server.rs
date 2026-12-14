@@ -4,6 +4,10 @@
 //!
 //! Login: admin / admin. With `npm run dev` in `frontend/` the Vite dev
 //! server proxies /api to this one.
+//!
+//! `--approve allow|always|deny` plays the desktop window for extension
+//! sign-in requests and answers each after a moment; `--approve wait`
+//! leaves them unanswered. Without it there is "no window".
 
 use sm_core::config::AppConfig;
 use sm_web::mock::MockControl;
@@ -33,6 +37,28 @@ async fn main() -> anyhow::Result<()> {
     let shutdown = CancellationToken::new();
     let ctl = MockControl::with_config(bots, cfg.clone());
     ctl.spawn_activity(shutdown.clone());
+    if let Some(how) = arg("--approve") {
+        use sm_core::approvals::Decision;
+        let approvals = ctl.approvals.clone();
+        approvals.set_ui(true);
+        let decision = match how.as_str() {
+            "allow" => Some(Decision::Allow),
+            "always" => Some(Decision::AlwaysAllow),
+            "deny" => Some(Decision::Deny),
+            _ => None,
+        };
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                for r in approvals.pending() {
+                    println!("extension request #{} from {} ({}, {}): {how}", r.id, r.peer, r.name, r.origin);
+                    if let Some(d) = decision {
+                        approvals.answer(r.id, d);
+                    }
+                }
+            }
+        });
+    }
 
     let web = WebConfig {
         host: arg("--host").unwrap_or_else(|| "127.0.0.1".into()),

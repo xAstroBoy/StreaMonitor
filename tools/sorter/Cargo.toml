@@ -12,7 +12,12 @@ path = "src/main.rs"
 serde_json.workspace = true
 regex.workspace = true
 eframe = { version = "0.34", default-features = false, features = ["glow", "default_fonts"] }
+# Decodes the window icon (assets/sorter.ico).
+image = { workspace = true, features = ["ico"] }
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.55"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console", "Win32_Storage_FileSystem"] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
